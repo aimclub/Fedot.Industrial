@@ -5,9 +5,9 @@ from importlib.resources import files
 from pathlib import PurePosixPath
 import re
 
-from ...protocols.assets import LocalAsset
-from ...protocols.json_io import parse_protocol_json
-from ...protocols.schema import ProtocolError, array, fields, integer, string
+from benchmark.industrial.protocols.assets import LocalAsset
+from benchmark.industrial.protocols.json_io import parse_protocol_json
+from benchmark.industrial.protocols.schema import ProtocolError, array, fields, integer, string
 
 
 TSC_VERSION = 'tsc_evolution_pilot@1'
@@ -98,7 +98,7 @@ def _source(value):
     )
 
 
-def parse_tsc_protocol(value):
+def _parse_tsc_protocol(value):
     data = fields(value, ('version', 'profile', 'search', 'datasets'), 'pilot')
     if data['version'] != TSC_VERSION:
         raise ProtocolError('Unsupported TSC pilot version')
@@ -117,12 +117,23 @@ def parse_tsc_protocol(value):
         for name, item in search.items()
     })
     datasets = tuple(_source(row) for row in array(data['datasets'], 'datasets'))
-    expected = ('ECG200', 'GunPoint', 'ArrowHead', 'BasicMotions')
-    if tuple(row.name for row in datasets) != expected:
-        raise ProtocolError('TSC pilot requires its ordered dataset catalog')
     return PilotProtocol(TSC_VERSION, split_profile, search, datasets)
 
 
 def tsc_protocol():
     source = files(__package__).joinpath('tsc.json').read_text(encoding='utf-8')
-    return parse_tsc_protocol(parse_protocol_json(source))
+    return _parse_tsc_protocol(parse_protocol_json(source))
+
+
+def parse_tsc_protocol(value):
+    """Parse a manifest without permitting it to redefine the published TRAIN inputs."""
+    protocol = _parse_tsc_protocol(value)
+    published = tsc_protocol()
+    if tuple(row.name for row in protocol.datasets) != tuple(row.name for row in published.datasets):
+        raise ProtocolError('TSC pilot requires its ordered dataset catalog')
+    for source, expected in zip(protocol.datasets, published.datasets):
+        if source.asset != expected.asset:
+            raise ProtocolError(f'{source.name}: TRAIN path or SHA-256 differs from the published protocol')
+        if source.split_sha256 != expected.split_sha256:
+            raise ProtocolError(f'{source.name}: split SHA-256 differs from the published protocol')
+    return protocol
