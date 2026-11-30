@@ -13,6 +13,11 @@ from ...protocols.schema import ProtocolError, array, fields, integer, string
 TSC_VERSION = 'tsc_evolution_pilot@1'
 TSC_SEARCH_SPACE_VERSION = 'tsc_search_no_minirocket@1'
 TSER_VERSION = 'tser_evolution_pilot@2'
+TSER_SEARCH_SPACE_VERSION = 'tser_search_no_minirocket@1'
+
+
+def search_space_version(*, regression: bool) -> str:
+    return TSER_SEARCH_SPACE_VERSION if regression else TSC_SEARCH_SPACE_VERSION
 
 
 @dataclass(frozen=True)
@@ -133,5 +138,6 @@ def tser_preflight_plan():
     data = parse_protocol_json(files(__package__).joinpath('tser.json').read_text(encoding='utf-8'))
     if data['version'] != TSER_VERSION:
         raise ProtocolError('Unsupported TSER protocol')
-    return dict(protocol=TSER_VERSION, status='awaiting_sealed_train', official_test_used=False,
+    return dict(protocol=TSER_VERSION, search_space=TSER_SEARCH_SPACE_VERSION,
+                status='awaiting_sealed_train', official_test_used=False,
                 datasets=data['datasets'], seeds=data['seeds'], prospective_searches=8)

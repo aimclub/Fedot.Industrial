@@ -1,16 +1,20 @@
-from dataclasses import replace
+from dataclasses import asdict, replace
 import json
 
 import numpy as np
 import pytest
 
-from benchmark.industrial.experiments.supervised_pilot.data import Panel, digest
-from benchmark.industrial.experiments.supervised_pilot.protocol import TSER_VERSION
+from benchmark.industrial.experiments.supervised_pilot import assessment, execution
+from benchmark.industrial.experiments.supervised_pilot.data import Panel, _write_role, canonical_bytes, digest
+from benchmark.industrial.experiments.supervised_pilot.protocol import (
+    TSER_SEARCH_SPACE_VERSION, TSER_VERSION, tsc_protocol,
+)
 from benchmark.industrial.experiments.supervised_pilot.regression import (
     Sampling, SamplingEvidence, exact_series_evidence, observed_temporal_panel, regression_model_specs,
     regression_splits, score_regression,
 )
 from benchmark.industrial.experiments.supervised_pilot.recurrence import recurrence_manifest
+from benchmark.industrial.experiments.supervised_pilot.space import MINIROCKET_RIDGE, Branch, initial
 from benchmark.industrial.protocols.schema import ProtocolError
 from benchmark.industrial.protocols.assets import LocalAsset
 
@@ -152,6 +156,51 @@ def test_regression_score_rejects_broadcast_and_permutation():
         score_regression(panel, [3, 9, 5], [3, 4, 5])
 
 
+def test_regression_assessment_keeps_standalone_minirocket_with_the_winner(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from fedot_ind.core.optimizer.evaluation import dask_executor
+    from fedot_ind.core.optimizer.evaluation.contracts import ExecutionResult, ExecutionStatus
+
+    fit_keys, score_keys = (0, 2, 4, 6), (1, 3, 5, 7)
+    rows = np.arange(8)
+    panel = Panel('Synthetic', rows, np.zeros((8, 1, 4)), rows.astype(float))
+    data = tmp_path / panel.dataset
+    data.mkdir()
+    identity = dict(classes=(), train_sha256='source', split_sha256='split', task='regression')
+    fit = _write_role(data / 'development', panel.take(fit_keys),
+                      dict(**identity, role='development', development=fit_keys, final_epoch_validation=(6,)))
+    score = _write_role(data / 'assessment', panel.take(score_keys),
+                        dict(**identity, role='assessment', assessment=score_keys))
+    record = dict(development=digest(canonical_bytes(fit)), assessment=digest(canonical_bytes(score)))
+    recipes = dict(development_sha256=record['development'], recipes={})
+    winner = initial(regression=True)[0]
+    execution.write_record(tmp_path / 'search.json', dict(
+        search_space=TSER_SEARCH_SPACE_VERSION, status='complete', seed=123, development_sha256=record['development'],
+        recipes_sha256=digest(canonical_bytes(recipes)), winner=dict(graph=asdict(winner), graph_sha256=winner.key),
+    ))
+
+    def fake_batch(_session, jobs, _budget, seed, _deadline, evaluator, _attempts):
+        models = dict(jobs)
+        assert set(models) == {'winner', 'quantile_ridge', 'minirocket_ridge', 'cnn2d', 'inception', 'resnet'}
+        control, chosen = models['minirocket_ridge'], models['winner']
+        assert seed == 123 and evaluator is assessment.evaluate
+        assert chosen.graph == winner
+        assert control.graph == Branch(('minirocket_extractor', 'pilot_ridge'))
+        assert control.folds is chosen.folds and control.classes == chosen.classes == ()
+        assert tuple(control.folds[0].fit.rows) == fit_keys
+        assert tuple(control.folds[0].score.rows) == score_keys
+        return tuple(ExecutionResult(key, ExecutionStatus.SUCCEEDED, 0) for key, _ in jobs)
+
+    monkeypatch.setattr(dask_executor, 'DaskEvaluationSession', lambda *_: nullcontext())
+    monkeypatch.setattr(assessment, '_batch', fake_batch)
+    assert assessment.assess(data, tmp_path, record, recipes, tsc_protocol().search) == 0
+    report = execution.read_record(tmp_path / 'assessment.json')
+    assert report['search_space'] == TSER_SEARCH_SPACE_VERSION
+    assert report['official_test_used'] is False
+    assert report['train_mean_baseline']['keys'] == list(score_keys)
+    assert [row['candidate_id'] for row in report['results']].count('minirocket_ridge') == 1
+
+
 def test_regression_minirocket_reuses_only_exact_fit_and_transform_inputs(monkeypatch):
     from collections import Counter, OrderedDict
     import torch
@@ -204,15 +253,13 @@ def test_regression_minirocket_reuses_only_exact_fit_and_transform_inputs(monkey
 def test_regression_minirocket_reuse_does_not_change_ridge_predictions():
     import torch
     from benchmark.industrial.experiments.supervised_pilot.runtime import Job, ValidationFold, evaluate
-    from benchmark.industrial.experiments.supervised_pilot.space import initial
     from fedot_ind.core.optimizer.evaluation.contracts import EvaluationTask
 
     features = np.random.default_rng(6).normal(size=(20, 1, 32))
     panel = Panel('Synthetic', np.arange(len(features)), features, features.mean(axis=(1, 2)))
     fold = ValidationFold(panel.take(tuple(range(16))), panel.take((16, 17, 18, 19)), (12, 13, 14, 15))
-    mini_rocket = initial(regression=True)[3]
-    job = Job(mini_rocket, (fold,), (), {}, 'cpu')
-    task = EvaluationTask(mini_rocket.key, 11)
+    job = Job(Branch(MINIROCKET_RIDGE), (fold,), (), {}, 'cpu')
+    task = EvaluationTask('minirocket_ridge', 11)
     threads = torch.get_num_threads()
     torch.set_num_threads(1)
     try:
@@ -231,7 +278,6 @@ def test_classical_prediction_reuse_is_bound_to_the_fit_and_score_inputs(monkeyp
     from collections import OrderedDict
     import torch
     from benchmark.industrial.experiments.supervised_pilot import runtime
-    from benchmark.industrial.experiments.supervised_pilot.space import initial
     from fedot_ind.core.optimizer.evaluation.contracts import EvaluationTask
 
     monkeypatch.setattr(runtime, '_CLASSICAL_PREDICTIONS', OrderedDict())
@@ -264,12 +310,12 @@ def test_classical_prediction_reuse_is_bound_to_the_fit_and_score_inputs(monkeyp
         torch.set_num_threads(threads)
 
 
-@pytest.mark.parametrize('graph_index', (0, 3, 4, 5, 6, 7, 8))
-def test_common_graph_runner_accepts_regression_targets(graph_index, monkeypatch):
+@pytest.mark.parametrize('graph', initial(regression=True),
+                         ids=lambda graph: '+'.join('/'.join(branch.operations) for branch in graph.branches))
+def test_common_graph_runner_accepts_regression_targets(graph, monkeypatch):
     import torch
     from benchmark.industrial.experiments.supervised_pilot import training
     from benchmark.industrial.experiments.supervised_pilot.runtime import Job, ValidationFold, evaluate
-    from benchmark.industrial.experiments.supervised_pilot.space import initial
     from fedot_ind.core.optimizer.evaluation.contracts import EvaluationTask
 
     policy = replace(training.training_policy(), min_epochs=1, max_epochs=1, width=4, depth=1)
@@ -278,7 +324,6 @@ def test_common_graph_runner_accepts_regression_targets(graph_index, monkeypatch
     y = x.mean(axis=(1, 2)) * 4
     panel = Panel('Synthetic', np.arange(len(y)), x, y)
     fold = ValidationFold(panel.take(tuple(range(16))), panel.take((16, 17, 18, 19)), (12, 13, 14, 15))
-    graph = initial(regression=True)[graph_index]
     recipes = {branch.head: training.Recipe(.001, 8) for branch in graph.branches}
     old_threads = torch.get_num_threads()
     torch.set_num_threads(1)

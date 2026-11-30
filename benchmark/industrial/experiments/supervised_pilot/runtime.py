@@ -9,7 +9,7 @@ from sklearn.metrics import accuracy_score, balanced_accuracy_score, f1_score
 
 from .data import Panel, canonical_bytes, digest
 from .recurrence import recurrence_manifest
-from .space import NEURAL, REGRESSION_OPERATIONS, Branch, Graph
+from .space import NEURAL, Branch, Graph
 from .training import LabelCodec, Recipe, neural_model_specs
 
 
@@ -260,7 +260,7 @@ def evaluate(task, job: Job):
     from fedot.extensions import extension_scope
     from fedot_ind.integration.fedot.extensions import industrial_extension_scope
 
-    regression = job.branches[0].operations in REGRESSION_OPERATIONS
+    regression = job.branches[0].regression
     scope = job.reuse_scope if regression else None
     rocket_hits_before = _ROCKET_HITS.copy() if scope is not None else None
     classical_hits = 0
