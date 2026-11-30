@@ -94,25 +94,21 @@ def _image_channel(channel):
 
 def _rqa_channel(channel):
     from fedot_ind.core.operation.transformation.data.kernel_matrix import TSTransformer
-    from fedot_ind.core.operation.transformation.representation.recurrence.recurrence_extractor import (
-        RecurrenceExtractor,
-    )
     from fedot_ind.core.operation.transformation.representation.recurrence.sequences import (
         RecurrenceFeatureExtractor,
     )
 
     windows = _windows(channel)
+    distances = squareform(pdist(windows, 'euclidean'))
+    maximum = distances.max()
+    if not np.isfinite(maximum):
+        raise ValueError('Non-finite pairwise distance')
+    similarity = np.ones_like(distances) if maximum == 0 else 1 - distances / maximum
+    transform = TSTransformer(windows.T, rec_metric='euclidean')
+    matrix = transform.binarization(similarity, threshold=None)
     with np.errstate(divide='ignore', invalid='ignore'):
-        if not np.all(windows == windows[0]):
-            from fedot.core.operations.operation_parameters import OperationParameters
-
-            extractor = RecurrenceExtractor(OperationParameters(window_size=0, rec_metric='euclidean'))
-            return extractor.generate_recurrence_features(windows.T)
-        transform = TSTransformer(windows.T, rec_metric='euclidean')
-        similarity = np.ones((len(windows), len(windows)))
-        matrix = transform.binarization(similarity, threshold=None)
         stats = RecurrenceFeatureExtractor(matrix).quantification_analysis()
-        return np.nan_to_num(np.array(tuple(stats.values())), posinf=0, neginf=0)
+    return np.nan_to_num(np.array(tuple(stats.values())), posinf=0, neginf=0)
 
 
 class RecurrenceTransform:
@@ -138,6 +134,38 @@ def _logreg_factory(params):
     from sklearn.linear_model import LogisticRegression
 
     return LogisticRegression(C=params['C'], max_iter=1000)
+
+
+def build_pilot_pipeline(builder, *, regression=False):
+    """Check packed recurrence edges before FEDOT adapts the graph."""
+    from fedot.extensions import ExtensionContractError, ExtensionError
+
+    decoder = 'cnn2d_regressor' if regression else 'cnn2d_classifier'
+    pending = list(builder.heads)
+    if any(node.name == 'recurrence_image' for node in pending):
+        raise ExtensionContractError(ExtensionError('invalid_consumer', f'recurrence_image must feed {decoder}'))
+    visited = set()
+    while pending:
+        node = pending.pop()
+        if node in visited:
+            continue
+        visited.add(node)
+        parents = node.nodes_from
+        has_image = any(parent.name == 'recurrence_image' for parent in parents)
+        if has_image or node.name in ('cnn2d_classifier', 'cnn2d_regressor'):
+            if node.name != decoder or not has_image or len(parents) != 1:
+                raise ExtensionContractError(ExtensionError(
+                    'invalid_consumer', f'{decoder} requires exactly one recurrence_image parent; got {node.name}',
+                ))
+            producer, consumer = parents[0].parameters, node.parameters
+            if not all(name in params for params in (producer, consumer) for name in ('channels', 'length')):
+                raise ExtensionContractError(ExtensionError('invalid_layout', 'Missing recurrence image layout'))
+            source_layout = RecurrenceImageLayout.for_panel(producer['channels'], producer['length'])
+            target_layout = RecurrenceImageLayout.for_panel(consumer['channels'], consumer['length'])
+            if source_layout != target_layout:
+                raise ExtensionContractError(ExtensionError('invalid_layout', 'Recurrence image layouts must match'))
+        pending.extend(parents)
+    return builder.build()
 
 
 def recurrence_manifest(models=(), transforms=()):

@@ -13,7 +13,7 @@ from benchmark.industrial.experiments.supervised_pilot.regression import (
     Sampling, SamplingEvidence, exact_series_evidence, observed_temporal_panel, regression_model_specs,
     regression_splits, score_regression,
 )
-from benchmark.industrial.experiments.supervised_pilot.recurrence import recurrence_manifest
+from benchmark.industrial.experiments.supervised_pilot.recurrence import build_pilot_pipeline, recurrence_manifest
 from benchmark.industrial.experiments.supervised_pilot.space import MINIROCKET_RIDGE, Branch, initial
 from benchmark.industrial.protocols.schema import ProtocolError
 from benchmark.industrial.protocols.assets import LocalAsset
@@ -154,6 +154,14 @@ def test_regression_score_rejects_broadcast_and_permutation():
         score_regression(panel, [3, 5, 9], [[3], [4], [5]])
     with pytest.raises(ProtocolError, match='object order'):
         score_regression(panel, [3, 9, 5], [3, 4, 5])
+
+
+def test_regression_r2_does_not_classify_small_nonconstant_targets_as_constant():
+    rows = np.array([3, 5])
+    target = np.array([0., 1e-7])
+    panel = Panel('Synthetic', rows, np.zeros((2, 1, 8)), target)
+    assert score_regression(panel, rows, target)['r2'] == 1.
+    assert score_regression(panel, rows, np.full(2, target.mean()))['r2'] == pytest.approx(0.)
 
 
 def test_regression_assessment_keeps_standalone_minirocket_with_the_winner(tmp_path, monkeypatch):
@@ -357,7 +365,7 @@ def test_regression_network_outputs_a_single_real_value_in_fedot(family, monkeyp
             builder = PipelineBuilder()
             if family == 'cnn2d_regressor':
                 builder.add_node('recurrence_image', params={'channels': 1, 'length': 20})
-            pipeline = builder.add_node(family, params=params).build()
+            pipeline = build_pilot_pipeline(builder.add_node(family, params=params), regression=True)
             try:
                 pipeline.fit(data)
                 output = pipeline.predict(replace(data, target=None, state='predict'))

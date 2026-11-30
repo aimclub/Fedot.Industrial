@@ -8,7 +8,7 @@ import numpy as np
 from sklearn.metrics import accuracy_score, balanced_accuracy_score, f1_score
 
 from .data import Panel, canonical_bytes, digest
-from .recurrence import recurrence_manifest
+from benchmark.industrial.experiments.supervised_pilot.recurrence import build_pilot_pipeline, recurrence_manifest
 from .space import NEURAL, Branch, Graph
 from .training import LabelCodec, Recipe, neural_model_specs
 
@@ -231,7 +231,7 @@ def _branch_predictions(branch, fold, codec, recipes, seed, device, rocket_scope
             if not regression:
                 params['class_count'] = len(codec.classes)
         builder.add_node(operation, params=params)
-    pipeline = builder.build()
+    pipeline = build_pilot_pipeline(builder, regression=regression)
     try:
         pipeline.fit(training)
         output = pipeline.predict(evaluation, output_mode='default' if regression else 'full_probs')

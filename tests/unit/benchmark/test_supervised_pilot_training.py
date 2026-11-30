@@ -4,7 +4,9 @@ import numpy as np
 import pytest
 import torch
 
-from benchmark.industrial.experiments.supervised_pilot.recurrence import RecurrenceTransform, recurrence_manifest
+from benchmark.industrial.experiments.supervised_pilot.recurrence import (
+    RecurrenceTransform, build_pilot_pipeline, recurrence_manifest,
+)
 from benchmark.industrial.experiments.supervised_pilot.training import (
     LabelCodec, NeuralClassifier, neural_model_specs, recipe_grid, training_policy,
 )
@@ -82,8 +84,8 @@ def test_real_pipeline_decodes_image_before_classification(panel, monkeypatch):
     data = create_data(x, target=y, task='classification', data_type='ts', use_cache=False)
     data = replace(data, idx=torch.as_tensor(keys))
     with extension_scope(recurrence_manifest(neural_model_specs())):
-        pipeline = (PipelineBuilder().add_node('recurrence_image', params={'channels': 1, 'length': 20})
-                    .add_node('cnn2d_classifier', params=params).build())
+        builder = PipelineBuilder().add_node('recurrence_image', params={'channels': 1, 'length': 20})
+        pipeline = build_pilot_pipeline(builder.add_node('cnn2d_classifier', params=params))
         try:
             pipeline.fit(data)
             fitted = pipeline.predict(replace(data, target=None, state='predict'), output_mode='full_probs')
