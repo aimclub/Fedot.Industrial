@@ -48,7 +48,7 @@
 
 ## Рекуррентные представления
 
-Исходник: [`RecurrenceExtractor`](../../../fedot_ind/core/operation/transformation/representation/recurrence/recurrence_extractor.py). В первых опытах использовать одну реализацию NumPy/SciPy из каталога. Вложенный Dask-планировщик при работе с отдельным объектом не открывать: будущий адаптер вызывает `generate_recurrence_features` для каждого канала, не оболочку `@dask.delayed`.
+Исходник: [`RecurrenceExtractor`](../../../fedot_ind/core/operation/transformation/representation/recurrence/recurrence_extractor.py). Пилот переиспользует пороги и статистики RQA, но обрабатывает нулевой максимум вычисленных расстояний до нормировки. Расчёт выполняется NumPy/SciPy для каждого канала без вложенного Dask.
 
 | Операция протокола | Параметры и выход | Допустимый следующий узел |
 | --- | --- | --- |
