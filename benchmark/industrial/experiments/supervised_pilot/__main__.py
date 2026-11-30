@@ -6,7 +6,7 @@ from pathlib import Path
 from subprocess import TimeoutExpired
 import sys
 
-from .protocol import TSC_VERSION, tsc_protocol
+from .protocol import TSC_SEARCH_SPACE_VERSION, TSC_VERSION, tsc_protocol
 
 
 def _layout(bundle, output, mode, protocol):
@@ -124,7 +124,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     protocol = tsc_protocol()
     if args.action == 'plan':
-        print(json.dumps(dict(protocol=protocol.version, tasks=protocol.tasks(), official_test_used=False), indent=2))
+        print(json.dumps(dict(protocol=protocol.version, search_space=TSC_SEARCH_SPACE_VERSION,
+                              tasks=protocol.tasks(), official_test_used=False), indent=2))
         return 0
     if args.action == 'seal':
         from .data import seal_tsc

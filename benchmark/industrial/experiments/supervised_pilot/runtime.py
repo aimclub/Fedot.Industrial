@@ -8,7 +8,7 @@ from sklearn.metrics import accuracy_score, balanced_accuracy_score, f1_score
 
 from .data import Panel, canonical_bytes, digest
 from .recurrence import recurrence_manifest
-from .space import NEURAL, Graph
+from .space import NEURAL, Branch, Graph
 from .training import LabelCodec, Recipe, neural_model_specs
 
 
@@ -68,11 +68,15 @@ class ValidationFold:
 
 @dataclass(frozen=True)
 class Job:
-    graph: Graph
+    graph: Graph | Branch
     folds: tuple[ValidationFold, ...]
     classes: tuple[str, ...]
     recipes: dict[str, Recipe]
     device: str
+
+    @property
+    def branches(self) -> tuple[Branch, ...]:
+        return (self.graph,) if isinstance(self.graph, Branch) else self.graph.branches
 
 
 def _branch_predictions(branch, fold, codec, recipes, seed, device):
@@ -137,7 +141,7 @@ def evaluate(task, job: Job):
     with industrial_extension_scope(), extension_scope(_manifest()):
         for fold in job.folds:
             outputs = [_branch_predictions(branch, fold, codec, job.recipes, task.seed, job.device)
-                       for branch in job.graph.branches]
+                       for branch in job.branches]
             probs = np.mean([prediction for prediction, _ in outputs], axis=0)
             actual, predicted = codec.encode(fold.score.target), probs.argmax(axis=1)
             scores.append(dict(

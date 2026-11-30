@@ -10,6 +10,7 @@ from time import time
 from ..cyclic_mutations.history import atomic_text
 from ...protocols.json_io import parse_protocol_json
 from .data import canonical_bytes, digest, read_development
+from .protocol import TSC_SEARCH_SPACE_VERSION
 from .runtime import Job, ValidationFold, evaluate
 from .space import initial, proposals, rank
 from .training import Recipe, recipe_grid, training_policy
@@ -168,6 +169,7 @@ def search(session, data, output, budget, seed, receipt_sha256, recipe_decision,
         graph, loss = rank(evaluated.items())[0]
         winner = dict(graph=asdict(graph), graph_sha256=graph.key, loss=loss)
     result = dict(status='complete' if complete else 'incomplete', dataset=panel.dataset, seed=seed,
+                  search_space=TSC_SEARCH_SPACE_VERSION,
                   official_test_used=False, development_sha256=receipt_sha256, generations=generation_records,
                   attempts=[asdict(item) for item in attempts], winner=winner,
                   recipes_sha256=digest(canonical_bytes(recipe_decision)))

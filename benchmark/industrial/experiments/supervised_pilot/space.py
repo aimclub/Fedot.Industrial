@@ -13,10 +13,12 @@ class Branch:
     parameter: int = 0
 
     def __post_init__(self):
-        if self.operations not in ANCHOR_OPERATIONS:
+        if self.operations not in ANCHOR_OPERATIONS and self.operations != MINIROCKET_LOGREG:
             raise ValueError('Unsupported transformation or estimator sequence')
         if type(self.parameter) is not int or self.parameter not in range(4):
             raise ValueError('Unsupported node parameter')
+        if self.parameter and self.operations == MINIROCKET_LOGREG:
+            raise ValueError('MiniRocket baseline parameters are fixed')
         if self.parameter and self.head in NEURAL:
             raise ValueError('Neural recipes are frozen after generation zero')
 
@@ -26,12 +28,14 @@ class Branch:
 
 
 NEURAL = frozenset(('cnn2d_classifier', 'tsc_inception', 'tsc_resnet'))
+MINIROCKET_LOGREG = ('minirocket_extractor', 'logreg')
+QUANTILE_LOGREG = ('quantile_extractor_torch', 'logreg')
+RQA_LOGREG = ('recurrence_rqa', 'logreg')
 ANCHOR_OPERATIONS = (
-    ('quantile_extractor_torch', 'logreg'),
+    QUANTILE_LOGREG,
     ('fourier_basis', 'quantile_extractor_torch', 'logreg'),
     ('wavelet_basis', 'quantile_extractor_torch', 'logreg'),
-    ('minirocket_extractor', 'logreg'),
-    ('recurrence_rqa', 'logreg'),
+    RQA_LOGREG,
     ('recurrence_rqa', 'pilot_rf'),
     ('recurrence_image', 'cnn2d_classifier'),
     ('tsc_inception',),
@@ -48,6 +52,8 @@ class Graph:
         if (not 1 <= len(self.branches) <= 3 or self.branches != tuple(sorted(self.branches))
                 or len({branch.operations for branch in self.branches}) != len(self.branches)):
             raise ValueError('A graph must have one to three distinct, canonically sorted branches')
+        if any(branch.operations == MINIROCKET_LOGREG for branch in self.branches):
+            raise ValueError('MiniRocket is reserved for standalone TSC assessment')
 
     @classmethod
     def of(cls, branches):
@@ -67,11 +73,13 @@ def parse_graph(value):
 
 
 def initial():
-    return tuple(Graph((Branch(ops),)) for ops in ANCHOR_OPERATIONS)
+    single_branches = tuple(Graph((Branch(ops),)) for ops in ANCHOR_OPERATIONS)
+    ensemble = Graph.of((Branch(QUANTILE_LOGREG), Branch(RQA_LOGREG)))
+    return (*single_branches, ensemble)
 
 
 def proposals(population, seen, count, *, tune, rng: Random):
-    anchors = tuple(candidate.branches[0] for candidate in initial())
+    anchors = tuple(Branch(operations) for operations in ANCHOR_OPERATIONS)
     choices = []
     for parent in population:
         if tune:
