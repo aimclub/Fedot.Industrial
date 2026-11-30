@@ -13,10 +13,12 @@ class Branch:
     parameter: int = 0
 
     def __post_init__(self):
-        if self.operations not in ANCHOR_OPERATIONS + REGRESSION_OPERATIONS:
+        if self.operations not in (*ANCHOR_OPERATIONS, *REGRESSION_OPERATIONS, MINIROCKET_LOGREG):
             raise ValueError('Unsupported transformation or estimator sequence')
         if type(self.parameter) is not int or self.parameter not in range(4):
             raise ValueError('Unsupported node parameter')
+        if self.parameter and self.operations == MINIROCKET_LOGREG:
+            raise ValueError('MiniRocket baseline parameters are fixed')
         if self.parameter and self.head in NEURAL:
             raise ValueError('Neural recipes are frozen after generation zero')
 
@@ -27,12 +29,14 @@ class Branch:
 
 NEURAL = frozenset(('cnn2d_classifier', 'tsc_inception', 'tsc_resnet', 'cnn2d_regressor',
                     'tser_inception', 'tser_resnet'))
+MINIROCKET_LOGREG = ('minirocket_extractor', 'logreg')
+QUANTILE_LOGREG = ('quantile_extractor_torch', 'logreg')
+RQA_LOGREG = ('recurrence_rqa', 'logreg')
 ANCHOR_OPERATIONS = (
-    ('quantile_extractor_torch', 'logreg'),
+    QUANTILE_LOGREG,
     ('fourier_basis', 'quantile_extractor_torch', 'logreg'),
     ('wavelet_basis', 'quantile_extractor_torch', 'logreg'),
-    ('minirocket_extractor', 'logreg'),
-    ('recurrence_rqa', 'logreg'),
+    RQA_LOGREG,
     ('recurrence_rqa', 'pilot_rf'),
     ('recurrence_image', 'cnn2d_classifier'),
     ('tsc_inception',),
@@ -61,6 +65,8 @@ class Graph:
         if (not 1 <= len(self.branches) <= 3 or self.branches != tuple(sorted(self.branches))
                 or len({branch.operations for branch in self.branches}) != len(self.branches)):
             raise ValueError('A graph must have one to three distinct, canonically sorted branches')
+        if any(branch.operations == MINIROCKET_LOGREG for branch in self.branches):
+            raise ValueError('MiniRocket is reserved for standalone TSC assessment')
         if len({branch.operations in REGRESSION_OPERATIONS for branch in self.branches}) != 1:
             raise ValueError('A graph cannot combine classification and regression heads')
 
@@ -86,11 +92,17 @@ def parse_graph(value):
 
 
 def initial(*, regression=False):
-    return tuple(Graph((Branch(ops),)) for ops in (REGRESSION_OPERATIONS if regression else ANCHOR_OPERATIONS))
+    operations = REGRESSION_OPERATIONS if regression else ANCHOR_OPERATIONS
+    single_branches = tuple(Graph((Branch(ops),)) for ops in operations)
+    if regression:
+        return single_branches
+    ensemble = Graph.of((Branch(QUANTILE_LOGREG), Branch(RQA_LOGREG)))
+    return (*single_branches, ensemble)
 
 
 def proposals(population, seen, count, *, tune, rng: Random, regression=False):
-    anchors = tuple(candidate.branches[0] for candidate in initial(regression=regression))
+    operations = REGRESSION_OPERATIONS if regression else ANCHOR_OPERATIONS
+    anchors = tuple(Branch(ops) for ops in operations)
     choices = []
     for parent in population:
         if tune:
