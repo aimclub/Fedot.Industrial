@@ -5,7 +5,7 @@ import csv
 from io import BytesIO, StringIO
 from pathlib import Path
 from urllib.request import urlopen
-from zipfile import ZipFile
+from zipfile import BadZipFile, ZipFile
 
 import numpy as np
 
@@ -75,7 +75,7 @@ def verify(freeze_file, test_root, source_root, output):
                     matches[role] = _same_ts(name, path, archive.read(key))
             matches['sealed_train'] = receipt['assets'][name]['official_train_match']
             rows.append(dict(dataset=name, compatible=all(matches.values()), archive=url, matches=matches))
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, BadZipFile) as error:
             rows.append(dict(dataset=name, compatible=False, archive=url, reason=str(error)))
     write_record(output, dict(freeze_sha256=freeze['sha256'], rows=rows))
 
