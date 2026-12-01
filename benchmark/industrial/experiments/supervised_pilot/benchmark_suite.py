@@ -58,9 +58,10 @@ def main(argv=None):
         selected = cases if args.dataset is None else {args.dataset: cases[args.dataset]}
         evaluate_train(selected, args.output, revision)
     elif args.action == 'structure':
-        from .suite_structure import compare_structure
+        from .suite_structure import compare_spd, compare_structure
         selected = cases if args.dataset is None else {args.dataset: cases[args.dataset]}
         compare_structure(selected, args.output, revision)
+        compare_spd(selected, args.output)
     elif args.action == 'engineering':
         from .suite_engineering import engineering
         engineering(cases, args.output, revision)

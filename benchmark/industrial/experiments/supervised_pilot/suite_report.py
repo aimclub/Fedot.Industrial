@@ -1,0 +1,284 @@
+"""Render the signed comparison receipts as an offline HTML and CSV report."""
+
+import argparse
+import base64
+import csv
+from html import escape
+from pathlib import Path
+from statistics import median
+from tempfile import TemporaryDirectory
+
+from .data import canonical_bytes, digest
+from .execution import _history_graph, read_record
+from .space import parse_graph
+from .suite_data import DATASETS, TSER
+from .suite_search import ARMS, SEEDS
+from .suite_structure import MODES
+
+LABELS = {'control': 'Обычный поиск', 'expanded': 'Расширенный поиск', 'quantile': 'Квантили + модель',
+          'minirocket': 'MiniRocket + модель', 'classical-dag': 'Классический DAG',
+          'expanded-strongest-branch': 'Сильнейшая ветвь', 'tree': 'Дерево', 'shared': 'Общий узел',
+          'bypass': 'Обход разрешён'}
+
+
+def _read(path):
+    return read_record(path) if path.is_file() else {}
+
+
+def _number(value):
+    return '—' if value is None else format(value, '.5g').replace('.', ',')
+
+
+def _label(key):
+    return LABELS.get(key, key)
+
+
+def _table(headers, rows):
+    def make_row(tag, cells):
+        return '<tr>' + ''.join(f'<{tag}>{escape(str(cell))}</{tag}>' for cell in cells) + '</tr>'
+    return ('<div class="table"><table><thead>' + make_row('th', headers) + '</thead><tbody>'
+            + ''.join(make_row('td', row) for row in rows) + '</tbody></table></div>')
+
+
+def _primary(dataset):
+    return 'rmse' if dataset in TSER else 'balanced_accuracy'
+
+
+def _experiment(root):
+    paired, structures, official = [], [], []
+    for data in DATASETS:
+        for seed in SEEDS:
+            for arm in ARMS:
+                path = root / 'quality' / data / str(seed) / arm
+                run = _read(path / 'search.json')
+                assess = _read(path / 'assessment.json')
+                results = {r['candidate_id']: r['value']['folds'][0] for r in assess.get('results', ())
+                           if r['status'] == 'succeeded'}
+                quantities = results.get('winner', {})
+                single = results.get('strongest_branch', {})
+                paired.append(dict(dataset=data, seed=seed, arm=arm,
+                                   status=run.get('status', 'failed' if (path / 'failure.json').exists()
+                                                  else 'missing'),
+                                   evaluated=sum(row.get('evaluated', 0) for row in run.get('generations', ())),
+                                   internal_loss=(run.get('winner') or {}).get('loss'),
+                                   heldout_metric=quantities.get(_primary(data)),
+                                   strongest=single.get(_primary(data)),
+                                   heldout_secondary=quantities.get('mae' if data in TSER else 'log_loss'),
+                                   seconds=_read(path / 'elapsed.json').get('seconds')))
+            for mode in MODES:
+                path = root / 'structure' / data / str(seed) / mode
+                row = _read(path / 'result.json')
+                results = (row.get('assessment') or {}).get('folds', [{}])[0]
+                structures.append(dict(dataset=data, seed=seed, mode=mode,
+                                       status=row.get('status', 'failed' if (path / 'failure.json').exists()
+                                                      else 'missing'),
+                                       evaluated=row.get('candidates'), heldout_metric=results.get(_primary(data)),
+                                       seconds=row.get('seconds'), visits=row.get('node_visits')))
+        for path in sorted((root / 'official' / data).glob('*.json')):
+            row = _read(path)
+            if not row.get('official_test_used'):
+                continue
+            result = row['result']
+            metrics = (result.get('value') or {}).get('folds', [{}])[0]
+            official.append(dict(dataset=data, model=row['model'], seed=row['seed'], status=result['status'],
+                                 test_rows=row['test_rows'], accuracy=metrics.get('accuracy'),
+                                 balanced_accuracy=metrics.get('balanced_accuracy'), rmse=metrics.get('rmse'),
+                                 mae=metrics.get('mae'), test_sha256=row['test_sha256'], record=row))
+    return paired, structures, official
+
+
+def _match(paired, data):
+    rows = {(r['seed'], r['arm']): r for r in paired if r['dataset'] == data and r['status'] == 'complete'}
+    result = []
+    for seed in SEEDS:
+        a = rows.get((seed, 'control'))
+        b = rows.get((seed, 'expanded'))
+        if a and b and a['heldout_metric'] is not None and b['heldout_metric'] is not None:
+            result.append((a, b))
+    return result
+
+
+def _references(path, dataset):
+    with path.open(newline='', encoding='utf-8-sig') as source:
+        return {r['model_name']: float(r['metric_value']) for r in csv.DictReader(source)
+                if r['dataset_name'] == dataset and r['metric_name'] == 'accuracy'
+                and r['split_protocol'] == 'standard_ucr'}
+
+
+def _legacy_tser(path):
+    if path is None:
+        return []
+    with path.open(newline='', encoding='utf-8-sig') as source:
+        rows = [row for row in csv.DictReader(source, delimiter=';')
+                if row['ds/type'] in TSER and row['algorithm'] == 'average']
+    archive = []
+    for row in rows:
+        published = [(float(value.replace(',', '.')), name.removesuffix('_RMSE')) for name, value in row.items()
+                     if name and name.endswith('_RMSE') and value]
+        score, method = min(published)
+        archive.append((row['ds/type'], row['Industrial_baseline_model'], row['Industrial_baseline features'],
+                        f'{method}: {_number(score)}'))
+    return archive
+
+
+def _spd(root, dataset):
+    record = _read(root / 'spd' / f'{dataset}.json')
+    metric = _primary(dataset)
+    rows = record.get('rows', ())
+    if not rows:
+        return '<p>Сопоставление SPD недоступно.</p>'
+    outcomes = [(seed, metric, *(_number(median(row['metrics'][name][metric] for row in rows
+                                               if row['seed'] == seed))
+                                 for name in ('global', 'global_ensemble'))) for seed in SEEDS]
+    return _table(('Seed', 'Метрика', 'Глобальная модель', 'Два режима с общей опорой'), outcomes)
+
+
+def _render_graph(root, data, record):
+    from .dag import parse_dag
+    from golem.core.optimisers.opt_history_objects.opt_history import OptHistory
+
+    spec = record['record']
+    kind, graph = spec['kind'], spec['graph']
+    if kind == 'branch':
+        return ''
+    try:
+        import matplotlib
+        matplotlib.use('Agg')
+        from matplotlib import pyplot as plt
+        with TemporaryDirectory() as scratch:
+            path = Path(scratch)
+            drawing = path / 'graph.png'
+            value = parse_dag(graph).to_history_graph() if kind == 'dag' else _history_graph(parse_graph(graph))
+            value.show(save_path=str(drawing), dpi=135)
+            images = [('Итоговый граф', drawing)]
+            if kind == 'graph':
+                history = root / 'quality' / data / str(spec['seed']) / spec['model'] / 'opt_history.json'
+                if history.is_file():
+                    plot = path / 'fitness.png'
+                    OptHistory.load(history).show.fitness_line(save_path=str(plot))
+                    images.append(('Динамика целевой метрики', plot))
+            result = ''.join(f'<figure><img alt="{label}" loading="lazy" src="data:image/png;base64,'
+                             + base64.b64encode(image.read_bytes()).decode() + f'"><figcaption>{label}</figcaption>'
+                             + '</figure>' for label, image in images if image.is_file())
+            plt.close('all')
+            return result
+    except Exception as exc:
+        print(f'{data}/{spec["model"]}: FEDOT rendering: {type(exc).__name__}: {exc}', flush=True)
+        return '<p>Изображение не построено; структура и исходная история сохранены в архиве.</p>'
+
+
+def _csv(path, rows):
+    if not rows:
+        return
+    keys = [key for key in rows[0] if key != 'record']
+    with path.open('w', newline='', encoding='utf-8-sig') as file:
+        output = csv.DictWriter(file, keys, extrasaction='ignore')
+        output.writeheader()
+        output.writerows(rows)
+
+
+def render(root, report, reference, tser_reference=None):
+    paired, structures, official = _experiment(root)
+    freeze = _read(root / 'frozen-candidates.json')
+    if freeze and digest(canonical_bytes(freeze['payload'])) != freeze['sha256']:
+        raise ValueError('The report freeze fingerprint does not match')
+    for row in official:
+        if not freeze or row['record']['freeze_sha256'] != freeze['sha256']:
+            raise ValueError('Official result is not bound to the report freeze')
+    report.mkdir(parents=True, exist_ok=True)
+    _csv(report / 'paired-train.csv', paired)
+    _csv(report / 'structures-train.csv', structures)
+    _csv(report / 'official-test.csv', official)
+    coverage, comparison, sections = [], [], []
+    for data in DATASETS:
+        pairs = _match(paired, data)
+        current = [r for r in official if r['dataset'] == data and r['status'] == 'succeeded']
+        main_metric = 'rmse' if data in TSER else 'accuracy'
+        values = {r['model']: r[main_metric] for r in current}
+        references = _references(reference, data) if data not in TSER and data != 'BasicMotions' else {}
+        coverage.append((data, f'{len(pairs)}/2', f'{len(current)}',
+                         _number(median(b['heldout_metric'] - a['heldout_metric'] for a, b in pairs)
+                                 if pairs else None)))
+        best = max(references.items(), key=lambda row: row[1]) if references else None
+        e = values.get('expanded')
+        place = 1 + sum(score > e + .00005 for score in references.values()) if references and e is not None else None
+        comparison.append((data, main_metric, _number(values.get('control')), _number(e),
+                           _number(values.get('quantile')), _number(values.get('minirocket')),
+                           _number(references.get('Mantis')), f'{best[0]}: {_number(best[1])}' if best else '—',
+                           '—' if place is None else f'{place}/{len(references) + 1}'))
+        details = [(r['seed'], _label(r['arm']), r['status'], r['evaluated'],
+                    _number(r['heldout_metric']), _number(r['heldout_secondary']), _number(r['strongest']),
+                    _number(r['seconds'])) for r in paired if r['dataset'] == data]
+        shape = [(r['seed'], _label(r['mode']), r['status'], _number(r['heldout_metric']), r['visits'],
+                  _number(r['seconds'])) for r in structures if r['dataset'] == data]
+        graphs = ''.join(f'<details><summary>{escape(_label(r["model"]))} · seed {r["seed"]}</summary>'
+                         + _render_graph(root, data, r) + '</details>' for r in current
+                         if r['record']['kind'] in ('graph', 'dag'))
+        test = [(_label(r['model']), r['test_rows'], _number(r[main_metric]),
+                  _number(r['mae'] if data in TSER else r['balanced_accuracy'])) for r in current]
+        sections.append(f'<section id="{data}"><h2>{data}</h2><h3>Парный поиск · отложенный TRAIN</h3>'
+                        + _table(('Seed', 'Вариант', 'Статус', 'Оценок', _primary(data),
+                                  'MAE / log loss', 'Одиночная ветвь', 'Время, с'), details)
+                        + '<h3>Классический граф · отложенный TRAIN</h3>'
+                        + _table(('Seed', 'Структура', 'Статус', _primary(data), 'Вызовы узлов', 'Время, с'), shape)
+                        + '<h3>SPD · отдельная проверка на TRAIN</h3>' + _spd(root, data)
+                        + '<h3>Официальный TEST</h3>'
+                        + _table(('Модель', 'Объектов', main_metric, 'MAE / сбалансированная точность'), test)
+                        + graphs + '</section>')
+    technical = []
+    for p in sorted((root / 'engineering').glob('tail-*.json')):
+        trials = _read(p)['trials']
+        times = [[t['summary']['last_evaluation_seconds'] for t in trials if t['mode'] == mode]
+                 for mode in ('whole', 'folds')]
+        technical.append((p.stem[5:], *(' / '.join(map(_number, row)) for row in times)))
+    cache = _read(root / 'engineering' / 'cache.json')
+    header = ('<!doctype html><html lang="ru"><meta charset="utf-8">'
+              '<meta name="viewport" content="width=device-width, initial-scale=1">'
+              '<title>Industrial · TSC и TSER</title><style>'
+              'body{margin:0;color:#17252b;background:#f6f9fa;font:15px/1.55 system-ui}'
+              'main{max-width:1260px;margin:auto;padding:28px 20px}h1,h2,h3{line-height:1.2}'
+              'section{padding:1rem 0;border-top:1px solid #cbd9dc}.table{overflow:auto}'
+              'table{border-collapse:collapse;text-align:left;width:100%;margin-bottom:1.3rem;background:white}'
+              'th,td{padding:8px 11px;border-bottom:1px solid #e4eced;vertical-align:top;white-space:nowrap}'
+              'th{background:#e5efee}nav a{margin-right:1rem}a{color:#17665b}'
+              'summary{cursor:pointer;padding:7px 0}img{max-width:100%;height:auto}'
+              'figure{margin:.5rem 0 1rem}figcaption{color:#46565c}</style><main>')
+    context = _legacy_tser(tser_reference)
+    body = ('<h1>Industrial: классификация и регрессия временных рядов</h1>'
+            '<p>Шесть заранее выбранных наборов. Подбор только на TRAIN; значения на стандартном TEST '
+            'показаны отдельно. Это не полный рейтинг архивов.</p><nav>'
+            + ' '.join(f'<a href="#{d}">{d}</a>' for d in DATASETS) + '</nav>'
+            + '<section><h2>Официальная оценка</h2>'
+            + _table(('Набор', 'Метрика', 'Обычный', 'Расширенный', 'Квантили', 'MiniRocket',
+                      'Mantis', 'Лучший из статьи', 'Место среди моделей статьи'), comparison)
+            + '<p>MiniRocket не входит в поиск. Места для UCR относятся только к таблицам '
+            '<a href="https://arxiv.org/html/2502.15637v2#A4.T18">18–19 работы о Mantis</a>. '
+            'BasicMotions не относится к UCR; непроверенные результаты TSER не входят в рейтинг.</p>'
+            + ('<p>Исторический ориентир Industrial. Эти строки TSER не подтверждены на том же разбиении; '
+               'они приведены вне рейтинга.</p>' + _table(('Набор', 'Прежняя модель, RMSE', 'Прежние признаки, RMSE',
+                                                          'Лучший средний RMSE в сводке'), context) if context else '')
+            + '<h2>Покрытие и разность на TRAIN</h2>'
+            + _table(('Набор', 'Пар', 'Готовых моделей TEST', 'Медиана: расширенный − обычный'), coverage)
+            + '<p>Для TSC положительная разность означает улучшение, для TSER отрицательная.</p></section>'
+            + '<section><h2>Исполнение Dask</h2>'
+            + _table(('Набор', 'Целый граф, с', 'Разбиения, с'), technical)
+            + '<p>Точный повтор классических прогнозов: ' + escape(str(cache.get('exact_classical', '—')))
+            + '; попаданий в кэш: ' + _number(cache.get('cache_hits'))
+            + '; восстановлено готовых квитанций: ' + _number(cache.get('reused_receipts')) + '.</p></section>'
+            + ''.join(sections))
+    (report / 'index.html').write_text(header + body + '</main></html>', encoding='utf-8')
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--receipts', required=True, type=Path)
+    parser.add_argument('--output', required=True, type=Path)
+    parser.add_argument('--ucr-reference', required=True, type=Path)
+    parser.add_argument('--tser-reference', type=Path)
+    args = parser.parse_args(argv)
+    render(args.receipts, args.output, args.ucr_reference, args.tser_reference)
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
