@@ -97,15 +97,17 @@ def test_plateau_stop_remains_in_the_exact_reuse_trace(panel, monkeypatch):
     assert again.trace['route'] == 'exact'
 
 
-def test_cpu_fit_restores_cpu_rng_without_seeding_cuda(panel, monkeypatch):
+@pytest.mark.parametrize('device', ('cpu', 'cpu:0'))
+def test_cpu_fit_restores_cpu_rng_without_accessing_cuda(device, panel, monkeypatch):
     keys, x, y, params = panel
     policy = replace(training_policy(), width=4, depth=1, min_epochs=1, max_epochs=1)
-    params = {**params, 'seed': 19}
+    params = {**params, 'device': device, 'seed': 19}
 
     def forbidden(*args, **kwargs):
-        pytest.fail('A CPU fit must not seed CUDA')
+        pytest.fail('A CPU fit must not access CUDA random state')
 
     monkeypatch.setattr(torch, 'manual_seed', forbidden)
+    monkeypatch.setattr(torch.cuda, 'get_rng_state', forbidden)
     monkeypatch.setattr(torch.cuda, 'manual_seed', forbidden)
     monkeypatch.setattr(torch.cuda, 'manual_seed_all', forbidden)
     state = torch.random.get_rng_state()
