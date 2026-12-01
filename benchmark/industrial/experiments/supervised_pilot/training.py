@@ -4,17 +4,22 @@ from collections import OrderedDict
 from dataclasses import asdict, dataclass
 from functools import lru_cache, partial
 from importlib.resources import files
-from math import isfinite
 
 import numpy as np
 import torch
+from fedot.core.repository.dataset_types import DataTypesEnum as D
+from fedot.core.repository.tasks import TaskTypesEnum as T
+from fedot.extensions import ExternalModelSpec, ModelCapabilities, ModelHyperparamsSchema
 from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 
+from benchmark.industrial.experiments.supervised_pilot.data import canonical_bytes, digest
+from benchmark.industrial.experiments.supervised_pilot.recurrence import RecurrenceImageLayout
+from benchmark.industrial.protocols.json_io import parse_protocol_json
+from fedot_ind.core.models.nn.network_modules.layers.special import InceptionBlock
+from fedot_ind.neural.encoders.config import ConvBlockConfig, EncoderConfig
+from fedot_ind.neural.encoders.encoders import CNNEncoder
 from fedot_ind.neural.training.engine import SupervisedBatch, TrainingPlan, TrainingSession
-from ...protocols.json_io import parse_protocol_json
-from .data import canonical_bytes, digest
-from .recurrence import RecurrenceImageLayout
 
 
 @dataclass(frozen=True)
@@ -33,13 +38,10 @@ class TrainingPolicy:
     cnn_projection: int
 
     def __post_init__(self):
-        ints = (self.min_epochs, self.max_epochs, self.stop_patience, self.plateau_patience,
-                self.width, self.depth, self.cnn_projection, *self.batches, *self.cnn_blocks)
-        if (any(type(value) is not int or value < 1 for value in ints)
-                or self.min_epochs > self.max_epochs or not self.batches or not self.learning_rates
-                or len(self.cnn_blocks) != 2 or not 0 < self.plateau_factor < 1 or not 0 < self.lr_min
-                or any(not isfinite(lr) or lr < self.lr_min for lr in self.learning_rates)):
-            raise ValueError('Invalid supervised training policy')
+        if not 1 <= self.min_epochs <= self.max_epochs or self.stop_patience < 1:
+            raise ValueError('Invalid epoch selection limits')
+        if not self.learning_rates or not self.batches:
+            raise ValueError('The learning rate and batch size grid must not be empty')
 
 
 @lru_cache(maxsize=1)
@@ -51,26 +53,20 @@ def training_policy():
 
 
 @dataclass(frozen=True)
-class Recipe:
+class TrainingHyperparameters:
     learning_rate: float
     batch_size: int
 
-    def __post_init__(self):
-        if not isfinite(self.learning_rate) or self.learning_rate <= 0:
-            raise ValueError('Recipe learning rate must be positive and finite')
-        if type(self.batch_size) is not int or self.batch_size < 1:
-            raise ValueError('Recipe batch size must be a positive integer')
 
-
-def recipe_grid(policy: TrainingPolicy, training_sizes):
-    """Keep every nominal recipe and link it to its identical feasible batch schedule."""
+def learning_rate_batch_grid(policy: TrainingPolicy, training_sizes):
+    """Link each nominal pair to the first pair with the same effective batch sizes."""
     training_sizes = tuple(training_sizes)
     representatives = {}
     for lr in policy.learning_rates:
         for batch in policy.batches:
             signature = lr, tuple(min(batch, size) for size in training_sizes)
-            recipe = Recipe(lr, batch)
-            yield recipe, representatives.setdefault(signature, recipe)
+            pair = TrainingHyperparameters(lr, batch)
+            yield pair, representatives.setdefault(signature, pair)
 
 
 class _Residual1D(nn.Module):
@@ -84,17 +80,18 @@ class _Residual1D(nn.Module):
         return torch.relu(features + self.branch(features))
 
 
-def _network(family, channels, outputs, policy):
+def _network(family, input_shape, outputs, policy):
+    channels = input_shape[0]
     if family == 'cnn2d_classifier':
-        from fedot_ind.neural.encoders.config import ConvBlockConfig, EncoderConfig
-        from fedot_ind.neural.encoders.encoders import CNNEncoder
-
         config = EncoderConfig('cnn', policy.cnn_projection, 4, in_channels=channels, dropout=0.,
                                conv_blocks=tuple(ConvBlockConfig(w, dropout=0.) for w in policy.cnn_blocks))
-        return nn.Sequential(CNNEncoder(config), nn.Linear(policy.cnn_projection, outputs))
+        # Keep both pools usable, including for a 1x1 image in a one-object batch.
+        min_side = 2 ** len(config.conv_blocks)
+        height, width = input_shape[-2:]
+        padding = (0, max(0, min_side - width), 0, max(0, min_side - height))
+        layers = [nn.ReplicationPad2d(padding)] if any(padding) else []
+        return nn.Sequential(*layers, CNNEncoder(config), nn.Linear(policy.cnn_projection, outputs))
     if family == 'tsc_inception':
-        from fedot_ind.core.models.nn.network_modules.layers.special import InceptionBlock
-
         stem = InceptionBlock(input_dim=channels, number_of_filters=policy.width, depth=policy.depth, ks=16)
         width = 4 * policy.width
     elif family == 'tsc_resnet':
@@ -125,12 +122,19 @@ class LabelCodec:
 _TRAINED = OrderedDict()
 
 
+def _seed_training(seed, cuda_device):
+    torch.random.default_generator.manual_seed(seed)
+    if cuda_device is not None:
+        with torch.cuda.device(cuda_device):
+            torch.cuda.manual_seed(seed)
+
+
 class NeuralClassifier:
     def __init__(self, family, params, policy=None):
         self.family = family
         self.params = dict(params)
         self.policy = policy or training_policy()
-        self.recipe = Recipe(params['learning_rate'], params['batch_size'])
+        self.hyperparameters = TrainingHyperparameters(params['learning_rate'], params['batch_size'])
         self.device = torch.device(params['device'])
         if self.device.type not in ('cpu', 'cuda') or (self.device.type == 'cuda' and not torch.cuda.is_available()):
             raise RuntimeError('The explicitly requested training device is unavailable')
@@ -147,20 +151,20 @@ class NeuralClassifier:
                 raise ValueError('A one-dimensional encoder requires the declared time panel')
         return np.ascontiguousarray(array)
 
-    def _init(self, channels):
-        return _network(self.family, channels, self.params['class_count'], self.policy).to(self.device)
+    def _init(self, input_shape):
+        return _network(self.family, input_shape, self.params['class_count'], self.policy).to(self.device)
 
     def _batch_adapter(self, batch):
         return SupervisedBatch(*(value.to(self.device) for value in batch))
 
     def _loader(self, x, y, *, training):
         return DataLoader(TensorDataset(torch.from_numpy(x), torch.from_numpy(y)),
-                          batch_size=self.recipe.batch_size, shuffle=training, drop_last=False,
+                          batch_size=self.hyperparameters.batch_size, shuffle=training, drop_last=False,
                           generator=torch.Generator().manual_seed(self.params['seed']))
 
     def _session(self, x, y, *, epochs, validation=None):
-        model = self._init(x.shape[1])
-        optimizer = torch.optim.AdamW(model.parameters(), lr=self.recipe.learning_rate)
+        model = self._init(x.shape[1:])
+        optimizer = torch.optim.AdamW(model.parameters(), lr=self.hyperparameters.learning_rate)
         session = TrainingSession(TrainingPlan(epochs), model, optimizer, nn.CrossEntropyLoss(),
                                   self._loader(x, y, training=True), validation, batch_adapter=self._batch_adapter)
         return model, optimizer, session
@@ -178,8 +182,8 @@ class NeuralClassifier:
             plateau.step(progress.losses[-1].validation)
             best_epoch = progress.best_epoch
             if epoch >= policy.min_epochs and epoch - best_epoch >= policy.stop_patience:
-                break
-        return tuple(schedule[:best_epoch]), len(schedule)
+                return tuple(schedule[:best_epoch]), epoch, 'patience'
+        return tuple(schedule[:best_epoch]), len(schedule), 'max_epochs'
 
     def fit(self, idx, features, target, params):
         x = self._features(features)
@@ -187,8 +191,7 @@ class NeuralClassifier:
         if raw.shape not in ((len(x),), (len(x), 1)):
             raise ValueError('Expected exactly one class index per object')
         indices = raw.reshape(-1)
-        if (not np.isfinite(indices).all() or np.any(indices % 1)
-                or set(indices) != set(range(self.params['class_count']))):
+        if set(indices) != set(range(self.params['class_count'])):
             raise ValueError('Training targets must cover the declared class map')
         y = indices.astype(np.int64)
         rows = tuple(np.asarray(idx).reshape(-1).tolist())
@@ -200,24 +203,27 @@ class NeuralClassifier:
         score = np.isin(rows, selected)
         identity = digest(canonical_bytes([self.family, self.params, asdict(self.policy), str(torch.__version__),
                                            digest(x.tobytes()), digest(y.tobytes())]))
-        devices = [self.device.index or 0] if self.device.type == 'cuda' else []
-        with torch.random.fork_rng(devices=devices):
-            torch.manual_seed(self.params['seed'])
+        cuda_device = self.device.index
+        if self.device.type == 'cuda' and cuda_device is None:
+            cuda_device = torch.cuda.current_device()
+        with torch.random.fork_rng(devices=[] if cuda_device is None else [cuda_device]):
+            _seed_training(self.params['seed'], cuda_device)
             if identity in _TRAINED:
                 state, previous = _TRAINED[identity]
                 _TRAINED.move_to_end(identity)
-                self.model = self._init(x.shape[1])
+                self.model = self._init(x.shape[1:])
                 self.model.load_state_dict(state)
                 self.trace = {**previous, 'route': 'exact', 'optimizer_steps': 0}
                 return self
-            schedule, tried = self._select(x, y, ~score, score)
-            torch.manual_seed(self.params['seed'])
+            schedule, tried, stop_reason = self._select(x, y, ~score, score)
+            _seed_training(self.params['seed'], cuda_device)
             self.model, optimizer, session = self._session(x, y, epochs=len(schedule))
             for epoch, lr in enumerate(schedule, 1):
                 optimizer.param_groups[0]['lr'] = lr
                 session.run(until_epoch=epoch)
             self.trace = dict(device=str(next(self.model.parameters()).device), route='refit',
                               selected_epoch=len(schedule), searched_epochs=tried, schedule=schedule,
+                              stop_reason=stop_reason,
                               fit_rows=rows, epoch_validation=selected,
                               optimizer_steps=len(schedule) * len(self._loader(x, y, training=True)))
             _TRAINED[identity] = ({k: v.detach().cpu().clone() for k, v in self.model.state_dict().items()}, self.trace)
@@ -232,17 +238,13 @@ class NeuralClassifier:
         self.model.eval()
         with torch.inference_mode():
             return torch.cat([self.model(batch.to(self.device)).softmax(dim=1).cpu()
-                              for batch in x.split(self.recipe.batch_size)]).numpy()
+                              for batch in x.split(self.hyperparameters.batch_size)]).numpy()
 
     def predict(self, features):
         return self.predict_proba(features).argmax(axis=1)
 
 
 def neural_model_specs():
-    from fedot.core.repository.dataset_types import DataTypesEnum as D
-    from fedot.core.repository.tasks import TaskTypesEnum as T
-    from fedot.extensions import ExternalModelSpec, ModelCapabilities, ModelHyperparamsSchema
-
     fields = ('batch_size', 'channels', 'class_count', 'device', 'epoch_validation', 'fit_rows', 'learning_rate',
               'length', 'partition_sha256', 'representation_sha256', 'seed')
     return tuple(
