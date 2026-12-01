@@ -4,7 +4,18 @@ from dataclasses import dataclass
 from functools import partial
 
 import numpy as np
+from fedot.core.repository.dataset_types import DataTypesEnum as D
+from fedot.core.repository.operation_types_repository import get_operation_type_from_id
+from fedot.core.repository.tasks import TaskTypesEnum as T
+from fedot.extensions import (
+    ExtensionContractError, ExtensionError, ExtensionManifest, ExternalModelSpec, ExternalTransformSpec,
+    ModelCapabilities, ModelHyperparamsSchema, TransformCapabilities,
+)
 from scipy.spatial.distance import pdist, squareform
+from sklearn.linear_model import LogisticRegression
+
+from fedot_ind.core.operation.transformation.data.kernel_matrix import TSTransformer, colorise
+from fedot_ind.core.operation.transformation.representation.recurrence.sequences import RecurrenceFeatureExtractor
 
 
 METRICS = ('cosine', 'euclidean', 'canberra')
@@ -14,19 +25,14 @@ WINDOW = 8
 
 @dataclass(frozen=True)
 class RecurrenceImageLayout:
+    """Dimensions of the fixed recurrence_image@1 representation."""
+
     channels: int
     pixels: int
-    version: str = 'recurrence_image@1'
-    metrics: tuple[str, ...] = METRICS
-    window: int = WINDOW
-    stride: int = 1
-    storage: str = 'uint8'
 
     def __post_init__(self):
         if (type(self.channels) is not int or self.channels < 1 or type(self.pixels) is not int
-                or not 1 <= self.pixels <= MAX_POINTS - WINDOW + 1
-                or (self.version, self.metrics, self.window, self.stride, self.storage)
-                != ('recurrence_image@1', METRICS, WINDOW, 1, 'uint8')):
+                or not 1 <= self.pixels <= MAX_POINTS - WINDOW + 1):
             raise ValueError('Unsupported recurrence image layout')
 
     @classmethod
@@ -35,7 +41,7 @@ class RecurrenceImageLayout:
 
     @property
     def image_shape(self):
-        return self.channels * len(self.metrics), self.pixels, self.pixels
+        return self.channels * len(METRICS), self.pixels, self.pixels
 
     def pack(self, image):
         image = np.asarray(image)
@@ -83,8 +89,6 @@ def _cosine_windows(windows):
 
 
 def _image_channel(channel):
-    from fedot_ind.core.operation.transformation.data.kernel_matrix import colorise
-
     windows = _windows(channel)
     distances = (_cosine_windows(windows), pdist(windows, 'euclidean'), pdist(windows, 'canberra'))
     if not all(np.isfinite(values).all() for values in distances):
@@ -93,11 +97,6 @@ def _image_channel(channel):
 
 
 def _rqa_channel(channel):
-    from fedot_ind.core.operation.transformation.data.kernel_matrix import TSTransformer
-    from fedot_ind.core.operation.transformation.representation.recurrence.sequences import (
-        RecurrenceFeatureExtractor,
-    )
-
     windows = _windows(channel)
     distances = squareform(pdist(windows, 'euclidean'))
     maximum = distances.max()
@@ -131,18 +130,14 @@ def _transform_factory(image, params):
 
 
 def _logreg_factory(params):
-    from sklearn.linear_model import LogisticRegression
-
     return LogisticRegression(C=params['C'], max_iter=1000)
 
 
 def build_pilot_pipeline(builder, *, regression=False):
     """Check packed recurrence edges before FEDOT adapts the graph."""
-    from fedot.extensions import ExtensionContractError, ExtensionError
-
     decoder = 'cnn2d_regressor' if regression else 'cnn2d_classifier'
     pending = list(builder.heads)
-    if any(node.name == 'recurrence_image' for node in pending):
+    if any(get_operation_type_from_id(node.name) == 'recurrence_image' for node in pending):
         raise ExtensionContractError(ExtensionError('invalid_consumer', f'recurrence_image must feed {decoder}'))
     visited = set()
     while pending:
@@ -151,9 +146,10 @@ def build_pilot_pipeline(builder, *, regression=False):
             continue
         visited.add(node)
         parents = node.nodes_from
-        has_image = any(parent.name == 'recurrence_image' for parent in parents)
-        if has_image or node.name in ('cnn2d_classifier', 'cnn2d_regressor'):
-            if node.name != decoder or not has_image or len(parents) != 1:
+        operation = get_operation_type_from_id(node.name)
+        has_image = any(get_operation_type_from_id(parent.name) == 'recurrence_image' for parent in parents)
+        if has_image or operation in ('cnn2d_classifier', 'cnn2d_regressor'):
+            if operation != decoder or not has_image or len(parents) != 1:
                 raise ExtensionContractError(ExtensionError(
                     'invalid_consumer', f'{decoder} requires exactly one recurrence_image parent; got {node.name}',
                 ))
@@ -169,13 +165,6 @@ def build_pilot_pipeline(builder, *, regression=False):
 
 
 def recurrence_manifest(models=()):
-    from fedot.core.repository.dataset_types import DataTypesEnum as D
-    from fedot.core.repository.tasks import TaskTypesEnum as T
-    from fedot.extensions import (
-        ExtensionManifest, ExternalModelSpec, ExternalTransformSpec, ModelCapabilities,
-        ModelHyperparamsSchema, TransformCapabilities,
-    )
-
     def spec(name, *, image, output):
         capability = TransformCapabilities((T.classification, T.regression), (D.ts,), output, requires_fit=False)
         parameters = ModelHyperparamsSchema(required=('channels', 'length') if image else ())
