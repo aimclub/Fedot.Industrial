@@ -11,6 +11,7 @@ from benchmark.industrial.protocols.schema import ProtocolError, array, fields, 
 
 
 TSC_VERSION = 'tsc_evolution_pilot@1'
+TSC_SEARCH_SPACE_VERSION = 'tsc_search_no_minirocket@1'
 
 
 @dataclass(frozen=True)

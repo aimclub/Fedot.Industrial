@@ -171,7 +171,7 @@ def build_pilot_pipeline(builder, *, regression=False):
     return builder.build()
 
 
-def recurrence_manifest(models=()):
+def recurrence_manifest(models=(), transforms=()):
     def spec(name, *, image, output):
         capability = TransformCapabilities((T.classification, T.regression), (D.ts,), output, requires_fit=False)
         parameters = ModelHyperparamsSchema(required=('channels', 'length') if image else ())
@@ -182,5 +182,5 @@ def recurrence_manifest(models=()):
     return ExtensionManifest(
         'industrial_supervised_pilot', '1.0.0', module=__name__, models=(logreg, *models),
         transforms=(spec('recurrence_rqa', image=False, output=D.tabular),
-                    spec('recurrence_image', image=True, output=D.image)),
+                    spec('recurrence_image', image=True, output=D.image), *transforms),
     )
