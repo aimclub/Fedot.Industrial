@@ -49,6 +49,7 @@ def _evaluate(fold, classes, spec, device, seed, learning_rate, batch_size):
     model = model_class('cnn2d_classifier', config)
     cuda = device == 'cuda:0'
     if cuda:
+        torch.cuda.init()
         torch.cuda.reset_peak_memory_stats(device)
     started = perf_counter()
     model.fit(config['fit_rows'], fit, codec.encode(fold.fit.target), config)
