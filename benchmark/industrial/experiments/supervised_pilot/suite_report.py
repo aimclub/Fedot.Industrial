@@ -201,7 +201,7 @@ def _csv(path, rows):
         output.writerows(rows)
 
 
-def render(root, report, reference, tser_reference=None, test_sources=None):
+def render(root, report, reference, tser_reference=None, test_sources=None, aeon=None, aeon_verification=None):
     paired, structures, official = _experiment(root)
     freeze = _read(root / 'frozen-candidates.json')
     if freeze and digest(canonical_bytes(freeze['payload'])) != freeze['sha256']:
@@ -220,6 +220,12 @@ def render(root, report, reference, tser_reference=None, test_sources=None):
     _csv(report / 'structures-train.csv', structures)
     _csv(report / 'official-test.csv', official)
     coverage, comparison, sections = [], [], []
+    tser_rank = []
+    aeon_data = _read(aeon).get('rows', []) if aeon is not None else []
+    verified = _read(aeon_verification) if aeon_verification is not None else {}
+    if verified and (not freeze or verified['freeze_sha256'] != freeze['sha256']):
+        raise ValueError('TSER reference verification differs from the frozen cohort')
+    comparable_tser = {r['dataset'] for r in verified.get('rows', []) if r['compatible']}
     for data in DATASETS:
         pairs = _match(paired, data)
         current = [r for r in official if r['dataset'] == data and r['status'] == 'succeeded']
@@ -238,6 +244,14 @@ def render(root, report, reference, tser_reference=None, test_sources=None):
                            _number(values.get('quantile')), _number(values.get('minirocket')),
                            _number(references.get('Mantis')), f'{best[0]}: {_number(best[1])}' if best else '—',
                            '—' if place is None else f'{place}/{len(references) + 1}'))
+        if data in TSER:
+            results = [(r['rmse'], r['model']) for r in aeon_data if r['dataset'] == data and r['split'] == 0]
+            best_tser = min(results) if results else None
+            can_compare = data in comparable_tser and e is not None and results
+            rank = 1 + sum(score < e - 1e-12 for score, _ in results) if can_compare else None
+            tser_rank.append((data, 'да' if data in comparable_tser else 'не подтверждено',
+                              _number(e), f'{best_tser[1]}: {_number(best_tser[0])}' if best_tser else '—',
+                              '—' if rank is None else f'{rank}/{len(results) + 1}'))
         details = [(r['seed'], _label(r['arm']), r['status'], r['evaluated'],
                     _number(r['heldout_metric']), _number(r['heldout_secondary']), _number(r['strongest']),
                     _number(r['seconds'])) for r in paired if r['dataset'] == data]
@@ -286,6 +300,10 @@ def render(root, report, reference, tser_reference=None, test_sources=None):
             + '<p>MiniRocket не входит в поиск. Места для UCR относятся только к таблицам '
             '<a href="https://arxiv.org/html/2502.15637v2#A4.T18">18–19 работы о Mantis</a>. '
             'BasicMotions не относится к UCR; непроверенные результаты TSER не входят в рейтинг.</p>'
+            + ('<p>TSER: опубликованный RMSE на первом, стандартном разбиении '
+               '<a href="https://timeseriesclassification.com/results/ReferenceResults/regression/rmse/">aeon</a>.'
+               '</p>' + _table(('Набор', 'Совпадение данных', 'Расширенный Industrial', 'Лучший из архива',
+                                'Место среди строк aeon'), tser_rank) if aeon_data else '')
             + ('<p>Исторический ориентир Industrial. Эти строки TSER не подтверждены на том же разбиении; '
                'они приведены вне рейтинга.</p>' + _table(('Набор', 'Прежняя модель, RMSE', 'Прежние признаки, RMSE',
                                                           'Лучший средний RMSE в сводке'), context) if context else '')
@@ -311,8 +329,11 @@ def main(argv=None):
     parser.add_argument('--ucr-reference', required=True, type=Path)
     parser.add_argument('--tser-reference', type=Path)
     parser.add_argument('--test-sources', type=Path)
+    parser.add_argument('--aeon', type=Path)
+    parser.add_argument('--aeon-verification', type=Path)
     args = parser.parse_args(argv)
-    render(args.receipts, args.output, args.ucr_reference, args.tser_reference, args.test_sources)
+    render(args.receipts, args.output, args.ucr_reference, args.tser_reference, args.test_sources,
+           args.aeon, args.aeon_verification)
     return 0
 
 

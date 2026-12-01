@@ -73,7 +73,9 @@ def _choose(case, root):
         best = min(structures, key=lambda row: (row['winner']['value']['loss'], row['seed'],
                                                 MODES.index(row['mode'])))
         models.append(_model('classical-dag', 'dag', parse_dag(best['winner']['graph']), best['seed']))
+    _, receipt = read_development(case.path('development'), case.development)
     return dict(dataset=case.dataset, regression=case.regression, development=case.development,
+                train_asset_sha256=receipt['train_sha256'],
                 assessment=case.assessment, matched_seeds=sorted(by_seed), models=models, recipes=recipes(case))
 
 
@@ -119,6 +121,8 @@ def _score_models(case, row, test_root, root, freeze_hash, test_identity):
     if not remaining:
         return
     dev, description = read_development(case.path('development'), case.development)
+    if description['train_sha256'] != row['train_asset_sha256']:
+        raise ValueError('The verified official TRAIN source changed after freezing')
     inside = read_assessment(case.path('assessment'), case.assessment, dev, description)
     train = combine_official_train(dev, inside)
     classes = tuple(description['classes'])
