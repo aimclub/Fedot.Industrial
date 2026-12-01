@@ -215,6 +215,39 @@ def _render_graph(root, data, record):
         return '<p>Изображение не построено; структура и исходная история сохранены в архиве.</p>'
 
 
+def _observed_vs_predicted(current):
+    samples = [r for r in current if r['model'] in ('control', 'expanded', 'minirocket')
+               and r['record'].get('test_target')]
+    if not samples or samples[0]['dataset'] not in TSER:
+        return ''
+    import matplotlib
+    matplotlib.use('Agg')
+    from matplotlib import pyplot as plt
+    from io import BytesIO
+
+    fig, axis = plt.subplots(figsize=(6.1, 4))
+    palette = {'control': '#49648a', 'expanded': '#218578', 'minirocket': '#bd7a2c'}
+    bounds = []
+    for row in samples:
+        actual = row['record']['test_target']
+        predicted = row['record']['result']['value']['folds'][0]['predictions']
+        bounds.extend((min(actual), max(actual), min(predicted), max(predicted)))
+        axis.scatter(actual, predicted, label=_label(row['model']), color=palette[row['model']], s=15, alpha=.65)
+    diagonal = (min(bounds), max(bounds))
+    axis.plot(diagonal, diagonal, '--', color='#687478', linewidth=1)
+    axis.set(xlabel='Наблюдаемое значение', ylabel='Предсказание')
+    axis.legend(frameon=False, loc='best', fontsize=9)
+    axis.grid(alpha=.2)
+    fig.tight_layout()
+    stream = BytesIO()
+    fig.savefig(stream, format='png', dpi=140)
+    plt.close(fig)
+    image = base64.b64encode(stream.getvalue()).decode()
+    return ('<figure><img alt="Прогноз и фактическое значение на официальном TEST" loading="lazy" '
+            f'src="data:image/png;base64,{image}"><figcaption>Предсказания регрессии на официальном TEST. '
+            'Пунктир: точное совпадение.</figcaption></figure>')
+
+
 def _csv(path, rows):
     if not rows:
         return
@@ -295,6 +328,7 @@ def render(root, report, reference, tser_reference=None, test_sources=None, aeon
                         + '<h3>SPD · отдельная проверка на TRAIN</h3>' + _spd(root, data)
                         + '<h3>Официальный TEST</h3>'
                         + _table(('Модель', 'Объектов', main_metric, 'MAE / сбалансированная точность'), test)
+                        + _observed_vs_predicted(current)
                         + graphs + '</section>')
     technical = []
     for p in sorted((root / 'engineering').glob('tail-*.json')):
