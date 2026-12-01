@@ -4,9 +4,20 @@ import argparse
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
+import numpy as np
+
 from .data import canonical_bytes, digest
 from .execution import read_record, write_record
-from .suite_data import DATASETS, read_ucr_zip
+from .suite_data import DATASETS, _ts_classification, _tsv_panel, read_ucr_zip
+
+
+def _ucr_match(dataset, tsv, ucr_zip):
+    a = _tsv_panel(tsv, dataset, 'TEST')
+    b = _ts_classification(read_ucr_zip(ucr_zip, dataset, 'TEST'), Path(f'{dataset}_TEST.ts'), dataset)
+    if a.features.shape != b.features.shape or not np.allclose(a.features, b.features, atol=1e-8, rtol=2e-6):
+        return False
+    pairs = set(zip(a.target, b.target, strict=True))
+    return len(pairs) == len(set(a.target)) == len(set(b.target))
 
 
 def export_test(freeze, ucr_zip, archive_root, output):
@@ -26,7 +37,8 @@ def export_test(freeze, ucr_zip, archive_root, output):
         destination = output / relative
         destination.parent.mkdir(exist_ok=True)
         destination.write_bytes(raw)
-        sources[name] = dict(path=relative, sha256=digest(raw))
+        comparable = _ucr_match(name, raw, ucr_zip) if suffix == 'tsv' else name == 'Coffee'
+        sources[name] = dict(path=relative, sha256=digest(raw), standard_ucr_verified=comparable)
     write_record(output / 'test-sources.json', dict(freeze_sha256=record['sha256'], assets=sources))
 
 

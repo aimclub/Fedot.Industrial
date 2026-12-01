@@ -177,7 +177,7 @@ def _csv(path, rows):
         output.writerows(rows)
 
 
-def render(root, report, reference, tser_reference=None):
+def render(root, report, reference, tser_reference=None, test_sources=None):
     paired, structures, official = _experiment(root)
     freeze = _read(root / 'frozen-candidates.json')
     if freeze and digest(canonical_bytes(freeze['payload'])) != freeze['sha256']:
@@ -185,6 +185,12 @@ def render(root, report, reference, tser_reference=None):
     for row in official:
         if not freeze or row['record']['freeze_sha256'] != freeze['sha256']:
             raise ValueError('Official result is not bound to the report freeze')
+    test_assets = {}
+    if test_sources is not None:
+        sources = read_record(test_sources)
+        if not freeze or sources['freeze_sha256'] != freeze['sha256']:
+            raise ValueError('Report TEST source differs from the frozen cohort')
+        test_assets = sources['assets']
     report.mkdir(parents=True, exist_ok=True)
     _csv(report / 'paired-train.csv', paired)
     _csv(report / 'structures-train.csv', structures)
@@ -201,7 +207,9 @@ def render(root, report, reference, tser_reference=None):
                                  if pairs else None)))
         best = max(references.items(), key=lambda row: row[1]) if references else None
         e = values.get('expanded')
-        place = 1 + sum(score > e + .00005 for score in references.values()) if references and e is not None else None
+        compatible = test_assets.get(data, {}).get('standard_ucr_verified')
+        place = (1 + sum(score > e + .00005 for score in references.values())
+                 if references and e is not None and compatible else None)
         comparison.append((data, main_metric, _number(values.get('control')), _number(e),
                            _number(values.get('quantile')), _number(values.get('minirocket')),
                            _number(references.get('Mantis')), f'{best[0]}: {_number(best[1])}' if best else '—',
@@ -275,8 +283,9 @@ def main(argv=None):
     parser.add_argument('--output', required=True, type=Path)
     parser.add_argument('--ucr-reference', required=True, type=Path)
     parser.add_argument('--tser-reference', type=Path)
+    parser.add_argument('--test-sources', type=Path)
     args = parser.parse_args(argv)
-    render(args.receipts, args.output, args.ucr_reference, args.tser_reference)
+    render(args.receipts, args.output, args.ucr_reference, args.tser_reference, args.test_sources)
     return 0
 
 
