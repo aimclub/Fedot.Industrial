@@ -1,7 +1,7 @@
 """Explicit owned Dask execution; no global/default client and no delayed graph.
 
-One candidate is pinned to one single-thread worker. A deadline kills that
-owned worker, not just its Future. Scheduler loss retries are disabled; only
+One candidate stage is pinned to one single-thread worker. A deadline kills
+that owned worker, not just its Future. Scheduler loss retries are disabled; only
 this coordinator may request a bounded infrastructure retry.
 """
 
@@ -20,6 +20,7 @@ import cloudpickle
 import psutil
 
 from .dask_transitions import FlightAction, flight_action
+from .dask_stages import DaskStages, EvaluationStage, PendingStage, StageAttempt, next_ready
 from .contracts import ExecutionError, ExecutionResult, ExecutionStatus
 from .dask_config import DaskEvaluationPlan, DaskExecutionConfig
 from .executors import CancellationToken, _stop_reason
@@ -35,13 +36,16 @@ class DaskAttempt:
 
 @dataclass(frozen=True)
 class _Flight:
-    task: object
-    payload: object
-    attempt: int
+    work: PendingStage
     future: object
     worker: str
     started: float
+    submitted: float
     result_path: Path
+
+    @property
+    def task(self):
+        return self.work.task
 
 
 @dataclass(frozen=True)
@@ -132,6 +136,11 @@ class DaskEvaluationSession:
         from .dask_bootstrap import IndustrialWorkerBootstrap
 
         try:
+            from distributed.exceptions import WorkerStartTimeoutError
+        except ImportError:
+            WorkerStartTimeoutError = TimeoutError
+
+        try:
             self.digest, catalog_json = _catalog_snapshot()
             memory_limit = (max(1, MEMORY_LIMIT // self.max_workers) if self.config.memory_limit == "auto"
                             else self.config.memory_limit)
@@ -156,7 +165,7 @@ class DaskEvaluationSession:
                 try:
                     self.client.wait_for_workers(self.max_workers, timeout=min(.2, remaining))
                     break
-                except TimeoutError:
+                except (TimeoutError, WorkerStartTimeoutError):
                     continue
             self.available_workers(())
             self.startup_seconds = monotonic() - startup_started
@@ -299,6 +308,7 @@ class _WorkerInterruptions:
         self.session = session
         self.pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix='industrial-dask-restart')
         self.pending = {}
+        self.reservations = {}
 
     def __enter__(self):
         return self
@@ -307,6 +317,8 @@ class _WorkerInterruptions:
         if flight.worker in self.pending:
             raise DaskCleanupError('An owned worker is already being interrupted')
         self.pending[flight.worker] = self.pool.submit(self.session.interrupt_worker, flight.worker, flight.future)
+        work = getattr(flight, 'work', None)
+        self.reservations[flight.worker] = work.stage.accelerator_mib if work is not None else 0
 
     def poll(self):
         for address, future in tuple(self.pending.items()):
@@ -316,38 +328,55 @@ class _WorkerInterruptions:
                 except Exception as error:
                     raise DaskCleanupError('Cannot confirm asynchronous Dask interruption') from error
                 del self.pending[address]
+                del self.reservations[address]
 
     def __exit__(self, *args):
         self.pool.shutdown(wait=True)
         self.poll()
 
 
-def _run(session, plan, payloads, evaluate, token, deadline, config, on_attempt, directory, *, interrupt_active=False):
+def _run(session, plan, payloads, evaluate, token, deadline, config, on_attempt, directory, *,
+         interrupt_active=False, stages=None, on_stage=None):
     with _WorkerInterruptions(session, plan.max_workers) as interruptions:
         return _run_loop(session, plan, payloads, evaluate, token, deadline, config, on_attempt, directory,
-                         interruptions, interrupt_active=interrupt_active)
+                         interruptions, interrupt_active=interrupt_active, stages=stages, on_stage=on_stage)
 
 
 def _run_loop(session, plan, payloads, evaluate, token, deadline, config, on_attempt, directory,
-              interruptions, *, interrupt_active):
+              interruptions, *, interrupt_active, stages, on_stage):
     from .dask_bootstrap import evaluate_on_worker
 
-    pending = deque((task, payload, 0) for task, payload in zip(plan.tasks, payloads))
+    chains = stages.chains if stages is not None else ((EvaluationStage('evaluate', evaluate),),) * len(plan.tasks)
+    budget = stages.accelerator if stages is not None else None
+    queued_at = monotonic()
+    pending = deque(PendingStage(task, payload, chain, queued_at)
+                    for task, payload, chain in zip(plan.tasks, payloads, chains))
+    sources = {task.candidate_id: payload for task, payload in zip(plan.tasks, payloads, strict=True)}
     active, results, first_started = {}, {}, {}
     run_id = uuid4().hex
     ordinal = 0
     no_workers_since = None
+
+    def record_stage(flight, status):
+        if on_stage is not None:
+            work = flight.work
+            on_stage(StageAttempt(work.task.candidate_id, work.stage.name, work.attempt + 1,
+                                  flight.worker, status, flight.submitted - work.ready,
+                                  monotonic() - flight.submitted, work.stage.accelerator_mib))
+
     try:
         while pending or active:
             interruptions.poll()
             reason = _stop_reason(token, deadline)
             if reason:
-                for task, _, _ in pending:
-                    results[task.candidate_id] = _failed(task, reason[0], monotonic(), *reason[1:])
+                for work in pending:
+                    started = first_started.get(work.task.candidate_id, monotonic())
+                    results[work.task.candidate_id] = _failed(work.task, reason[0], started, *reason[1:])
                 for uid, flight in active.items():
                     results[uid] = _failed(flight.task, reason[0], flight.started, *reason[1:])
+                    record_stage(flight, reason[0])
                     if on_attempt is not None:
-                        on_attempt(DaskAttempt(uid, flight.attempt + 1, flight.worker, reason[0]))
+                        on_attempt(DaskAttempt(uid, flight.work.attempt + 1, flight.worker, reason[0]))
                 break
             busy = [flight.worker for flight in active.values()] + list(interruptions.pending)
             session.available_workers(busy)
@@ -372,6 +401,15 @@ def _run_loop(session, plan, payloads, evaluate, token, deadline, config, on_att
                         session.client.cancel(flight.future, force=True)
                         result = _failed(flight.task, ExecutionStatus.WORKER_FAILED, flight.started,
                                          "WorkerLost", "Computed Dask receipt was lost before delivery")
+                    stage_status = result.status
+                    if (stage_status is ExecutionStatus.SUCCEEDED and flight.work.final and stages is not None
+                            and stages.finalize is not None and not _stop_reason(token, deadline)):
+                        try:
+                            value = stages.finalize(sources[uid], result.value)
+                            result = replace(result, value=value, duration_seconds=monotonic() - flight.started)
+                        except Exception as error:
+                            result = _failed(flight.task, ExecutionStatus.FAILED, flight.started,
+                                             type(error).__name__, str(error))
                     reason = _stop_reason(token, deadline)
                     if reason:
                         result = _failed(flight.task, reason[0], flight.started, *reason[1:])
@@ -387,13 +425,23 @@ def _run_loop(session, plan, payloads, evaluate, token, deadline, config, on_att
                                      "WorkerLost", "Assigned Dask worker disappeared")
                 else:
                     continue
-                if on_attempt is not None:
-                    on_attempt(DaskAttempt(uid, flight.attempt + 1, flight.worker, result.status))
+                work = flight.work
+                if (result.status is ExecutionStatus.WORKER_FAILED and work.stage.accelerator_mib
+                        and flight.worker not in session.worker_addresses):
+                    identity = session.worker_processes.get(flight.worker)
+                    if identity is not None and _worker_process_alive(identity):
+                        interruptions.submit(flight)
+                record_stage(flight, stage_status if action is FlightAction.RECEIVE else result.status)
                 del active[uid]
-                if retry_worker_failure(result, flight.attempt, config.retries):
-                    pending.appendleft((flight.task, flight.payload, flight.attempt + 1))
+                if result.status is ExecutionStatus.SUCCEEDED and not work.final:
+                    pending.append(work.advance(result.value, monotonic()))
                 else:
-                    results[uid] = result
+                    if on_attempt is not None:
+                        on_attempt(DaskAttempt(uid, work.attempt + 1, flight.worker, result.status))
+                    if retry_worker_failure(result, work.attempt, config.retries):
+                        pending.appendleft(work.retry(monotonic()))
+                    else:
+                        results[uid] = result
                 try:
                     flight.future.release()
                 except Exception as error:
@@ -407,31 +455,40 @@ def _run_loop(session, plan, payloads, evaluate, token, deadline, config, on_att
             else:
                 no_workers_since = None
             while pending and workers and len(active) < plan.max_workers and not _stop_reason(token, deadline):
-                task, payload, attempt = pending.popleft()
-                started = first_started.setdefault(task.candidate_id, monotonic())
+                started_ids = first_started.keys() - results.keys()
+                reservations = [flight.work.stage.accelerator_mib for flight in active.values()]
+                reservations.extend(interruptions.reservations.values())
+                index = next_ready(pending, reservations, budget, started_ids, 2 * plan.max_workers)
+                if index is None:
+                    break
+                work = pending[index]
+                del pending[index]
+                task = work.task
+                submitted = monotonic()
+                started = first_started.setdefault(task.candidate_id, submitted)
                 if (plan.candidate_timeout_seconds is not None
-                        and monotonic() - started >= plan.candidate_timeout_seconds):
+                        and submitted - started >= plan.candidate_timeout_seconds):
                     results[task.candidate_id] = _failed(
                         task, ExecutionStatus.TIMED_OUT, started,
-                        "EvaluationTimeout", "Dask retry budget exhausted")
+                        "EvaluationTimeout", "Dask candidate deadline reached before the next stage")
                     continue
                 worker = workers.pop(0)
                 result_path = directory / f"{ordinal}.result"
                 try:
                     future = session.client.submit(
-                        evaluate_on_worker, task, payload, evaluate, session.digest, str(result_path),
+                        evaluate_on_worker, task, work.payload, work.stage.evaluate, session.digest, str(result_path),
                         key=f"industrial-evaluation-{run_id}-{ordinal}", pure=False, retries=0,
                         workers=[worker], allow_other_workers=False)
                 except Exception as error:
                     results[task.candidate_id] = _failed(
                         task, ExecutionStatus.FAILED, started, type(error).__name__, str(error))
                     if on_attempt is not None:
-                        on_attempt(DaskAttempt(task.candidate_id, attempt + 1, worker, ExecutionStatus.FAILED))
+                        on_attempt(DaskAttempt(task.candidate_id, work.attempt + 1, worker, ExecutionStatus.FAILED))
                     workers.append(worker)
                     ordinal += 1
                     continue
                 ordinal += 1
-                active[task.candidate_id] = _Flight(task, payload, attempt, future, worker, started, result_path)
+                active[task.candidate_id] = _Flight(work, future, worker, started, submitted, result_path)
             if pending or active:
                 sleep(config.poll_interval_seconds)
     except DaskCleanupError:
@@ -448,7 +505,7 @@ def _run_loop(session, plan, payloads, evaluate, token, deadline, config, on_att
 
 
 def execute_dask_plan(plan, payloads, evaluate, *, config=None, cancellation=None, on_attempt=None,
-                      session=None, on_session=None):
+                      session=None, on_session=None, stages=None, on_stage=None):
     """Run an explicit private cluster; return one terminal result per task.
 
     Infrastructure retries are bounded and opt-in. Model exceptions are never
@@ -473,6 +530,8 @@ def execute_dask_plan(plan, payloads, evaluate, *, config=None, cancellation=Non
     payloads = tuple(payloads)
     if len(payloads) != len(plan.tasks):
         raise ValueError("Each planned task requires exactly one payload")
+    if stages is not None and (not isinstance(stages, DaskStages) or len(stages.chains) != len(plan.tasks)):
+        raise ValueError('Each planned task requires exactly one stage chain')
     if not plan.tasks:
         return ()
     token = CancellationToken() if cancellation is None else cancellation
@@ -492,7 +551,8 @@ def execute_dask_plan(plan, payloads, evaluate, *, config=None, cancellation=Non
                 observation = nullcontext() if on_session is None else on_session(active_session)
                 with observation:
                     return _run(active_session, plan, payloads, evaluate, token, deadline, config,
-                                on_attempt, directory, interrupt_active=session is not None)
+                                on_attempt, directory, interrupt_active=session is not None,
+                                stages=stages, on_stage=on_stage)
     except DaskCleanupError:
         raise
     except Exception as error:
