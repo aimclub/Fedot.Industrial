@@ -27,6 +27,8 @@ _TEMPORARY_EXCLUSIONS = frozenset({
     "rfe_non_lin_class",
     "rfr",
     "riemann_extractor",
+    "riemann_torch_tangent",
+    "riemann_torch_tangent_mdm",
     "tst_model",
     "xcm_model",
 })
