@@ -30,7 +30,11 @@ def _evaluate_payload(evaluator, payload):
     return evaluator(*payload)
 
 
-def _batch(session, jobs, budget, seed, deadline, evaluator, attempts):
+def _batch_options(accelerator, stages):
+    return {} if accelerator is None else dict(accelerator=accelerator, stage_attempts=stages)
+
+
+def _batch(session, jobs, budget, seed, deadline, evaluator, attempts, *, accelerator=None, stage_attempts=None):
     from fedot_ind.core.optimizer.evaluation.contracts import EvaluationTask
     from fedot_ind.core.optimizer.evaluation.dask_config import DaskEvaluationPlan
     from fedot_ind.core.optimizer.evaluation.dask_executor import execute_dask_plan
@@ -39,6 +43,12 @@ def _batch(session, jobs, budget, seed, deadline, evaluator, attempts):
     plan = DaskEvaluationPlan(tasks, max_workers=session.max_workers, candidate_timeout_seconds=budget.candidate_seconds,
                               total_timeout_seconds=max(.001, deadline - time()))
     payloads = tuple((task, job) for task, (_, job) in zip(tasks, jobs, strict=True))
+    if accelerator is not None:
+        from .staged import execute_pilot_stages
+        if evaluator is not evaluate:
+            raise ValueError('The split executor requires the admitted graph evaluator')
+        return execute_pilot_stages(plan, payloads, session=session, accelerator=accelerator,
+                                    on_attempt=attempts.append, on_stage=stage_attempts.append)
     return execute_dask_plan(plan, payloads, partial(_evaluate_payload, evaluator),
                              session=session, on_attempt=attempts.append)
 
@@ -65,7 +75,7 @@ def _result_rows(graphs, results):
     return [dict(graph=asdict(graph), **asdict(result)) for graph, result in zip(graphs, results, strict=True)]
 
 
-def cuda_admission(session, data, output, budget, seed, receipt_sha256, *, regression=False):
+def cuda_admission(session, data, output, budget, seed, receipt_sha256, *, regression=False, accelerator=None):
     panel, description = read_development(data, receipt_sha256)
     folds = _folds(panel, description)[:1]
     policy = training_policy()
@@ -73,9 +83,11 @@ def cuda_admission(session, data, output, budget, seed, receipt_sha256, *, regre
     graphs = tuple(graph for graph in initial(regression=regression) if graph.requires_cuda)
     jobs = tuple((graph.key, Job(graph, folds, tuple(description['classes']),
                                  {graph.branches[0].head: recipe}, 'cuda:0')) for graph in graphs)
-    attempts = []
-    results = _batch(session, jobs, budget, seed, time() + budget.search_seconds, evaluate, attempts)
+    attempts, stages = [], []
+    results = _batch(session, jobs, budget, seed, time() + budget.search_seconds, evaluate, attempts,
+                     **_batch_options(accelerator, stages))
     write_record(output / 'cuda_admission.json', dict(results=_result_rows(graphs, results),
+                                                      stages=[asdict(item) for item in stages],
                                                       attempts=[asdict(item) for item in attempts]))
     return all(result.status.value == 'succeeded' and result.value['folds'][0]['training']
                and all(row['device'] == 'cuda:0' for row in result.value['folds'][0]['training'])
@@ -83,13 +95,13 @@ def cuda_admission(session, data, output, budget, seed, receipt_sha256, *, regre
 
 
 def calibrate(session, data, output, budget, seed, receipt_sha256, *, device='cuda:0', evaluator=evaluate,
-              regression=False):
+              regression=False, accelerator=None):
     panel, description = read_development(data, receipt_sha256)
     folds = _folds(panel, description)
     training_sizes = [count for fold in folds for count in (len(fold.fit.rows),
                                                             len(fold.fit.rows) - len(fold.epoch_validation))]
     policy = training_policy()
-    jobs, aliases, attempts = {}, [], []
+    jobs, aliases, attempts, stages = {}, [], [], []
     for graph in initial(regression=regression):
         if not graph.requires_cuda:
             continue
@@ -99,9 +111,11 @@ def calibrate(session, data, output, budget, seed, receipt_sha256, *, device='cu
             aliases.append(dict(family=family, nominal=asdict(nominal), candidate=key))
             jobs.setdefault(key, Job(graph, folds, tuple(description['classes']), {family: actual}, device))
     deadline = float(os.environ.get('INDUSTRIAL_SEARCH_DEADLINE_UNIX', time() + budget.search_seconds))
-    results = _batch(session, tuple(jobs.items()), budget, seed, deadline, evaluator, attempts)
+    results = _batch(session, tuple(jobs.items()), budget, seed, deadline, evaluator, attempts,
+                     **_batch_options(accelerator, stages))
     write_record(output / 'calibration.json', dict(development_sha256=receipt_sha256, aliases=aliases,
                                                    results=[asdict(result) for result in results],
+                                                   stages=[asdict(item) for item in stages],
                                                    attempts=[asdict(item) for item in attempts]))
     successful = {}
     for job, result in zip(jobs.values(), results, strict=True):
@@ -119,7 +133,7 @@ def calibrate(session, data, output, budget, seed, receipt_sha256, *, device='cu
 
 
 def search(session, data, output, budget, seed, receipt_sha256, recipe_decision, *,
-           device='cuda:0', evaluator=evaluate, regression=False):
+           device='cuda:0', evaluator=evaluate, regression=False, accelerator=None):
     from golem.core.optimisers.fitness.fitness import SingleObjFitness
     from golem.core.optimisers.objective.objective import ObjectiveInfo
     from golem.core.optimisers.opt_history_objects.individual import Individual
@@ -134,6 +148,7 @@ def search(session, data, output, budget, seed, receipt_sha256, recipe_decision,
     history = OptHistory(ObjectiveInfo(metric_names=(objective,)), default_save_dir=output)
     deadline = float(os.environ.get('INDUSTRIAL_SEARCH_DEADLINE_UNIX', time() + budget.search_seconds))
     rng, seen, attempts, evaluated, generation_records = Random(seed), set(), [], {}, []
+    stages = []
     native = {}
     population = ()
     for generation in range(budget.generations + 1):
@@ -151,7 +166,8 @@ def search(session, data, output, budget, seed, receipt_sha256, recipe_decision,
         reuse_scope = receipt_sha256 if regression else None
         jobs = tuple((graph.key, Job(graph, folds, tuple(description['classes']), recipes, device, reuse_scope))
                      for graph in graphs)
-        results = _batch(session, jobs, budget, seed, deadline, evaluator, attempts)
+        results = _batch(session, jobs, budget, seed, deadline, evaluator, attempts,
+                         **_batch_options(accelerator, stages))
         write_record(output / f'generation-{generation:02d}.json', _result_rows(graphs, results))
         current = tuple((graph, result.value['loss']) for graph, result in zip(graphs, results, strict=True)
                         if result.status.value == 'succeeded')
@@ -179,6 +195,7 @@ def search(session, data, output, budget, seed, receipt_sha256, recipe_decision,
                   objective=objective, search_space=search_space_version(regression=regression),
                   official_test_used=False, development_sha256=receipt_sha256, generations=generation_records,
                   attempts=[asdict(item) for item in attempts], winner=winner,
+                  stages=[asdict(item) for item in stages],
                   recipes_sha256=digest(canonical_bytes(recipe_decision)))
     write_record(output / 'search.json', result)
     return result

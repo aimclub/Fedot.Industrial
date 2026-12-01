@@ -1,0 +1,138 @@
+"""Compare whole-graph and staged Dask evaluation on the same TRAIN folds."""
+
+import argparse
+from dataclasses import asdict
+from pathlib import Path
+from time import monotonic
+
+import numpy as np
+
+from fedot_ind.core.optimizer.evaluation.contracts import EvaluationTask, ExecutionStatus
+from fedot_ind.core.optimizer.evaluation.dask_config import DaskEvaluationPlan, DaskExecutionConfig
+from fedot_ind.core.optimizer.evaluation.dask_executor import DaskEvaluationSession, execute_dask_plan
+from fedot_ind.core.optimizer.evaluation.dask_stages import AcceleratorBudget
+
+from .data import Panel, canonical_bytes, digest, read_development
+from .execution import _folds, write_record
+from .runtime import Job, ValidationFold, evaluate
+from .space import NEURAL, Branch, Graph
+from .staged import PilotAccelerator, execute_pilot_stages
+from .training import TrainingHyperparameters, training_policy
+
+
+def _whole(payload):
+    task, job = payload
+    if job.device == 'cpu' or not job.graph.requires_cuda:
+        return evaluate(task, job)
+    import torch
+
+    with torch.cuda.device(job.device):
+        torch.cuda.reset_peak_memory_stats()
+        try:
+            result = evaluate(task, job)
+            torch.cuda.synchronize()
+            return {**result, 'peak_reserved_mib': torch.cuda.max_memory_reserved() / 1024**2}
+        finally:
+            torch.cuda.empty_cache()
+
+
+def _synthetic():
+    features = np.random.default_rng(42).standard_normal((64, 1, 96))
+    panel = Panel('synthetic', np.arange(len(features)), features, np.array(['a', 'b'] * 32))
+    fold = ValidationFold(panel.take(tuple(range(48))), panel.take(tuple(range(48, 64))), tuple(range(32, 48)))
+    return (fold,), ('a', 'b')
+
+
+def _payloads(folds, classes, device, seed):
+    image, raw, head = (('cnn2d_classifier', 'tsc_inception', 'logreg') if classes
+                        else ('cnn2d_regressor', 'tser_inception', 'pilot_ridge'))
+    classical = Branch(('recurrence_rqa', head))
+    graphs = (Graph.of((classical, Branch(('recurrence_image', image)))),
+              Graph.of((classical, Branch((raw,)))),
+              Graph.of((Branch(('quantile_extractor_torch', head)),)))
+    policy = training_policy()
+    recipe = TrainingHyperparameters(policy.learning_rates[0], policy.batches[1])
+    return tuple((EvaluationTask(graph.key, seed), Job(graph, folds, classes,
+                                                       {name: recipe for name in (image, raw)}, device))
+                 for graph in graphs)
+
+
+def _run(payloads, workers, timeout, accelerator=None):
+    plan = DaskEvaluationPlan(tuple(task for task, _ in payloads), workers, timeout, timeout * len(payloads))
+    attempts, stages = [], []
+    with DaskEvaluationSession(workers, DaskExecutionConfig()) as session:
+        started = monotonic()
+        if accelerator is None:
+            results = execute_dask_plan(plan, payloads, _whole, session=session, on_attempt=attempts.append)
+        else:
+            results = execute_pilot_stages(plan, payloads, session=session, accelerator=accelerator,
+                                           on_attempt=attempts.append, on_stage=stages.append)
+        elapsed = monotonic() - started
+    return dict(seconds=elapsed, workers=workers, startup_seconds=session.startup_seconds,
+                candidates=[dict(graph=asdict(job.graph), **asdict(result))
+                            for (_, job), result in zip(payloads, results, strict=True)],
+                attempts=[asdict(item) for item in attempts], stages=[asdict(item) for item in stages])
+
+
+def _compare(reference, staged, *, regression, device):
+    field = 'predictions' if regression else 'probabilities'
+    flags = []
+    for left, right in zip(reference['candidates'], staged['candidates'], strict=True):
+        if left['status'] != ExecutionStatus.SUCCEEDED or right['status'] != ExecutionStatus.SUCCEEDED:
+            flags.append(False)
+            continue
+        left_folds, right_folds = left['value']['folds'], right['value']['folds']
+        expected_heads = sum(branch['operations'][-1] in NEURAL for branch in right['graph']['branches'])
+        flags.append(left['candidate_id'] == right['candidate_id'] and len(left_folds) == len(right_folds) and all(
+            old['keys'] == new['keys'] and np.allclose(old[field], new[field], atol=1e-6, rtol=1e-5)
+            and len(old['training']) == len(new['training']) == expected_heads
+            and all(row['device'] == device for row in new['training'])
+            and all(row['device'] == device for row in old['training'])
+            for old, new in zip(left_folds, right_folds)))
+
+    def winner(record):
+        return min(record['candidates'], key=lambda row: (row['value']['loss'], row['candidate_id']))['candidate_id']
+
+    return dict(equivalent=all(flags) and winner(reference) == winner(staged), predictions_match=flags,
+                reference_winner=winner(reference) if all(flags) else None,
+                staged_winner=winner(staged) if all(flags) else None)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument('--synthetic', action='store_true')
+    source.add_argument('--development', type=Path)
+    parser.add_argument('--receipt-sha256')
+    parser.add_argument('--device', choices=('cpu', 'cuda:0'), required=True)
+    parser.add_argument('--workers', type=int, required=True)
+    parser.add_argument('--budget', type=int, nargs=3, metavar=('SLOTS', 'MEMORY_MIB', 'STAGE_MIB'), required=True)
+    parser.add_argument('--timeout', type=float, required=True)
+    parser.add_argument('--seed', type=int, default=42)
+    parser.add_argument('--output', type=Path, required=True)
+    args = parser.parse_args(argv)
+    if args.output.exists() or bool(args.development) != bool(args.receipt_sha256):
+        parser.error('Use a new output file and provide a receipt only for the sealed development input')
+    if args.synthetic:
+        folds, classes = _synthetic()
+    else:
+        panel, description = read_development(args.development, args.receipt_sha256)
+        folds, classes = _folds(panel, description)[:1], tuple(description['classes'])
+    slots, memory, stage_mib = args.budget
+    if slots != args.workers:
+        parser.error('Use the same worker and accelerator slot count for this paired comparison')
+    payloads = _payloads(folds, classes, args.device, args.seed)
+    reference = _run(payloads, args.workers, args.timeout)
+    staged = _run(payloads, args.workers, args.timeout, PilotAccelerator(AcceleratorBudget(slots, memory), stage_mib))
+    comparison = _compare(reference, staged, regression=not classes, device=args.device)
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    write_record(args.output, dict(official_test_used=False, seed=args.seed, device=args.device,
+                                   source=args.receipt_sha256 or 'synthetic', policy=asdict(training_policy()),
+                                   config_sha256=digest(canonical_bytes(dict(timeout=args.timeout, budget=args.budget,
+                                                                             workers=args.workers))),
+                                   reference=reference, staged=staged, **comparison))
+    return 0 if comparison['equivalent'] else 2
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
