@@ -227,3 +227,24 @@ def read_development(directory, receipt_sha256):
     if tuple(panel.rows) != tuple(description['development']):
         raise ProtocolError('Panel object keys do not match the development receipt')
     return panel, description
+
+
+def read_assessment(directory, receipt_sha256, development, description):
+    """Open the sealed holdout within TRAIN, never an official TEST file."""
+    directory = Path(directory)
+    if directory.name != 'assessment' or local_root(directory).name != 'assessment':
+        raise ProtocolError('Expected the sealed assessment role')
+    _, raw = _snapshot(directory, LocalAsset('receipt.json', receipt_sha256))
+    receipt = json.loads(raw)
+    if (receipt['role'] != 'assessment' or receipt['dataset'] != development.dataset
+            or receipt['train_sha256'] != description['train_sha256']
+            or receipt['split_sha256'] != description['split_sha256']
+            or receipt['classes'] != description['classes']):
+        raise ProtocolError('The assessment receipt does not match development')
+    _, raw = _snapshot(directory, LocalAsset('panel.npz', receipt['panel_sha256']))
+    with np.load(BytesIO(raw), allow_pickle=False) as archive:
+        holdout = Panel(development.dataset, archive['rows'], archive['features'], archive['target'])
+    if (tuple(holdout.rows) != tuple(receipt['assessment']) or len(set(holdout.rows)) != len(holdout.rows)
+            or np.intersect1d(holdout.rows, development.rows).size):
+        raise ProtocolError('Assessment keys do not match the seal or overlap development')
+    return holdout
