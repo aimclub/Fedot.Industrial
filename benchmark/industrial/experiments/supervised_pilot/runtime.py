@@ -7,6 +7,7 @@ from functools import partial
 import numpy as np
 from sklearn.metrics import accuracy_score, balanced_accuracy_score, f1_score
 
+from .branch_cache import BranchCache
 from .data import Panel, canonical_bytes, digest
 from benchmark.industrial.experiments.supervised_pilot.recurrence import build_pilot_pipeline, recurrence_manifest
 from .space import NEURAL, Branch, Graph
@@ -154,6 +155,7 @@ class Job:
     recipes: dict[str, TrainingHyperparameters]
     device: str
     reuse_scope: str | None = None
+    branch_cache: BranchCache | None = None
 
     @property
     def branches(self) -> tuple[Branch, ...]:
@@ -162,6 +164,8 @@ class Job:
 
 def _array_identity(value):
     array = np.ascontiguousarray(value)
+    if array.dtype.hasobject:
+        raise ValueError('Prediction caching requires an explicit data dtype')
     return array.dtype.str, array.shape, digest(memoryview(array))
 
 
@@ -173,6 +177,22 @@ def _fold_identity(fold):
 def _evaluate_branches(task, job, fold, codec, scope, branches=None):
     identity = None
     for branch in job.branches if branches is None else branches:
+        if job.branch_cache is not None and branch.head not in NEURAL:
+            if scope is None or 'minirocket_extractor' in branch.operations:
+                raise ValueError('Shared caching requires TRAIN provenance and excludes MiniRocket')
+            if identity is None:
+                identity = _fold_identity(fold)
+            address = job.branch_cache.key(development=scope, fold=identity, classes=job.classes, branch=branch,
+                                           seed=task.seed, device=job.device)
+
+            def compute(branch=branch):
+                prediction, _ = _branch_predictions(branch, fold, codec, job.recipes, task.seed, job.device, scope)
+                return prediction
+
+            prediction, reused = job.branch_cache.prediction(
+                address, compute, lambda output: _validate_prediction(output, len(fold.score.rows), codec))
+            yield prediction, None, reused
+            continue
         key = None
         if scope is not None and branch.operations in _REUSABLE_REGRESSION_BRANCHES:
             if identity is None:
@@ -295,7 +315,7 @@ def evaluate(task, job: Job):
     from fedot_ind.integration.fedot.extensions import industrial_extension_scope
 
     regression = job.branches[0].regression
-    scope = job.reuse_scope if regression else None
+    scope = job.reuse_scope if regression or job.branch_cache is not None else None
     rocket_hits_before = _ROCKET_HITS.copy() if scope is not None else None
     classical_hits = 0
     codec = None if regression else LabelCodec(job.classes)

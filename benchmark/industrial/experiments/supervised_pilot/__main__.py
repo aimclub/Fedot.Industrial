@@ -9,7 +9,7 @@ import sys
 from .protocol import TSC_SEARCH_SPACE_VERSION, TSC_VERSION, TSER_VERSION, tsc_protocol, tser_preflight_plan
 
 
-def _layout(bundle, output, mode, protocol, scheduler=None):
+def _layout(bundle, output, mode, protocol, scheduler=None, recovery=None):
     from .data import canonical_bytes, digest
     from .execution import read_record, write_record
 
@@ -22,10 +22,16 @@ def _layout(bundle, output, mode, protocol, scheduler=None):
             or seal.get('protocol_sha256') != digest(canonical_bytes(expected))):
         raise ValueError('A matching TRAIN-only seal is required')
     if mode == 'run':
-        output.mkdir(parents=True, exist_ok=False)
-        write_record(output / 'run.json', dict(seal_sha256=digest(canonical_bytes(seal)), device='cuda:0',
-                                               protocol=seal['protocol'], protocol_sha256=seal['protocol_sha256'],
-                                               scheduler=scheduler))
+        record = dict(seal_sha256=digest(canonical_bytes(seal)), device='cuda:0', protocol=seal['protocol'],
+                      protocol_sha256=seal['protocol_sha256'], scheduler=scheduler)
+        if recovery is not None:
+            record['recovery'] = recovery
+        if recovery is not None and recovery['checkpoint'] and output.exists():
+            if read_record(output / 'run.json') != record:
+                raise ValueError('The recovery output belongs to another configuration or revision')
+        else:
+            output.mkdir(parents=True, exist_ok=False)
+            write_record(output / 'run.json', record)
     elif read_record(output / 'run.json')['seal_sha256'] != digest(canonical_bytes(seal)):
         raise ValueError('The search output belongs to a different seal')
     return seal
@@ -59,13 +65,24 @@ def _require_admission(bundle, admission, scheduler=None):
             raise ValueError(f"{dataset['dataset']}: all three neural operations must pass CUDA admission")
 
 
-def _execute(mode, bundle, output, protocol, admission=None, scheduler=None):
+def _execute(mode, bundle, output, protocol, admission=None, scheduler=None, recovery=None):
+    if mode == 'run':
+        _require_admission(bundle, admission, scheduler)
+    if recovery is not None and recovery['checkpoint']:
+        from filelock import FileLock
+
+        output.parent.mkdir(parents=True, exist_ok=True)
+        with FileLock(str(output.resolve()) + '.lock', timeout=0):
+            seal = _layout(bundle, output, mode, protocol, scheduler, recovery)
+            return _run_stages(mode, bundle, output, protocol, scheduler, seal, recovery)
+    seal = _layout(bundle, output, mode, protocol, scheduler, recovery)
+    return _run_stages(mode, bundle, output, protocol, scheduler, seal, recovery)
+
+
+def _run_stages(mode, bundle, output, protocol, scheduler, seal, recovery):
     from ..evolution_parallelism.supervisor import run_guarded
     from .execution import write_record
 
-    if mode == 'run':
-        _require_admission(bundle, admission, scheduler)
-    seal = _layout(bundle, output, mode, protocol, scheduler)
     budget = protocol.search
     rows = []
     for source in seal['datasets']:
@@ -74,7 +91,7 @@ def _execute(mode, bundle, output, protocol, admission=None, scheduler=None):
         for stage in stages:
             action = 'assess' if mode == 'assess' else 'run'
             command = (sys.executable, '-m', __package__, '_stage', action, str(bundle.resolve()),
-                       str(output.resolve()), name, stage, *_scheduler_args(scheduler))
+                       str(output.resolve()), name, stage, *_scheduler_args(scheduler), *_recovery_args(recovery))
             try:
                 code = run_guarded(command, timeout_seconds=budget.process_seconds,
                                    search_seconds=budget.search_seconds)
@@ -110,6 +127,28 @@ def _scheduler_options(parser):
     parser.add_argument('--staged-budget', type=int, nargs=3, metavar=('SLOTS', 'MEMORY_MIB', 'STAGE_MIB'))
 
 
+def _recovery_options(parser):
+    parser.add_argument('--checkpoint', action='store_true')
+    parser.add_argument('--branch-cache', type=Path)
+
+
+def _recovery(args):
+    if not args.checkpoint and args.branch_cache is None:
+        return None
+    from .search_journal import runtime_revision
+
+    return dict(checkpoint=args.checkpoint, revision=runtime_revision(),
+                branch_cache=None if args.branch_cache is None else str(args.branch_cache.resolve()))
+
+
+def _recovery_args(recovery):
+    if recovery is None:
+        return ()
+    checkpoint = ('--checkpoint',) if recovery['checkpoint'] else ()
+    cache = () if recovery['branch_cache'] is None else ('--branch-cache', recovery['branch_cache'])
+    return checkpoint + cache
+
+
 def _stage(args, protocol):
     from .assessment import assess
     from .execution import calibrate, cuda_admission, read_record, search
@@ -130,7 +169,14 @@ def _stage(args, protocol):
     path = root / args.stage
     if args.mode == 'assess':
         return assess(data, path, record, read_record(root / 'calibrate' / 'recipes.json'), run_budget)
-    path.mkdir()
+    recovery = _recovery(args)
+    if recovery is not None and read_record(args.output / 'run.json').get('recovery') != recovery:
+        raise ValueError('Worker recovery settings differ from the run receipt')
+    path.mkdir(exist_ok=args.checkpoint)
+    if args.checkpoint and args.stage == 'calibrate' and (path / 'recipes.json').is_file():
+        if read_record(path / 'recipes.json')['development_sha256'] != record['development']:
+            raise ValueError('The calibration record belongs to a different TRAIN split')
+        return 0
     scheduler = _scheduler(args)
     accelerator = None
     if scheduler is not None:
@@ -148,9 +194,15 @@ def _stage(args, protocol):
         else:
             if int(args.stage) not in run_budget.seeds:
                 raise ValueError('Unexpected search seed')
+            from .branch_cache import BranchCache
+            from .search_journal import SearchJournal
+
+            journal = SearchJournal(path / 'checkpoint', recovery['revision']) if args.checkpoint else None
+            cache = (None if args.branch_cache is None
+                     else BranchCache(Path(recovery['branch_cache']), recovery['revision']))
             row = search(session, data / 'development', path, run_budget, int(args.stage),
                          record['development'], read_record(root / 'calibrate' / 'recipes.json'),
-                         regression=regression, accelerator=accelerator)
+                         regression=regression, accelerator=accelerator, journal=journal, branch_cache=cache)
             return 0 if row['status'] == 'complete' else 1
     return 0
 
@@ -170,6 +222,7 @@ def main(argv=None):
         if label == 'run':
             command.add_argument('--admission', type=Path, required=True)
             _scheduler_options(command)
+            _recovery_options(command)
     admission = commands.add_parser('admit')
     admission.add_argument('--bundle', type=Path, required=True)
     admission.add_argument('--output', type=Path, required=True)
@@ -181,6 +234,7 @@ def main(argv=None):
     stage.add_argument('dataset')
     stage.add_argument('stage')
     _scheduler_options(stage)
+    _recovery_options(stage)
     args = parser.parse_args(argv)
     if args.action == 'plan' and args.protocol == TSER_VERSION:
         print(json.dumps(tser_preflight_plan(), indent=2))
@@ -221,7 +275,9 @@ def main(argv=None):
             write_record(args.output / 'admit_status.json', rows)
         return 1 if any(row['exit_code'] for row in rows) else 0
     scheduler = _scheduler(args) if args.action == 'run' else None
-    return _execute(args.action, args.bundle, args.output, protocol, getattr(args, 'admission', None), scheduler)
+    recovery = _recovery(args) if args.action == 'run' else None
+    return _execute(args.action, args.bundle, args.output, protocol, getattr(args, 'admission', None), scheduler,
+                    recovery)
 
 
 if __name__ == '__main__':

@@ -146,7 +146,7 @@ def _finalize(payload, value):
     return finish_candidate(job, value) if isinstance(value, StagedReceipt) else value
 
 
-def execute_pilot_stages(plan, payloads, *, session, accelerator, on_attempt=None, on_stage=None):
+def execute_pilot_stages(plan, payloads, *, session, accelerator, on_attempt=None, on_stage=None, on_success=None):
     chains = []
     for _, job in payloads:
         if any('minirocket' in name.lower() for branch in job.branches for name in branch.operations):
@@ -158,4 +158,5 @@ def execute_pilot_stages(plan, payloads, *, session, accelerator, on_attempt=Non
             chains.append((EvaluationStage('prepare', prepare_candidate),
                            EvaluationStage('neural', partial(fit_heads, reservation_mib=reserve), reserve)))
     return execute_dask_plan(plan, payloads, _evaluate, session=session, on_attempt=on_attempt,
-                             stages=DaskStages(tuple(chains), accelerator.budget, _finalize), on_stage=on_stage)
+                             stages=DaskStages(tuple(chains), accelerator.budget, _finalize), on_stage=on_stage,
+                             on_success=on_success)
