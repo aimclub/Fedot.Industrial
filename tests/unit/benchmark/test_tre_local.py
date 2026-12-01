@@ -36,3 +36,7 @@ def test_small_degenerate_mode_uses_the_global_model_explicitly():
     assert result['clusters'] == [dict(objects=6, fallback=True)]
     assert result['metrics']['global'] == result['metrics']['local_ensemble']
     assert result['distortion']['pairs'] == 0
+    shared = compare_charts(fold, ('a', 'b'), test_local=False)
+    assert set(shared['metrics']) == {'global', 'global_ensemble'}
+    assert shared['metrics']['global_ensemble'] == result['metrics']['global_ensemble']
+    assert shared['clusters'] == result['clusters']
