@@ -64,12 +64,13 @@ def _history_graph(graph):
             nodes = [OptNode({'name': name, 'params': {'parameter_index': branch.parameter}
                               if name == branch.head else {}}, nodes_from=nodes)]
         roots.extend(nodes)
-    operation = f'pilot_probability_{graph.fusion}'
+    operation = f"pilot_{'prediction' if graph.regression else 'probability'}_{graph.fusion}"
     return OptGraph(roots[0] if len(roots) == 1 else OptNode(operation, nodes_from=roots))
 
 
 def _folds(panel, receipt):
-    return tuple(ValidationFold(panel.take(fold['fit']), panel.take(fold['score']), tuple(fold['epoch_validation']))
+    return tuple(ValidationFold(panel.take(fold['fit']), panel.take(fold['score']), tuple(fold['epoch_validation']),
+                                tuple(fold.get('epoch_fit', ())))
                  for fold in receipt['inner'])
 
 

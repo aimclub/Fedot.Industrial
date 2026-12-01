@@ -119,9 +119,10 @@ def combine_predictions(method, score, *, classes=(), train=None, target=None):
 
 def combine_out_of_fold(method, folds, assessment, *, development, holdout):
     classes, keys, train, score = _stack(folds, assessment, development=development, holdout=holdout)
-    if not classes or set(keys) != set(development.rows):
-        raise ValueError('Learned graph fusion requires out-of-fold predictions for every fit object')
-    target = _class_targets(development.take(keys), classes)
+    if classes and set(keys) != set(development.rows):
+        raise ValueError('Learned classification fusion requires out-of-fold predictions for every fit object')
+    fit = development.take(keys)
+    target = _class_targets(fit, classes) if classes else fit.target.astype(float)
     prediction, params = combine_predictions(method, score, classes=classes, train=train, target=target)
     return prediction, dict(tuning_keys=keys, selected_params=params)
 

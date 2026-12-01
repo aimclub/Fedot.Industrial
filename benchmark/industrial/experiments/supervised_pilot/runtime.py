@@ -147,6 +147,7 @@ class ValidationFold:
     fit: Panel
     score: Panel
     epoch_validation: tuple[int, ...]
+    epoch_fit: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -173,7 +174,17 @@ def fold_groups(job, seed):
         return tuple((fold,) for fold in job.folds)
     if seed is None:
         raise ValueError('Learned fusion requires an explicit split seed')
+    if not job.classes:
+        return tuple((_regression_fusion_fold(fold), fold) for fold in job.folds)
     return tuple((*_fusion_folds(fold, job.classes, seed), fold) for fold in job.folds)
+
+
+def _regression_fusion_fold(outer):
+    fit, score = outer.epoch_fit, outer.epoch_validation
+    if (not fit or not score or len(set(fit)) != len(fit) or len(set(score)) != len(score)
+            or not set(fit).isdisjoint(score) or not set((*fit, *score)).issubset(outer.fit.rows)):
+        raise ValueError('Regression fusion requires a sealed disjoint in-training split')
+    return ValidationFold(outer.fit.take(fit), outer.fit.take(score), ())
 
 
 def _fusion_folds(outer, classes, seed):

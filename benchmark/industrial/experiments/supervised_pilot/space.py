@@ -42,7 +42,16 @@ RQA_RIDGE = ('recurrence_rqa', 'pilot_ridge')
 RECURRENCE_CNN = ('recurrence_image', 'cnn2d_classifier')
 CWT_CNN = ('cwt_image', 'cnn2d_classifier')
 FUSIONS = ('mean', 'weighted_mean', 'log_pool', 'logistic')
-LEARNED_FUSIONS = frozenset(('weighted_mean', 'logistic'))
+REGRESSION_FUSIONS = ('mean', 'weighted_mean', 'ridge')
+LEARNED_FUSIONS = frozenset(('weighted_mean', 'logistic', 'ridge'))
+
+
+def _fusion_options(branches):
+    if len(branches) == 1:
+        return ('mean',)
+    if branches[0].regression:
+        return ('mean',) if any(branch.head in NEURAL for branch in branches) else REGRESSION_FUSIONS
+    return FUSIONS
 ANCHOR_OPERATIONS = (
     QUANTILE_LOGREG,
     ('fourier_basis', 'quantile_extractor_torch', 'logreg'),
@@ -83,8 +92,8 @@ class Graph:
             raise ValueError('MiniRocket is reserved for standalone assessment')
         if len({branch.regression for branch in self.branches}) != 1:
             raise ValueError('A graph cannot combine classification and regression heads')
-        if self.fusion not in FUSIONS or (self.fusion != 'mean' and (self.regression or len(self.branches) < 2)):
-            raise ValueError('Non-mean fusion requires multiple classification branches')
+        if self.fusion not in _fusion_options(self.branches):
+            raise ValueError('Fusion is not supported for the task or branch types')
 
     @classmethod
     def of(cls, branches, fusion='mean'):
@@ -116,9 +125,7 @@ def initial(*, regression=False, expanded=False):
     single_branches = tuple(Graph((Branch(ops),)) for ops in operations)
     pair = (QUANTILE_RIDGE, RQA_RIDGE) if regression else (QUANTILE_LOGREG, RQA_LOGREG)
     ensemble = Graph.of(Branch(ops) for ops in pair)
-    if expanded:
-        if regression:
-            raise ValueError('The expanded search space is for classification')
+    if expanded and not regression:
         return (*single_branches[:8], Graph.of((Branch(CWT_CNN),)),
                 Graph.of((Branch(CWT_CNN), Branch(RECURRENCE_CNN))))
     return (*single_branches, ensemble)
@@ -126,9 +133,7 @@ def initial(*, regression=False, expanded=False):
 
 def proposals(population, seen, count, *, tune, rng: Random, regression=False, expanded=False):
     operations = REGRESSION_OPERATIONS if regression else ANCHOR_OPERATIONS
-    if expanded:
-        if regression:
-            raise ValueError('The expanded search space is for classification')
+    if expanded and not regression:
         operations = (*operations, CWT_CNN)
     anchors = tuple(Branch(ops) for ops in operations)
     choices = []
@@ -144,17 +149,25 @@ def proposals(population, seen, count, *, tune, rng: Random, regression=False, e
             choices.extend(
                 Graph.of((*parent.branches, anchor), parent.fusion) for anchor in anchors
                 if anchor.operations not in {branch.operations for branch in parent.branches}
+                and parent.fusion in _fusion_options((*parent.branches, anchor))
             )
     if not tune:
         choices.extend(Graph.of(pair) for pair in combinations(anchors, 2))
         choices.extend(Graph.of(group) for group in combinations(anchors, 3))
     if expanded:
-        choices.extend(replace(graph, fusion=mode) for graph in population if len(graph.branches) > 1
-                       for mode in FUSIONS if mode != graph.fusion)
+        choices.extend(replace(graph, fusion=mode) for graph in population
+                       for mode in _fusion_options(graph.branches) if mode != graph.fusion)
         if not tune:
-            choices.extend(Graph.of(pair, mode) for pair in combinations(anchors, 2) for mode in FUSIONS[1:])
+            choices.extend(Graph.of(pair, mode) for pair in combinations(anchors, 2)
+                           for mode in _fusion_options(pair)[1:])
     candidates = list({graph.key: graph for graph in choices if graph.key not in seen}.values())
     rng.shuffle(candidates)
+    if expanded and not tune:
+        comparison = (QUANTILE_RIDGE, RQA_RIDGE) if regression else (QUANTILE_LOGREG, RQA_LOGREG)
+        branches = tuple(Branch(ops) for ops in comparison)
+        reserved = [Graph.of(branches, mode) for mode in _fusion_options(branches)]
+        reserved = [graph for graph in reserved if graph.key not in seen]
+        candidates = reserved + [graph for graph in candidates if graph not in reserved]
     return tuple(candidates[:count])
 
 

@@ -32,8 +32,28 @@ def test_search_has_four_distinct_fusions_and_keeps_old_mean_id():
     assert len({replace(mixed, fusion=kind).key for kind in FUSIONS}) == 4
     assert {branch.operations for branch in mixed.branches} == {RECURRENCE_CNN, CWT_CNN}
     assert len(initial_graphs) == len(initial()) == 10
-    with pytest.raises(ValueError, match='multiple classification'):
+    with pytest.raises(ValueError, match='Fusion is not supported'):
         replace(initial_graphs[0], fusion='weighted_mean')
+
+
+@pytest.mark.parametrize('fusion', ('weighted_mean', 'ridge'))
+def test_regression_fusion_uses_only_the_sealed_internal_pair(fusion):
+    source = _fold()
+    fit = replace(source.fit, target=np.arange(len(source.fit.rows), dtype=float))
+    score = replace(source.score, target=np.arange(len(source.score.rows), dtype=float))
+    fold = ValidationFold(fit, score, (12, 13, 14, 15), tuple(range(10)))
+    graph = Graph.of((Branch(('recurrence_rqa', 'pilot_ridge')),
+                      Branch(('recurrence_rqa', 'pilot_regression_forest'))), fusion)
+    task = EvaluationTask('regression-fusion', 42)
+    job = Job(graph, (fold,), (), {}, 'cpu')
+    (inner, _), = fold_groups(job, task.seed)
+    assert tuple(inner.fit.rows) == fold.epoch_fit
+    assert tuple(inner.score.rows) == fold.epoch_validation
+    first, = evaluate(task, job)['folds']
+    changed = replace(fold, score=replace(score, target=score.target + 100.))
+    second, = evaluate(task, replace(job, folds=(changed,)))['folds']
+    assert first['fusion'] == second['fusion']
+    assert first['predictions'] == second['predictions']
 
 
 @pytest.mark.parametrize('fusion', ('weighted_mean', 'logistic'))
