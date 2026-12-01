@@ -6,14 +6,15 @@ from importlib.metadata import version
 from io import BytesIO
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 from sklearn.model_selection import StratifiedKFold, StratifiedShuffleSplit
 
-from ...datasets.local_io import _load_tabular_split, load_local_ts_cases
-from ...protocols.assets import AssetIncompatible, LocalAsset, local_root, read_checked_asset
-from ...protocols.schema import ProtocolError
-from .protocol import PilotProtocol, SplitProfile, TrainSource
+from benchmark.industrial.datasets.local_io import _load_tabular_split, load_local_ts_cases
+from benchmark.industrial.experiments.supervised_pilot.protocol import PilotProtocol, SplitProfile, TrainSource
+from benchmark.industrial.protocols.assets import AssetIncompatible, LocalAsset, local_root, read_checked_asset
+from benchmark.industrial.protocols.schema import ProtocolError
 
 
 def canonical_bytes(value):
@@ -53,8 +54,12 @@ class Panel:
     target: np.ndarray
 
     def take(self, rows):
-        indices = np.searchsorted(self.rows, rows)
-        if np.any(indices >= len(self.rows)) or not np.array_equal(self.rows[indices], rows):
+        order = self.rows.argsort(kind='stable')
+        positions = np.searchsorted(self.rows, rows, sorter=order)
+        if np.any(positions >= len(order)):
+            raise ProtocolError('An object key is unavailable in this data partition')
+        indices = order[positions]
+        if not np.array_equal(self.rows[indices], rows):
             raise ProtocolError('An object key is unavailable in this data partition')
         return Panel(self.dataset, self.rows[indices], self.features[indices], self.target[indices])
 
@@ -164,11 +169,7 @@ def _write_role(directory, panel, description):
     return receipt
 
 
-def seal_tsc(protocol: PilotProtocol, data_root, output):
-    """Verify all sources first; publish the bundle receipt only after all roles are saved."""
-    prepared = tuple(prepare_tsc(data_root, source, protocol.profile) for source in protocol.datasets)
-    root = Path(output)
-    root.mkdir(parents=True, exist_ok=False)
+def _write_bundle(root, protocol, prepared):
     receipts = []
     for item in prepared:
         dataset_path = root / item.source.name
@@ -189,8 +190,33 @@ def seal_tsc(protocol: PilotProtocol, data_root, output):
     return receipt
 
 
+def _require_new_bundle(root):
+    if root.exists() or root.is_symlink():
+        raise FileExistsError(root)
+
+
+def seal_tsc(protocol: PilotProtocol, data_root, output):
+    """Verify the sources and publish the complete bundle in one rename."""
+    root = Path(output)
+    _require_new_bundle(root)
+    prepared = tuple(prepare_tsc(data_root, source, protocol.profile) for source in protocol.datasets)
+    root.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix='.tsc-seal-', dir=root.parent) as temporary:
+        staging = Path(temporary) / 'bundle'
+        staging.mkdir()
+        receipt = _write_bundle(staging, protocol, prepared)
+        _require_new_bundle(root)
+        staging.rename(root)
+    return receipt
+
+
 def read_development(directory, receipt_sha256):
     """Read one authorized development directory, never the bundle or source catalog."""
+    if Path(directory).name != 'development':
+        raise ProtocolError('A search accepts only a development receipt directory')
+    directory = local_root(directory)
+    if directory.name != 'development':
+        raise AssetIncompatible('Development directory must not be redirected to a different role')
     _, metadata = _snapshot(directory, LocalAsset('receipt.json', receipt_sha256))
     description = json.loads(metadata)
     if description.get('role') != 'development':

@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from benchmark.industrial.experiments.supervised_pilot.recurrence import (
-    RecurrenceImageLayout, RecurrenceTransform, recurrence_manifest,
+    RecurrenceImageLayout, RecurrenceTransform, build_pilot_pipeline, recurrence_manifest,
 )
 
 
@@ -19,9 +19,20 @@ def test_pack_preserves_metric_and_channel_order(channels):
         solo = RecurrenceImageLayout.for_panel(1, 12).unpack(
             RecurrenceTransform(True, 1, 12).transform(panel[:, c:c + 1]))
         np.testing.assert_array_equal(planes[:, c * 3:(c + 1) * 3], solo)
-    np.testing.assert_array_equal(layout.unpack(packed[::-1].astype(float)), planes)
     with pytest.raises(ValueError, match='layout'):
         layout.unpack(packed[:, :, :-1])
+
+
+def test_codec_preserves_independent_pixel_markers_and_sample_order():
+    layout = RecurrenceImageLayout(channels=2, pixels=3)
+    markers = np.arange(108, dtype=np.uint8).reshape(2, 6, 3, 3)
+    packed = layout.pack(markers)
+    for plane in range(6):
+        np.testing.assert_array_equal(packed[:, plane * 3:(plane + 1) * 3], markers[:, plane])
+    expected = markers.astype(np.float32) / 255
+    np.testing.assert_array_equal(layout.unpack(packed), expected)
+    np.testing.assert_array_equal(layout.unpack(packed[::-1]), expected[[1, 0]])
+    np.testing.assert_array_equal(layout.unpack(packed[::-1].astype(float)), expected[[1, 0]])
 
 
 def test_zero_window_distances_use_the_explicit_contract():
@@ -33,6 +44,14 @@ def test_zero_window_distances_use_the_explicit_contract():
     zeros = np.zeros((2, 1, 12))
     assert not RecurrenceTransform(True, 1, 12).transform(zeros).any()
     assert np.isfinite(RecurrenceTransform().transform(zeros)).all()
+
+
+def test_rqa_uses_all_ones_when_distinct_windows_have_zero_computed_distance():
+    signal = np.r_[np.zeros(8), 1e-200].reshape(1, 1, -1)
+    assert signal[0, 0, -1] != 0
+    features = RecurrenceTransform().transform(signal)
+    assert features[0, 0] == 1.0  # RR
+    np.testing.assert_array_equal(features, RecurrenceTransform().transform(np.zeros_like(signal)))
 
 
 def test_recurrence_matches_existing_numpy_implementation_on_nonzero_windows():
@@ -80,13 +99,84 @@ def test_spectral_channels_anchor_a_tabular_route(operation, axis):
 
 
 class _ImageReader:
+    def __init__(self, params):
+        self.layout = RecurrenceImageLayout.for_panel(params['channels'], params['length'])
+
     def fit(self, features, target):
-        self.layout = RecurrenceImageLayout.for_panel(1, 16)
         self.layout.unpack(features)
         return self
 
     def predict(self, features):
         return self.layout.unpack(features)[:, 1, 0, -1]
+
+
+@pytest.mark.parametrize('consumer', ('quantile_extractor_torch', 'logreg', 'cnn2d_regressor'))
+def test_pilot_rejects_wrong_recurrence_consumer_before_graph_adaptation(consumer, monkeypatch):
+    from fedot.core.pipelines.pipeline_builder import PipelineBuilder
+    from fedot.extensions import ExtensionContractError
+
+    builder = PipelineBuilder().add_node('recurrence_image', params={'channels': 1, 'length': 16})
+    builder.add_node(consumer)
+    if consumer == 'quantile_extractor_torch':
+        builder.add_node('logreg')
+
+    def forbidden():
+        pytest.fail('An illegal edge must not reach FEDOT graph adaptation')
+
+    monkeypatch.setattr(builder, 'build', forbidden)
+    with pytest.raises(ExtensionContractError, match=consumer) as exc:
+        build_pilot_pipeline(builder)
+    assert exc.value.code == 'invalid_consumer'
+
+
+@pytest.mark.parametrize(('producer', 'consumer', 'valid'), (
+    ('recurrence_image/1', 'logreg', False),
+    ('recurrence_image/1', None, False),
+    ('recurrence_rqa', 'cnn2d_classifier/2', False),
+    ('recurrence_image/1', 'cnn2d_classifier/2', True),
+))
+def test_pilot_validates_operation_types_with_fedot_suffixes(producer, consumer, valid, monkeypatch):
+    from fedot.core.pipelines.pipeline_builder import PipelineBuilder
+    from fedot.extensions import ExtensionContractError
+
+    params = dict(channels=1, length=16)
+    builder = PipelineBuilder().add_node(producer, params=params)
+    if consumer:
+        builder.add_node(consumer, params=params)
+
+    def build():
+        assert valid, 'An illegal edge must not reach FEDOT graph adaptation'
+        return builder
+
+    monkeypatch.setattr(builder, 'build', build)
+    if valid:
+        assert build_pilot_pipeline(builder) is builder
+    else:
+        with pytest.raises(ExtensionContractError) as exc:
+            build_pilot_pipeline(builder)
+        assert exc.value.code == 'invalid_consumer'
+
+
+def test_pilot_rejects_an_image_decoder_with_additional_parents():
+    from fedot.core.pipelines.pipeline_builder import PipelineBuilder
+    from fedot.extensions import ExtensionContractError
+
+    params = dict(channels=1, length=16)
+    builder = PipelineBuilder().add_node('recurrence_image', params=params)
+    builder.add_node('recurrence_rqa', branch_idx=1).join_branches('cnn2d_classifier', params=params)
+    with pytest.raises(ExtensionContractError, match='exactly one recurrence_image parent'):
+        build_pilot_pipeline(builder)
+
+
+def test_pilot_rejects_incompatible_recurrence_layouts():
+    from fedot.core.pipelines.pipeline_builder import PipelineBuilder
+    from fedot.extensions import ExtensionContractError
+
+    builder = PipelineBuilder().add_node('recurrence_image', params={'channels': 1, 'length': 16})
+    builder.add_node('cnn2d_classifier', params={'channels': 1, 'length': 17})
+    with pytest.raises(ExtensionContractError, match='layouts must match') as exc:
+        build_pilot_pipeline(builder)
+    assert exc.value.code == 'invalid_layout'
 
 
 @pytest.mark.parametrize('operation', ('recurrence_rqa', 'recurrence_image'))
@@ -95,25 +185,27 @@ def test_recurrence_runs_through_fedot_fit_and_predict(operation):
     from fedot.core.pipelines.pipeline_builder import PipelineBuilder
     from fedot.core.repository.dataset_types import DataTypesEnum as D
     from fedot.core.repository.tasks import TaskTypesEnum as T
-    from fedot.extensions import ExternalModelSpec, ModelCapabilities, extension_scope
+    from fedot.extensions import ExternalModelSpec, ModelCapabilities, ModelHyperparamsSchema, extension_scope
 
     rng = np.random.default_rng(17)
     panel = rng.normal(size=(10, 1, 16))
     y = np.arange(len(panel)) % 2
     data = create_data(panel, target=y, task='classification', data_type=D.ts, use_cache=False)
-    output_spec = ExternalModelSpec('recurrence_image_probe', _ImageReader,
-                                    ModelCapabilities((T.classification,), (D.image,)))
+    output_spec = ExternalModelSpec('cnn2d_classifier', _ImageReader,
+                                    ModelCapabilities((T.classification,), (D.image,)),
+                                    ModelHyperparamsSchema(required=('channels', 'length')))
     image = operation == 'recurrence_image'
     params = dict(channels=1, length=16) if image else None
-    ending = 'recurrence_image_probe' if image else 'logreg'
+    ending = 'cnn2d_classifier' if image else 'logreg'
     with extension_scope(recurrence_manifest((output_spec,))):
-        pipeline = PipelineBuilder().add_node(operation, params=params).add_node(ending).build()
+        builder = PipelineBuilder().add_node(operation, params=params).add_node(ending, params=params)
+        pipeline = build_pilot_pipeline(builder)
         try:
             pipeline.fit(data)
             result = pipeline.predict(replace(data, target=None, state='predict'))
             assert len(result.predict) == len(panel)
             if image:
-                expected = _ImageReader().fit(RecurrenceTransform(True, 1, 16).transform(panel), y)
+                expected = _ImageReader(params).fit(RecurrenceTransform(True, 1, 16).transform(panel), y)
                 np.testing.assert_allclose(
                     result.predict.reshape(-1), expected.predict(RecurrenceTransform(True, 1, 16).transform(panel)))
         finally:

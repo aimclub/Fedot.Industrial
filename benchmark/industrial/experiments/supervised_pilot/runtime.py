@@ -8,9 +8,11 @@ import numpy as np
 from sklearn.metrics import accuracy_score, balanced_accuracy_score, f1_score
 
 from .data import Panel, canonical_bytes, digest
-from .recurrence import recurrence_manifest
-from .space import NEURAL, Graph
-from .training import LabelCodec, Recipe, neural_model_specs
+from benchmark.industrial.experiments.supervised_pilot.recurrence import build_pilot_pipeline, recurrence_manifest
+from .space import NEURAL, Branch, Graph
+from benchmark.industrial.experiments.supervised_pilot.training import (
+    LabelCodec, TrainingHyperparameters, neural_model_specs,
+)
 
 
 def _forest_factory(params):
@@ -146,12 +148,16 @@ class ValidationFold:
 
 @dataclass(frozen=True)
 class Job:
-    graph: Graph
+    graph: Graph | Branch
     folds: tuple[ValidationFold, ...]
     classes: tuple[str, ...]
-    recipes: dict[str, Recipe]
+    recipes: dict[str, TrainingHyperparameters]
     device: str
     reuse_scope: str | None = None
+
+    @property
+    def branches(self) -> tuple[Branch, ...]:
+        return (self.graph,) if isinstance(self.graph, Branch) else self.graph.branches
 
 
 def _array_identity(value):
@@ -166,7 +172,7 @@ def _fold_identity(fold):
 
 def _evaluate_branches(task, job, fold, codec, scope):
     identity = None
-    for branch in job.graph.branches:
+    for branch in job.branches:
         key = None
         if scope is not None and branch.operations in _REUSABLE_REGRESSION_BRANCHES:
             if identity is None:
@@ -227,7 +233,7 @@ def _branch_predictions(branch, fold, codec, recipes, seed, device, rocket_scope
             if not regression:
                 params['class_count'] = len(codec.classes)
         builder.add_node(operation, params=params)
-    pipeline = builder.build()
+    pipeline = build_pilot_pipeline(builder, regression=regression)
     try:
         pipeline.fit(training)
         output = pipeline.predict(evaluation, output_mode='default' if regression else 'full_probs')
@@ -256,7 +262,7 @@ def evaluate(task, job: Job):
     from fedot.extensions import extension_scope
     from fedot_ind.integration.fedot.extensions import industrial_extension_scope
 
-    regression = job.graph.regression
+    regression = job.branches[0].regression
     scope = job.reuse_scope if regression else None
     rocket_hits_before = _ROCKET_HITS.copy() if scope is not None else None
     classical_hits = 0
