@@ -248,6 +248,26 @@ def _observed_vs_predicted(current):
             'Пунктир: точное совпадение.</figcaption></figure>')
 
 
+def _fusion_trace(root, data, current):
+    rows = []
+    for seed in SEEDS:
+        for arm in ARMS:
+            path = root / 'quality' / data / str(seed) / arm / 'assessment.json'
+            for entry in _read(path).get('results', ()):
+                if entry['candidate_id'] == 'winner' and entry['status'] == 'succeeded':
+                    fusion = entry['value']['folds'][0].get('fusion')
+                    if fusion is not None:
+                        rows.append(('TRAIN, отложенная часть', seed, _label(arm), fusion['method'],
+                                     str(fusion['selected_params'])))
+    for entry in current:
+        fusion = entry['record']['result']['value']['folds'][0].get('fusion')
+        if fusion is not None:
+            rows.append(('TEST, подбор только на TRAIN', entry['seed'], _label(entry['model']), fusion['method'],
+                         str(fusion['selected_params'])))
+    return ('<h3>Параметры объединения</h3>' + _table(('Оценка', 'Seed', 'Вариант', 'Метод', 'Параметры'), rows)
+            if rows else '')
+
+
 def _csv(path, rows):
     if not rows:
         return
@@ -328,6 +348,7 @@ def render(root, report, reference, tser_reference=None, test_sources=None, aeon
                         + '<h3>SPD · отдельная проверка на TRAIN</h3>' + _spd(root, data)
                         + '<h3>Официальный TEST</h3>'
                         + _table(('Модель', 'Объектов', main_metric, 'MAE / сбалансированная точность'), test)
+                        + _fusion_trace(root, data, current)
                         + _observed_vs_predicted(current)
                         + graphs + '</section>')
     technical = []
