@@ -324,8 +324,7 @@ def cospectrum_torch(
     fmin: Optional[float] = None,
     fmax: Optional[float] = None,
     fs: Optional[float] = None,
-    ) -> Tuple[torch.Tensor, Optional[np.ndarray]]:
-
+) -> Tuple[torch.Tensor, Optional[np.ndarray]]:
     """Estimate co-spectral matrices for an entire batch of signals.
 
     For ``float64`` input, the result matches

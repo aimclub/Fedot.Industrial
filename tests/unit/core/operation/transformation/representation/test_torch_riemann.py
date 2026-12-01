@@ -1,13 +1,3 @@
-import numpy as np
-import pytest
-
-torch = pytest.importorskip("torch")
-
-from pyriemann.utils.base import expm, invsqrtm, logm, sqrtm
-from pyriemann.utils.mean import mean_covariance
-from pyriemann.utils.tangentspace import tangent_space as pyriemann_tangent_space
-from pyriemann.utils.tangentspace import upper as pyriemann_upper
-
 from fedot_ind.core.operation.transformation.representation.manifold.torch_tangent_space import (
     log_map_riemann,
     matrix_exp,
@@ -20,6 +10,14 @@ from fedot_ind.core.operation.transformation.representation.manifold.torch_tange
     tangent_space,
     upper,
 )
+from pyriemann.utils.tangentspace import upper as pyriemann_upper
+from pyriemann.utils.tangentspace import tangent_space as pyriemann_tangent_space
+from pyriemann.utils.mean import mean_covariance
+from pyriemann.utils.base import expm, invsqrtm, logm, sqrtm
+import numpy as np
+import pytest
+
+torch = pytest.importorskip("torch")
 
 
 def _spd_batch(n_matrices: int = 7, n_channels: int = 4, seed: int = 42) -> np.ndarray:

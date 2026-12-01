@@ -1,20 +1,18 @@
 """Parity tests for Torch geometric SPD medians supported by PyRiemann."""
 
-import numpy as np
-import pytest
-
-torch = pytest.importorskip("torch")
-
-from pyriemann.utils.median import median_euclid, median_riemann
-
+from fedot_ind.core.operation.transformation.representation.manifold.torch_tangent_space import (
+    TorchSPDCentroid,
+)
 from fedot_ind.core.operation.transformation.representation.manifold.torch_spd import (
     DenseSPDBatch,
     RaggedBlockSPDBatch,
     UniformBlockSPDBatch,
 )
-from fedot_ind.core.operation.transformation.representation.manifold.torch_tangent_space import (
-    TorchSPDCentroid,
-)
+from pyriemann.utils.median import median_euclid, median_riemann
+import numpy as np
+import pytest
+
+torch = pytest.importorskip("torch")
 
 
 def _spd_batch(n_samples: int = 6, n_channels: int = 3, seed: int = 42) -> np.ndarray:

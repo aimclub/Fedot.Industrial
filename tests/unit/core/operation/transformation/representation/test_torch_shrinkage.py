@@ -1,18 +1,16 @@
 """Parity tests for shrinkage of dense and structured Torch SPD batches."""
 
-import numpy as np
-import pytest
-
-torch = pytest.importorskip("torch")
-
-from pyriemann.estimation import Shrinkage
-
 from fedot_ind.core.operation.transformation.representation.manifold.torch_spd import (
     DenseSPDBatch,
     RaggedBlockSPDBatch,
     TorchShrinkage,
     UniformBlockSPDBatch,
 )
+from pyriemann.estimation import Shrinkage
+import numpy as np
+import pytest
+
+torch = pytest.importorskip("torch")
 
 
 def _spd_blocks(block_sizes: tuple[int, ...], n_samples: int = 4, seed: int = 42):

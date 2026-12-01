@@ -1,21 +1,19 @@
 """Parity tests for centroid estimation and tangent projection of SPD blocks."""
 
-import numpy as np
-import pytest
-
-torch = pytest.importorskip("torch")
-
-from pyriemann.utils.mean import mean_covariance
-from pyriemann.utils.tangentspace import tangent_space as pyriemann_tangent_space
-
-from fedot_ind.core.operation.transformation.representation.manifold.torch_spd import (
-    RaggedBlockSPDBatch,
-    UniformBlockSPDBatch,
-)
 from fedot_ind.core.operation.transformation.representation.manifold.torch_tangent_space import (
     TorchSPDCentroid,
     TorchTangentSpace,
 )
+from fedot_ind.core.operation.transformation.representation.manifold.torch_spd import (
+    RaggedBlockSPDBatch,
+    UniformBlockSPDBatch,
+)
+from pyriemann.utils.tangentspace import tangent_space as pyriemann_tangent_space
+from pyriemann.utils.mean import mean_covariance
+import numpy as np
+import pytest
+
+torch = pytest.importorskip("torch")
 
 
 def _spd_blocks(block_sizes: tuple[int, ...], n_samples: int = 5, seed: int = 42):

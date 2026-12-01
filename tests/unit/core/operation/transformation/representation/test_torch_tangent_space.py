@@ -1,22 +1,20 @@
 """Tests for separate Torch SPD centroid estimation and tangent projection."""
 
-import numpy as np
-import pytest
-
-torch = pytest.importorskip("torch")
-
-from pyriemann.utils.mean import mean_covariance
-from pyriemann.utils.tangentspace import tangent_space as pyriemann_tangent_space
-from pyriemann.tangentspace import TangentSpace as PyRiemannTangentSpace
-
-from fedot_ind.core.operation.transformation.representation.manifold.torch_spd import (
-    DenseSPDBatch,
-    DenseSPDReference,
-)
 from fedot_ind.core.operation.transformation.representation.manifold.torch_tangent_space import (
     TorchSPDCentroid,
     TorchTangentSpace,
 )
+from fedot_ind.core.operation.transformation.representation.manifold.torch_spd import (
+    DenseSPDBatch,
+    DenseSPDReference,
+)
+from pyriemann.tangentspace import TangentSpace as PyRiemannTangentSpace
+from pyriemann.utils.tangentspace import tangent_space as pyriemann_tangent_space
+from pyriemann.utils.mean import mean_covariance
+import numpy as np
+import pytest
+
+torch = pytest.importorskip("torch")
 
 
 def _spd_batch(n_samples: int = 7, n_channels: int = 4, seed: int = 42) -> np.ndarray:

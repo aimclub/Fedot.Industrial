@@ -1,10 +1,5 @@
 """Tests for structured Torch SPD batches and their producing transformers."""
 
-import numpy as np
-import pytest
-
-torch = pytest.importorskip("torch")
-
 from fedot_ind.core.operation.transformation.representation.manifold.torch_spd import (
     BaseTorchSPDBuilder,
     DenseSPDBatch,
@@ -14,6 +9,10 @@ from fedot_ind.core.operation.transformation.representation.manifold.torch_spd i
     TorchCovariances,
     UniformBlockSPDBatch,
 )
+import numpy as np
+import pytest
+
+torch = pytest.importorskip("torch")
 
 
 def _signals(

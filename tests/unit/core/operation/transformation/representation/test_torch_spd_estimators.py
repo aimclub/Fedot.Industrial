@@ -1,15 +1,13 @@
-import numpy as np
-import pytest
-
-torch = pytest.importorskip("torch")
-
-from pyriemann.estimation import BlockCovariances, CoSpectra, Covariances
-
 from fedot_ind.core.operation.transformation.representation.manifold.torch_spd import (
     TorchBlockCovariances,
     TorchCoSpectra,
     TorchCovariances,
 )
+from pyriemann.estimation import BlockCovariances, CoSpectra, Covariances
+import numpy as np
+import pytest
+
+torch = pytest.importorskip("torch")
 
 
 def _signals(
