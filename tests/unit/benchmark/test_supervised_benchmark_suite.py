@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 
 from benchmark.industrial.experiments.supervised_pilot.data import Panel
+from benchmark.industrial.experiments.supervised_pilot import suite_tser_reference
 from benchmark.industrial.experiments.supervised_pilot.execution import read_record, write_record
 from benchmark.industrial.experiments.supervised_pilot.suite_data import combine_official_train
 from benchmark.industrial.experiments.supervised_pilot.suite_delivery import export_report, export_test
@@ -65,3 +66,21 @@ def test_archive_omits_raw_test_targets_and_training_cache(tmp_path):
         extracted = tmp_path / 'receipt.json'
         extracted.write_bytes(content.read('receipts/official/Coffee/expanded.json'))
     assert read_record(extracted) == dict(graph={'kind': 'example'})
+
+
+def test_tser_reference_uses_the_named_default_resample_and_exact_dataset(tmp_path, monkeypatch):
+    data = (
+        b'Resamples:,1,0,2\r\n'
+        b'FloodModeling2,9,0.12,8\r\n'
+        b'FloodModeling2_eq,90,900,80\r\n'
+        b'BoronConcentration,4,0.5,3\r\n'
+    )
+    monkeypatch.setattr(suite_tser_reference, 'METHODS', ('DrCIF',))
+    monkeypatch.setattr(suite_tser_reference, '_read', lambda url, limit: data)
+    path = tmp_path / 'reference.json'
+    suite_tser_reference.collect(path)
+    result = read_record(path)
+    assert not result['failures']
+    assert {row['dataset']: row['rmse'] for row in result['rows']} == {
+        'FloodModeling2': 0.12, 'BoronConcentration': 0.5,
+    }
