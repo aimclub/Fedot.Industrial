@@ -515,6 +515,17 @@
     "tangent_metric": "riemann",
     "SPD_metric": "riemann"
   },
+  "riemann_torch_tangent": {
+    "views": [
+      {"name": "raw", "builder": "covariance"}
+    ],
+    "tangent_metric": "riemann",
+    "mdm_metric": "riemann",
+    "centroid_type": "mean",
+    "centroid_params": {},
+    "torch_device": "cpu",
+    "torch_dtype": "float64"
+  },
   "fedot_cls": {
     "timeout": 10,
     "with_tuning": true

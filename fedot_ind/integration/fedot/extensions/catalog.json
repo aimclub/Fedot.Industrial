@@ -654,6 +654,38 @@
       "requires_target": false
     },
     {
+      "name": "riemann_torch_tangent",
+      "kind": "transform",
+      "factory": "fedot_ind.core.operation.transformation.representation.manifold.multi_view:MultiViewRiemannFeatures",
+      "constructor_policy": "mapping",
+      "runtime_interface": "array",
+      "tasks": ["classification", "regression"],
+      "data_types": ["ts"],
+      "output_data_type": "tabular",
+      "tags": ["extractor", "manifold", "torch"],
+      "problems": ["classification", "regression"],
+      "defaults_key": "riemann_torch_tangent",
+      "requires_target": false,
+      "backend": "torch",
+      "description": "Project time series into fitted tangent spaces of structured SPD views."
+    },
+    {
+      "name": "riemann_torch_tangent_mdm",
+      "kind": "transform",
+      "factory": "fedot_ind.core.operation.transformation.representation.manifold.multi_view:classification_riemann_features",
+      "constructor_policy": "mapping",
+      "runtime_interface": "array",
+      "tasks": ["classification"],
+      "data_types": ["ts"],
+      "output_data_type": "tabular",
+      "tags": ["extractor", "manifold", "torch"],
+      "problems": ["classification"],
+      "defaults_key": "riemann_torch_tangent",
+      "requires_target": true,
+      "backend": "torch",
+      "description": "Append distances to training class centres to structured tangent features."
+    },
+    {
       "name": "recurrence_extractor",
       "kind": "transform",
       "factory": "fedot_ind.core.operation.transformation.representation.recurrence.recurrence_extractor:RecurrenceExtractor",
