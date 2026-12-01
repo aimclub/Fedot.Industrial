@@ -250,12 +250,18 @@ def _observed_vs_predicted(current):
 
     fig, axis = plt.subplots(figsize=(6.1, 4))
     palette = {'control': '#49648a', 'expanded': '#218578', 'minirocket': '#bd7a2c'}
-    bounds = []
+    bounds, tails = [], []
     for row in samples:
         actual = row['record']['test_target']
         predicted = row['record']['result']['value']['folds'][0]['predictions']
         bounds.extend((min(actual), max(actual), min(predicted), max(predicted)))
         axis.scatter(actual, predicted, label=_label(row['model']), color=palette[row['model']], s=15, alpha=.65)
+        errors = sorted(((value - estimate)**2, i, value, estimate)
+                        for i, (value, estimate) in enumerate(zip(actual, predicted, strict=True)))
+        squared = sum(error[0] for error in errors)
+        _, index, value, estimate = errors[-1]
+        tails.append((_label(row['model']), index + 1, _number(value), _number(estimate),
+                      _number(100. * sum(error[0] for error in errors[-3:]) / squared if squared else None)))
     diagonal = (min(bounds), max(bounds))
     axis.plot(diagonal, diagonal, '--', color='#687478', linewidth=1)
     axis.set(xlabel='Наблюдаемое значение', ylabel='Предсказание')
@@ -268,7 +274,9 @@ def _observed_vs_predicted(current):
     image = base64.b64encode(stream.getvalue()).decode()
     return ('<figure><img alt="Прогноз и фактическое значение на официальном TEST" loading="lazy" '
             f'src="data:image/png;base64,{image}"><figcaption>Предсказания регрессии на официальном TEST. '
-            'Пунктир: точное совпадение.</figcaption></figure>')
+            'Пунктир: точное совпадение.</figcaption></figure>'
+            + _table(('Модель', 'Объект с наибольшим промахом', 'Факт', 'Прогноз',
+                      'Доля трёх ошибок в сумме квадратов, %'), tails))
 
 
 def _fusion_trace(root, data, current):
