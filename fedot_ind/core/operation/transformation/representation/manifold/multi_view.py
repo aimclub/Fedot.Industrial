@@ -10,6 +10,7 @@ from numbers import Integral, Real
 import numpy as np
 import torch
 
+from fedot_ind.core.operation.transformation.representation.manifold.torch_delay import TorchDelayCovariances
 from fedot_ind.core.operation.transformation.representation.manifold.torch_mdm import (
     TorchClassCentroids, TorchMDMDistances,
 )
@@ -25,6 +26,7 @@ from fedot_ind.core.operation.transformation.representation.manifold.torch_tange
 
 _BUILDERS = {
     "covariance": TorchCovariances,
+    "delay_covariance": TorchDelayCovariances,
     "grouped_covariance": TorchBlockCovariances,
     "cospectra": TorchCoSpectra,
 }
