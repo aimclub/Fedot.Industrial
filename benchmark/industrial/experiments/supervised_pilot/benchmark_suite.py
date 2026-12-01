@@ -51,6 +51,7 @@ def main(argv=None):
     if args.action == 'prepare-coffee':
         prepare_coffee(args.train, args.output)
         return 0
+    args.output = args.output.resolve()
     cases = cohort(args.tsc, args.coffee, args.tser)
     revision = runtime_revision()
     _bind(args.output, cases, revision, args.action)

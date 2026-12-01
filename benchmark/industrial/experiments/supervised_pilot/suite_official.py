@@ -110,7 +110,7 @@ def _read_model(specification):
     return parse_graph(raw) if kind == 'graph' else Branch(tuple(raw['operations']), raw['parameter'])
 
 
-def _score_models(case, row, test_root, root, freeze_hash):
+def _score_models(case, row, test_root, root, freeze_hash, test_identity):
     if (row['development'] != case.development or row['assessment'] != case.assessment
             or row['recipes'] != recipes(case)):
         raise ValueError('Case differs from the frozen TRAIN and recipes')
@@ -123,6 +123,8 @@ def _score_models(case, row, test_root, root, freeze_hash):
     train = combine_official_train(dev, inside)
     classes = tuple(description['classes'])
     test, source = open_official_test(case, test_root, classes, len(train.rows))
+    if source != test_identity['sha256']:
+        raise ValueError('Official TEST bytes changed after the input receipt was prepared')
     if train.features.shape[1:] != test.features.shape[1:]:
         raise ValueError('Official TEST shape differs from TRAIN')
     for spec, model in remaining:
@@ -149,12 +151,15 @@ def _score_models(case, row, test_root, root, freeze_hash):
 
 def score_official(cases, root, test_root, revision):
     record = _read_freeze(root, revision)
+    test_receipt = read_record(test_root / 'test-sources.json')
+    if test_receipt['freeze_sha256'] != record['sha256']:
+        raise ValueError('Official TEST inputs belong to another freeze')
     for row in record['payload']['cases']:
         case = cases[row['dataset']]
         target = root / 'official' / case.dataset
         target.mkdir(parents=True, exist_ok=True)
         try:
-            _score_models(case, row, test_root, target, record['sha256'])
+            _score_models(case, row, test_root, target, record['sha256'], test_receipt['assets'][case.dataset])
         except (ValueError, RuntimeError, TimeoutError, OSError) as exc:
             write_record(target / 'failure.json', dict(kind=type(exc).__name__, detail=str(exc)))
             print(f'{case.dataset}: official data unavailable: {exc}', flush=True)
