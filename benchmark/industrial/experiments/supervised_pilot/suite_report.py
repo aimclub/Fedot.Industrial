@@ -122,6 +122,29 @@ def _interpret(paired, official):
                    'Победитель против своей сильнейшей ветви', 'TEST: расширение против контроля'), analysis)
 
 
+def _structure_parity(root):
+    rows = []
+    for data in DATASETS:
+        for seed in SEEDS:
+            path = root / 'structure' / data / str(seed)
+            a, b = [_read(path / mode / 'result.json') for mode in ('tree', 'shared')]
+            if a.get('status') != 'complete' or b.get('status') != 'complete':
+                continue
+            matches = []
+            for index in range(2):
+                x, y = [read_record(path / mode / f'generation-{index:02d}.json') for mode in ('tree', 'shared')]
+                for left, right in zip(x, y, strict=True):
+                    folds = tuple(zip(left['value']['folds'], right['value']['folds'], strict=True))
+                    matches.append(left['params'] == right['params'] and
+                                   all(p['keys'] == q['keys'] and p['predictions'] == q['predictions']
+                                       for p, q in folds))
+            time_gain = 100. * (1 - b['seconds'] / a['seconds'])
+            rows.append((data, seed, f'{sum(matches)}/{len(matches)}', a['node_visits'], b['node_visits'],
+                         _number(time_gain)))
+    return _table(('Набор', 'Seed', 'Совпавшие графы', 'Вызовы: дерево', 'Вызовы: общий узел',
+                   'Сокращение времени, %'), rows)
+
+
 def _references(path, dataset):
     with path.open(newline='', encoding='utf-8-sig') as source:
         return {r['model_name']: float(r['metric_value']) for r in csv.DictReader(source)
@@ -398,6 +421,8 @@ def render(root, report, reference, tser_reference=None, test_sources=None, aeon
             + '<p>Точный повтор классических прогнозов: ' + escape(str(cache.get('exact_classical', '—')))
             + '; попаданий в кэш: ' + _number(cache.get('cache_hits'))
             + '; восстановлено готовых квитанций: ' + _number(cache.get('reused_receipts')) + '.</p></section>'
+            + '<section><h2>Точное совпадение: дерево и общий узел</h2>'
+            + _structure_parity(root) + '</section>'
             + ''.join(sections))
     (report / 'index.html').write_text(header + body + '</main></html>', encoding='utf-8')
 
