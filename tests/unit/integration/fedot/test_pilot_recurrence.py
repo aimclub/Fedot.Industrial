@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from benchmark.industrial.experiments.supervised_pilot.recurrence import (
-    RecurrenceImageLayout, RecurrenceTransform, build_pilot_pipeline, recurrence_manifest,
+    RecurrenceImageLayout, RecurrenceTransform, _cosine_windows, build_pilot_pipeline, recurrence_manifest,
 )
 
 
@@ -52,6 +52,20 @@ def test_rqa_uses_all_ones_when_distinct_windows_have_zero_computed_distance():
     features = RecurrenceTransform().transform(signal)
     assert features[0, 0] == 1.0  # RR
     np.testing.assert_array_equal(features, RecurrenceTransform().transform(np.zeros_like(signal)))
+
+
+def test_tiny_constant_windows_produce_a_zero_distance_image():
+    signal = np.full((1, 1, 16), 1e-200)
+    packed = RecurrenceTransform(True, 1, 16).transform(signal)
+    np.testing.assert_array_equal(packed, np.zeros((1, 27, 9), dtype=np.uint8))
+
+
+@pytest.mark.parametrize('scale', (1e-200, 1e200))
+def test_cosine_preserves_angles_with_mixed_window_scales(scale):
+    windows = np.array([[scale, 0.], [1., 1.], [-1., 0.], [0., 0.]])
+    diagonal = 1 / np.sqrt(2)
+    expected = [1 - diagonal, 2., 1., 1 + diagonal, 1., 1.]
+    np.testing.assert_allclose(_cosine_windows(windows), expected, atol=1e-15, rtol=0)
 
 
 def test_recurrence_matches_existing_numpy_implementation_on_nonzero_windows():
