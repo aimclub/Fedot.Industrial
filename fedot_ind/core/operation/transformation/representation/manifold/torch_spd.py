@@ -5,6 +5,8 @@ from __future__ import annotations
 import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
+from numbers import Integral
+from types import MappingProxyType
 from typing import Any, Literal, Optional, Tuple, Union
 
 import numpy as np
@@ -341,17 +343,36 @@ def cospectrum_torch(
     if torch.is_complex(X):
         raise ValueError("Input must be real-valued.")
 
+    if not isinstance(window, Integral) or window < 3:
+        raise ValueError("The co-spectrum window must be an integer of at least three points.")
     window = int(window)
-    if window < 1:
-        raise ValueError("Value window must be a positive integer")
     if not 0 < overlap < 1:
         raise ValueError(f"Value overlap must be included in (0, 1) (Got {overlap})")
 
     _, _, n_times = X.shape
     step = int((1.0 - overlap) * window)
-    n_windows = int((n_times - window) / step + 1)
-    if n_windows < 1:
+    if step < 1:
+        raise ValueError("The co-spectrum window overlap resolves to a zero step.")
+    if n_times < window:
         raise ValueError("The input time dimension must be at least `window`.")
+    n_windows = 1 + (n_times - window) // step
+
+    freqs: Optional[np.ndarray] = None
+    if fs is None:
+        if fmin is not None or fmax is not None:
+            raise ValueError("Frequency limits require a sampling frequency.")
+    else:
+        if not np.isfinite(fs) or fs <= 0:
+            raise ValueError("Sampling frequency must be finite and positive.")
+        fmin = 0 if fmin is None else fmin
+        fmax = fs / 2 if fmax is None else fmax
+        if not 0 <= fmin < fmax <= fs / 2:
+            raise ValueError("Frequency limits must satisfy 0 <= fmin < fmax <= fs/2.")
+        all_freqs = np.arange(window // 2 + 1, dtype=int) * float(fs / window)
+        mask = (all_freqs >= fmin) & (all_freqs <= fmax)
+        freqs = all_freqs[mask]
+        if not freqs.size:
+            raise ValueError("Frequency limits contain no FFT bins.")
 
     if not torch.is_floating_point(X):
         X = X.to(dtype=torch.get_default_dtype())
@@ -359,20 +380,8 @@ def cospectrum_torch(
     windows = X.unfold(dimension=-1, size=window, step=step)
     fdata = torch.fft.rfft(windows * win, n=window, dim=-1).permute(0, 2, 1, 3)
 
-    freqs: Optional[np.ndarray]
-    if fs is not None:
-        fmin = 0 if fmin is None else fmin
-        fmax = fs / 2 if fmax is None else fmax
-        if fmax <= fmin:
-            raise ValueError("Parameter fmax must be superior to fmin")
-        if 2.0 * fmax > fs:
-            raise ValueError("Parameter fmax must be inferior to fs/2")
-        all_freqs = np.arange(window // 2 + 1, dtype=int) * float(fs / window)
-        mask = (all_freqs >= fmin) & (all_freqs <= fmax)
+    if freqs is not None:
         fdata = fdata[..., torch.as_tensor(mask, device=X.device)]
-        freqs = all_freqs[mask]
-    else:
-        freqs = None
 
     spectrum = torch.einsum("nwcf,nwdf->ncdf", fdata.conj(), fdata)
     spectrum /= n_windows * torch.linalg.vector_norm(win).square()
@@ -507,7 +516,9 @@ class TorchCovariances(BaseTorchSPDBuilder):
     CPU fallback until their robust iterative estimators are ported to Torch.
     """
 
-    _TORCH_ESTIMATORS = {"corr", "cov", "scm", "lwf", "oas"}
+    native_estimators = MappingProxyType({
+        "corr": _correlation, "cov": _covariance, "scm": _scm, "lwf": _ledoit_wolf, "oas": _oas,
+    })
     _PYRIEMANN_FALLBACK_ESTIMATORS = {"mcd", "hub"}
 
     @classmethod
@@ -555,19 +566,12 @@ class TorchCovariances(BaseTorchSPDBuilder):
     def transform(self, X: torch.Tensor) -> torch.Tensor:
         """Estimate one SPD matrix for each input time series."""
         signals = _as_real_signal_tensor(X)
-        if self.estimator == "corr":
-            return _correlation(signals, **self.kwds.copy())
-        if self.estimator == "cov":
-            return _covariance(signals, **self.kwds.copy())
-        if self.estimator == "scm":
-            return _scm(signals, **self.kwds.copy())
-        if self.estimator == "lwf":
-            return _ledoit_wolf(signals, **self.kwds.copy())
-        if self.estimator == "oas":
-            return _oas(signals, **self.kwds.copy())
+        estimate = self.native_estimators.get(self.estimator)
+        if estimate is not None:
+            return estimate(signals, **self.kwds)
         if self.estimator in self._PYRIEMANN_FALLBACK_ESTIMATORS:
             return self._pyriemann_fallback(signals)
-        supported = sorted(self._TORCH_ESTIMATORS | self._PYRIEMANN_FALLBACK_ESTIMATORS)
+        supported = sorted(self.native_estimators.keys() | self._PYRIEMANN_FALLBACK_ESTIMATORS)
         raise ValueError(f"Unsupported estimator: '{self.estimator}'. Valid options are: {supported}.")
 
     def transform_spd(self, X: torch.Tensor) -> DenseSPDBatch:
@@ -610,7 +614,7 @@ class TorchBlockCovariances(BaseTorchSPDBuilder):
             **dict(estimator_params),
         )
 
-    def __init__(self, block_size: Union[int, list[int]], estimator: str = "scm", **kwds: Any):
+    def __init__(self, block_size: Union[int, list[int], tuple[int, ...]], estimator: str = "scm", **kwds: Any):
         """Initialise with the same block and estimator interface as PyRiemann."""
         self.estimator = estimator
         self.block_size = block_size
@@ -624,11 +628,18 @@ class TorchBlockCovariances(BaseTorchSPDBuilder):
 
     def _block_sizes(self, n_channels: int) -> list[int]:
         """Resolve PyRiemann's integer or list block-size parameter."""
-        if isinstance(self.block_size, int):
-            return [self.block_size] * (n_channels // self.block_size)
-        if isinstance(self.block_size, (list, np.ndarray)):
-            return list(self.block_size)
-        raise ValueError("Parameter block_size must be int or list.")
+        if isinstance(self.block_size, Integral):
+            size = self.block_size
+            if isinstance(size, bool) or size <= 0 or n_channels % size:
+                raise ValueError("block_size must partition the input channel dimension.")
+            return [int(size)] * (n_channels // size)
+        if isinstance(self.block_size, (list, tuple, np.ndarray)):
+            sizes = list(self.block_size)
+            if (not sizes or any(isinstance(size, bool) or not isinstance(size, Integral) or size <= 0
+                                 for size in sizes) or sum(sizes) != n_channels):
+                raise ValueError("block_size must partition the input channel dimension.")
+            return [int(size) for size in sizes]
+        raise ValueError("block_size must be an integer or a sequence of positive integers.")
 
     def transform_spd(self, X: torch.Tensor) -> RaggedBlockSPDBatch:
         """Estimate independent SPD blocks without dense block-diagonal assembly."""
@@ -637,14 +648,10 @@ class TorchBlockCovariances(BaseTorchSPDBuilder):
         blocks = []
         offset = 0
         for size in self._block_sizes(n_channels):
-            if size <= 0 or offset + size > n_channels:
-                raise ValueError("block_size must partition the input channel dimension.")
             blocks.append(
                 self._covariances.transform(signals[:, offset:offset + size, :])
             )
             offset += size
-        if offset != n_channels:
-            raise ValueError("block_size must partition the input channel dimension.")
         return RaggedBlockSPDBatch(tuple(blocks))
 
     def transform(self, X: torch.Tensor) -> torch.Tensor:
@@ -678,10 +685,9 @@ class TorchCoSpectra(BaseTorchSPDBuilder):
     @staticmethod
     def _next_power_of_two(value: int) -> int:
         """Return the power-of-two window size used by PyRiemann."""
-        result = 1
-        while result < value:
-            result *= 2
-        return result
+        if not isinstance(value, Integral) or value < 3:
+            raise ValueError("The co-spectrum window must be an integer of at least three points.")
+        return 1 << (int(value) - 1).bit_length()
 
     def fit(self, X: torch.Tensor, y=None) -> "TorchCoSpectra":
         """Validate signals; co-spectral estimation has no fitted state."""

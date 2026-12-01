@@ -114,6 +114,25 @@ def test_cospectra_preserves_float32_input_dtype_and_remains_close_to_float64():
     )
 
 
+@pytest.mark.parametrize(("params", "error"), [
+    ({"window": 0}, "at least three"),
+    ({"window": 8, "overlap": 0.99}, "zero step"),
+    ({"window": 512}, "time dimension"),
+    ({"window": 8, "fmin": 0.2, "fmax": 0.3, "fs": 16.0}, "no FFT bins"),
+    ({"window": 8, "fmin": 1.0}, "require a sampling frequency"),
+    ({"window": 8, "fs": float("inf")}, "finite and positive"),
+])
+def test_cospectra_rejects_invalid_effective_windows_and_frequency_bounds(params, error):
+    with pytest.raises(ValueError, match=error):
+        TorchCoSpectra(**params).transform(torch.from_numpy(_signals()))
+
+
+@pytest.mark.parametrize("block_size", [0, -2, True, 4, [], [2, 0, 4], [2, 3.0, 1], (2, 3)])
+def test_block_covariances_rejects_invalid_partitions(block_size):
+    with pytest.raises(ValueError, match="partition"):
+        TorchBlockCovariances(block_size=block_size).transform(torch.from_numpy(_signals()))
+
+
 def test_covariance_builder_constructs_itself_from_view_params():
     """Keep covariance-specific config parsing inside the covariance builder."""
     builder = TorchCovariances.from_params({
