@@ -16,7 +16,11 @@ TSER_VERSION = 'tser_evolution_pilot@2'
 TSER_SEARCH_SPACE_VERSION = 'tser_search_no_minirocket@1'
 
 
-def search_space_version(*, regression: bool) -> str:
+def search_space_version(*, regression: bool, expanded: bool = False) -> str:
+    if expanded:
+        if regression:
+            raise ValueError('The expanded search space is for classification')
+        return 'tsc_search_no_minirocket@2'
     return TSER_SEARCH_SPACE_VERSION if regression else TSC_SEARCH_SPACE_VERSION
 
 

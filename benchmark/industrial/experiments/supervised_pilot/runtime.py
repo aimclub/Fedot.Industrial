@@ -1,16 +1,18 @@
 """Evaluate one admitted graph against one or more sealed development folds."""
 
 from collections import Counter, OrderedDict
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from functools import partial
 
 import numpy as np
 from sklearn.metrics import accuracy_score, balanced_accuracy_score, f1_score
+from sklearn.model_selection import StratifiedKFold
 
 from .branch_cache import BranchCache
 from .data import Panel, canonical_bytes, digest
+from .late_fusion import BranchView, combine_out_of_fold, combine_predictions, probability_log_loss
 from benchmark.industrial.experiments.supervised_pilot.recurrence import build_pilot_pipeline, recurrence_manifest
-from .space import NEURAL, Branch, Graph
+from .space import CWT_CNN, LEARNED_FUSIONS, NEURAL, Branch, Graph
 from benchmark.industrial.experiments.supervised_pilot.training import (
     LabelCodec, TrainingHyperparameters, neural_model_specs,
 )
@@ -161,6 +163,36 @@ class Job:
     def branches(self) -> tuple[Branch, ...]:
         return (self.graph,) if isinstance(self.graph, Branch) else self.graph.branches
 
+    @property
+    def fusion(self):
+        return self.graph.fusion if isinstance(self.graph, Graph) else 'mean'
+
+
+def fold_groups(job, seed):
+    if job.fusion not in LEARNED_FUSIONS:
+        return tuple((fold,) for fold in job.folds)
+    if seed is None:
+        raise ValueError('Learned fusion requires an explicit split seed')
+    return tuple((*_fusion_folds(fold, job.classes, seed), fold) for fold in job.folds)
+
+
+def _fusion_folds(outer, classes, seed):
+    fit = outer.fit
+    if not set(fit.rows).isdisjoint(outer.score.rows):
+        raise ValueError('Outer fusion fit and score keys must be disjoint')
+    labels = LabelCodec(classes).encode(fit.target)
+    if int(np.bincount(labels, minlength=len(classes)).min()) < 4:
+        raise ValueError('Learned fusion requires four fit objects per class for nested training')
+    split = StratifiedKFold(n_splits=2, shuffle=True, random_state=seed)
+    rng = np.random.default_rng(seed)
+    for inside, outside in split.split(fit.rows, labels):
+        epoch = []
+        for index in range(len(classes)):
+            keys = fit.rows[inside[labels[inside] == index]]
+            count = max(1, len(keys) // 5)
+            epoch.extend(map(int, rng.choice(keys, size=count, replace=False)))
+        yield ValidationFold(fit.take(fit.rows[inside]), fit.take(fit.rows[outside]), tuple(sorted(epoch)))
+
 
 def _array_identity(value):
     array = np.ascontiguousarray(value)
@@ -229,6 +261,16 @@ def _branch_predictions(branch, fold, codec, recipes, seed, device, rocket_scope
     from fedot import create_data
     from fedot.core.pipelines.pipeline_builder import PipelineBuilder
 
+    if branch.operations == CWT_CNN:
+        from .scalogram import ScalogramClassifier, cwt_inputs, default_cwt
+
+        params = _neural_params(branch, fold, codec, recipes[branch.head], seed, device)
+        fit, score, params['image_shape'] = cwt_inputs(fold, default_cwt())
+        model = ScalogramClassifier(branch.head, params)
+        model.fit(params['fit_rows'], fit, codec.encode(fold.fit.target), params)
+        predictions = _validate_prediction(model.predict_proba(score), len(fold.score.rows), codec)
+        return predictions, _training_trace(model.trace, device)
+
     channels, length = fold.fit.features.shape[1:]
     regression = codec is None
     inputs = partial(create_data, task='regression' if regression else 'classification', data_type='ts',
@@ -268,9 +310,7 @@ def _branch_predictions(branch, fold, codec, recipes, seed, device, rocket_scope
         predictions = _validate_prediction(predictions, len(fold.score.rows), codec)
         trace = None
         if branch.head in NEURAL:
-            trace = pipeline.root_node.fitted_operation.trace
-            if (trace['device'] != device or (trace['optimizer_steps'] == 0 and trace['route'] != 'exact')):
-                raise RuntimeError('No evidence of training or exact reuse on the requested device')
+            trace = _training_trace(pipeline.root_node.fitted_operation.trace, device)
         return predictions, trace
     finally:
         pipeline.unfit()
@@ -289,8 +329,14 @@ def _validate_prediction(predictions, n, codec):
     return predictions
 
 
-def _score_fold(job, fold, codec, outputs):
-    probs = np.mean([prediction for prediction, _, _ in outputs], axis=0)
+def _training_trace(trace, device):
+    if trace['device'] != device or (trace['optimizer_steps'] == 0 and trace['route'] != 'exact'):
+        raise RuntimeError('No evidence of training or exact reuse on the requested device')
+    return trace
+
+
+def _score_fold(job, fold, codec, outputs, *, probabilities=None):
+    probs = np.mean([prediction for prediction, _, _ in outputs], axis=0) if probabilities is None else probabilities
     training = [trace for _, trace, _ in outputs if trace is not None]
     if codec is None:
         from .regression import score_regression
@@ -300,8 +346,33 @@ def _score_fold(job, fold, codec, outputs):
     return dict(balanced_accuracy=float(balanced_accuracy_score(actual, predicted)),
                 accuracy=float(accuracy_score(actual, predicted)),
                 f1_macro=float(f1_score(actual, predicted, average='macro')),
+                log_loss=probability_log_loss(actual, probs, len(codec.classes)),
                 keys=fold.score.rows.tolist(), probabilities=probs.tolist(),
                 labels=np.asarray(job.classes)[predicted].tolist(), training=training)
+
+
+def score_group(job, codec, folds, predictions):
+    outer, outputs = folds[-1], predictions[-1]
+    if job.fusion == 'mean':
+        return _score_fold(job, outer, codec, outputs)
+    if job.fusion == 'log_pool':
+        p, params = combine_predictions('log_pool', np.stack([row[0] for row in outputs], axis=1),
+                                        classes=job.classes)
+        return {**_score_fold(job, outer, codec, outputs, probabilities=p),
+                'fusion': dict(method=job.fusion, selected_params=params)}
+
+    def views(fold, result):
+        fitted, scored = tuple(map(int, fold.fit.rows)), tuple(map(int, fold.score.rows))
+        return tuple(BranchView(digest(canonical_bytes(asdict(branch))), job.classes, fitted, scored, prediction)
+                     for branch, (prediction, _, _) in zip(job.branches, result, strict=True))
+
+    nested = [views(fold, values) for fold, values in zip(folds[:-1], predictions[:-1], strict=True)]
+    p, extra = combine_out_of_fold(job.fusion, nested, views(outer, outputs), development=outer.fit, holdout=outer.score)
+    return {**_score_fold(job, outer, codec, outputs, probabilities=p),
+            'fusion': dict(method=job.fusion, **extra, oof_folds=[
+                dict(fit_keys=group[0].fitted, score_keys=group[0].predicted,
+                     training=[trace for _, trace, _ in values if trace is not None])
+                for group, values in zip(nested, predictions[:-1], strict=True)])}
 
 
 def _evaluation_value(scores, regression):
@@ -321,10 +392,10 @@ def evaluate(task, job: Job):
     codec = None if regression else LabelCodec(job.classes)
     scores = []
     with industrial_extension_scope(), extension_scope(_manifest(regression=regression)):
-        for fold in job.folds:
-            outputs = tuple(_evaluate_branches(task, job, fold, codec, scope))
-            classical_hits += sum(reused for _, _, reused in outputs)
-            scores.append(_score_fold(job, fold, codec, outputs))
+        for folds in fold_groups(job, task.seed):
+            outputs = tuple(tuple(_evaluate_branches(task, job, fold, codec, scope)) for fold in folds)
+            classical_hits += sum(reused for predictions in outputs for _, _, reused in predictions)
+            scores.append(score_group(job, codec, folds, outputs))
     result = _evaluation_value(scores, regression)
     if rocket_hits_before is not None:
         result['minirocket_reuse'] = dict(_ROCKET_HITS - rocket_hits_before)

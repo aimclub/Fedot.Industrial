@@ -11,16 +11,8 @@ from sklearn.metrics import accuracy_score, balanced_accuracy_score, log_loss
 from .data import read_development
 from .execution import _folds, write_record
 from .recurrence import RecurrenceTransform
-from .scalogram import ScalogramNormalization, ScalogramSpec, scalograms
+from .scalogram import ScalogramClassifier, ScalogramSpec, cwt_inputs, default_cwt
 from .training import LabelCodec, NeuralClassifier, training_policy
-
-
-class ScalogramClassifier(NeuralClassifier):
-    def _features(self, features):
-        x = np.asarray(features, dtype=np.float32)
-        if x.ndim != 4 or x.shape[1:] != tuple(self.params['image_shape']) or not np.isfinite(x).all():
-            raise ValueError('CNN expected the exact CWT image shape and finite inputs')
-        return np.ascontiguousarray(x)
 
 
 def _images(fold, spec):
@@ -29,12 +21,7 @@ def _images(fold, spec):
         fit = transform.transform(fold.fit.features)
         score = transform.transform(fold.score.features)
         return fit, score, transform.layout.image_shape
-    fit, score = scalograms(fold.fit, spec), scalograms(fold.score, spec)
-    if fit.rows != tuple(fold.fit.rows) or score.rows != tuple(fold.score.rows):
-        raise ValueError('The scalogram cannot change object order')
-    validation = set(fold.epoch_validation)
-    normalizer = ScalogramNormalization.fit(fit, tuple(row for row in fit.rows if row not in validation))
-    return normalizer.transform(fit), normalizer.transform(score), fit.values.shape[1:]
+    return cwt_inputs(fold, spec)
 
 
 def _evaluate(fold, classes, spec, device, seed, learning_rate, batch_size):
@@ -83,7 +70,7 @@ def main(argv=None):
     if not classes:
         raise ValueError('The CWT image comparison currently requires classification')
     fold = _folds(panel, receipt)[0]
-    frequencies = tuple(np.geomspace(.025, .25, num=12).tolist())
+    frequencies = default_cwt().frequencies
     policy = training_policy()
     rate, batch_size = policy.learning_rates[0], policy.batches[1]
     results = {}

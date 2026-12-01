@@ -10,9 +10,10 @@ from fedot_ind.core.optimizer.evaluation.dask_stages import AcceleratorBudget, D
 
 from .recurrence import RecurrenceTransform
 from .runtime import (
-    _evaluate_branches, _evaluation_value, _manifest, _neural_params, _score_fold, _validate_prediction, evaluate,
+    _evaluate_branches, _evaluation_value, _manifest, _neural_params, _training_trace, _validate_prediction, evaluate,
+    fold_groups, score_group,
 )
-from .space import NEURAL
+from .space import CWT_CNN, NEURAL
 from .training import LabelCodec, NeuralClassifier
 
 
@@ -60,6 +61,10 @@ def _prepare_head(branch, fold, codec, job, seed):
     elif branch.operations == ('recurrence_image', branch.head):
         transform = RecurrenceTransform(True, params['channels'], params['length'])
         fit, score = transform.transform(fold.fit.features), transform.transform(fold.score.features)
+    elif branch.operations == CWT_CNN:
+        from .scalogram import cwt_inputs, default_cwt
+
+        fit, score, params['image_shape'] = cwt_inputs(fold, default_cwt())
     else:
         raise ValueError('The neural feature prefix has no split execution contract')
     return PreparedHead(branch.head, params, fit,
@@ -73,35 +78,36 @@ def prepare_candidate(payload):
     task, job = payload
     codec = _codec(job)
     classical = tuple(branch for branch in job.branches if branch.head not in NEURAL)
-    folds = []
+    def prepare_fold(fold):
+        predictions = iter(_evaluate_branches(task, job, fold, codec, job.reuse_scope, classical))
+        return tuple(_prepare_head(branch, fold, codec, job, task.seed) if branch.head in NEURAL
+                     else next(predictions) for branch in job.branches)
+
     with industrial_extension_scope(), extension_scope(_manifest(regression=codec is None)):
-        for fold in job.folds:
-            predictions = iter(_evaluate_branches(task, job, fold, codec, job.reuse_scope, classical))
-            folds.append(tuple(_prepare_head(branch, fold, codec, job, task.seed) if branch.head in NEURAL
-                               else next(predictions) for branch in job.branches))
-    return PreparedCandidate(codec is None, tuple(folds), job.device)
+        groups = tuple(tuple(map(prepare_fold, group)) for group in fold_groups(job, task.seed))
+    return PreparedCandidate(codec is None, groups, job.device)
 
 
 def _fit_head(head, regression):
     from .regression import neural_regressor
 
     model_class = neural_regressor if regression else NeuralClassifier
+    if 'image_shape' in head.params:
+        from .scalogram import ScalogramClassifier
+
+        model_class = ScalogramClassifier
     model = model_class(head.name, head.params)
     model.fit(head.params['fit_rows'], head.fit, head.target, head.params)
     result = model.predict(head.score) if regression else model.predict_proba(head.score)
-    trace = model.trace
-    if (trace['device'] != head.params['device']
-            or (trace['optimizer_steps'] == 0 and trace['route'] != 'exact')):
-        raise RuntimeError('No evidence of training or exact reuse on the requested device')
-    return result, trace, False
+    return result, _training_trace(model.trace, head.params['device']), False
 
 
 def fit_heads(prepared, *, reservation_mib=0):
     import torch
 
     def run():
-        return tuple(tuple(_fit_head(item, prepared.regression) if isinstance(item, PreparedHead) else item
-                           for item in fold) for fold in prepared.folds)
+        return tuple(tuple(tuple(_fit_head(item, prepared.regression) if isinstance(item, PreparedHead) else item
+                                 for item in fold) for fold in group) for group in prepared.folds)
 
     if prepared.device == 'cpu':
         return StagedReceipt(run(), None)
@@ -118,17 +124,20 @@ def fit_heads(prepared, *, reservation_mib=0):
             torch.cuda.empty_cache()
 
 
-def finish_candidate(job, receipt):
+def finish_candidate(job, receipt, *, seed=None):
     codec = _codec(job)
     rows = []
     hits = 0
-    for fold, predictions in zip(job.folds, receipt.folds, strict=True):
-        if len(predictions) != len(job.branches):
-            raise ValueError('Incomplete branch output in staged candidate')
-        outputs = tuple((_validate_prediction(values, len(fold.score.rows), codec), trace, reused)
-                        for values, trace, reused in predictions)
-        hits += sum(reused for _, _, reused in outputs)
-        rows.append(_score_fold(job, fold, codec, outputs))
+    for folds, predictions in zip(fold_groups(job, seed), receipt.folds, strict=True):
+        outputs = []
+        for fold, result in zip(folds, predictions, strict=True):
+            if len(result) != len(job.branches):
+                raise ValueError('Incomplete branch output in staged candidate')
+            valid = tuple((_validate_prediction(values, len(fold.score.rows), codec), trace, reused)
+                          for values, trace, reused in result)
+            outputs.append(valid)
+            hits += sum(reused for _, _, reused in valid)
+        rows.append(score_group(job, codec, folds, outputs))
     value = _evaluation_value(rows, codec is None)
     if job.reuse_scope is not None:
         value['minirocket_reuse'] = {}
@@ -142,8 +151,8 @@ def _evaluate(payload):
 
 
 def _finalize(payload, value):
-    _, job = payload
-    return finish_candidate(job, value) if isinstance(value, StagedReceipt) else value
+    task, job = payload
+    return finish_candidate(job, value, seed=task.seed) if isinstance(value, StagedReceipt) else value
 
 
 def execute_pilot_stages(plan, payloads, *, session, accelerator, on_attempt=None, on_stage=None, on_success=None):
