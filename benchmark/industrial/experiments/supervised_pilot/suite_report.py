@@ -145,6 +145,30 @@ def _legacy_tser(path):
     return archive
 
 
+def _composition(root, data):
+    rows = []
+    for arm in ARMS:
+        for seed in SEEDS:
+            path = root / 'quality' / data / str(seed) / arm
+            results = [r for f in sorted(path.glob('generation-*.json')) for r in read_record(f)]
+            counts = dict(cwt=0, both=0, learned=0, successful=0)
+            for r in results:
+                graph = r['graph']
+                operations = {op for b in graph['branches'] for op in b['operations']}
+                counts['cwt'] += 'cwt_image' in operations
+                counts['both'] += {'cwt_image', 'recurrence_image'} <= operations
+                counts['learned'] += graph.get('fusion') in ('weighted_mean', 'ridge', 'logistic')
+                counts['successful'] += r['status'] == 'succeeded'
+            winner = (_read(path / 'search.json').get('winner') or {}).get('graph', {})
+            text = ' + '.join(' → '.join(b['operations']) for b in winner.get('branches', ()))
+            if text and len(winner['branches']) > 1:
+                text += f' ({winner.get("fusion", "mean")})'
+            rows.append((seed, _label(arm), len(results), counts['successful'], counts['cwt'], counts['both'],
+                         counts['learned'], text or '—'))
+    return _table(('Seed', 'Вариант', 'Графов', 'Успешных', 'CWT', 'CWT и рекуррентная ветвь',
+                   'С обучаемым объединителем', 'Победитель на поисковых разбиениях'), rows)
+
+
 def _spd(root, dataset):
     record = _read(root / 'spd' / f'{dataset}.json')
     metric = _primary(dataset)
@@ -265,6 +289,7 @@ def render(root, report, reference, tser_reference=None, test_sources=None, aeon
         sections.append(f'<section id="{data}"><h2>{data}</h2><h3>Парный поиск · отложенный TRAIN</h3>'
                         + _table(('Seed', 'Вариант', 'Статус', 'Оценок', _primary(data),
                                   'MAE / log loss', 'Одиночная ветвь', 'Время, с'), details)
+                        + _composition(root, data)
                         + '<h3>Классический граф · отложенный TRAIN</h3>'
                         + _table(('Seed', 'Структура', 'Статус', _primary(data), 'Вызовы узлов', 'Время, с'), shape)
                         + '<h3>SPD · отдельная проверка на TRAIN</h3>' + _spd(root, data)
