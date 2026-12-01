@@ -34,7 +34,8 @@ def _batch_options(accelerator, stages):
     return {} if accelerator is None else dict(accelerator=accelerator, stage_attempts=stages)
 
 
-def _batch(session, jobs, budget, seed, deadline, evaluator, attempts, *, accelerator=None, stage_attempts=None):
+def _batch(session, jobs, budget, seed, deadline, evaluator, attempts, *, accelerator=None, stage_attempts=None,
+           on_success=None):
     from fedot_ind.core.optimizer.evaluation.contracts import EvaluationTask
     from fedot_ind.core.optimizer.evaluation.dask_config import DaskEvaluationPlan
     from fedot_ind.core.optimizer.evaluation.dask_executor import execute_dask_plan
@@ -48,9 +49,9 @@ def _batch(session, jobs, budget, seed, deadline, evaluator, attempts, *, accele
         if evaluator is not evaluate:
             raise ValueError('The split executor requires the admitted graph evaluator')
         return execute_pilot_stages(plan, payloads, session=session, accelerator=accelerator,
-                                    on_attempt=attempts.append, on_stage=stage_attempts.append)
+                                    on_attempt=attempts.append, on_stage=stage_attempts.append, on_success=on_success)
     return execute_dask_plan(plan, payloads, partial(_evaluate_payload, evaluator),
-                             session=session, on_attempt=attempts.append)
+                             session=session, on_attempt=attempts.append, on_success=on_success)
 
 
 def _history_graph(graph):
@@ -133,7 +134,22 @@ def calibrate(session, data, output, budget, seed, receipt_sha256, *, device='cu
 
 
 def search(session, data, output, budget, seed, receipt_sha256, recipe_decision, *,
-           device='cuda:0', evaluator=evaluate, regression=False, accelerator=None):
+           device='cuda:0', evaluator=evaluate, regression=False, accelerator=None, journal=None, branch_cache=None):
+    from contextlib import nullcontext
+
+    scheduler = asdict(session.config) if journal is not None else None
+    binding = dict(search_space=search_space_version(regression=regression), seed=seed, device=device,
+                   development_sha256=receipt_sha256, recipes=recipe_decision, budget=asdict(budget),
+                   scheduler=scheduler, workers=session.max_workers if journal is not None else None,
+                   accelerator=asdict(accelerator) if accelerator is not None else None)
+    with nullcontext() if journal is None else journal.session(binding):
+        return _search(session, data, output, budget, seed, receipt_sha256, recipe_decision,
+                       device=device, evaluator=evaluator, regression=regression, accelerator=accelerator,
+                       journal=journal, branch_cache=branch_cache)
+
+
+def _search(session, data, output, budget, seed, receipt_sha256, recipe_decision, *,
+            device, evaluator, regression, accelerator, journal, branch_cache):
     from golem.core.optimisers.fitness.fitness import SingleObjFitness
     from golem.core.optimisers.objective.objective import ObjectiveInfo
     from golem.core.optimisers.opt_history_objects.individual import Individual
@@ -163,11 +179,22 @@ def search(session, data, output, budget, seed, receipt_sha256, recipe_decision,
         if len(graphs) != expected:
             generation_records.append(dict(index=generation, status='insufficient_unique_proposals'))
             break
-        reuse_scope = receipt_sha256 if regression else None
-        jobs = tuple((graph.key, Job(graph, folds, tuple(description['classes']), recipes, device, reuse_scope))
+        reuse_scope = receipt_sha256 if regression or branch_cache is not None else None
+        jobs = tuple((graph.key, Job(graph, folds, tuple(description['classes']), recipes, device, reuse_scope,
+                                     branch_cache))
                      for graph in graphs)
-        results = _batch(session, jobs, budget, seed, deadline, evaluator, attempts,
-                         **_batch_options(accelerator, stages))
+        options = _batch_options(accelerator, stages)
+        if journal is None:
+            results = _batch(session, jobs, budget, seed, deadline, evaluator, attempts, **options)
+        else:
+            checkpoint = journal.generation(generation, graphs)
+            cache = {key: checkpoint.load(key) for key, _ in jobs}
+            missing = tuple(job for job in jobs if cache[job[0]] is None)
+            if missing:
+                resumed = _batch(session, missing, budget, seed, deadline, evaluator, attempts,
+                                 on_success=checkpoint.record, **options)
+                cache.update((result.candidate_id, result) for result in resumed)
+            results = tuple(cache[key] for key, _ in jobs)
         write_record(output / f'generation-{generation:02d}.json', _result_rows(graphs, results))
         current = tuple((graph, result.value['loss']) for graph, result in zip(graphs, results, strict=True)
                         if result.status.value == 'succeeded')
