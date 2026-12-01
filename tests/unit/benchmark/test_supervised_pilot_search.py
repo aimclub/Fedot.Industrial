@@ -16,7 +16,7 @@ from benchmark.industrial.experiments.supervised_pilot.runtime import Job, Valid
 from benchmark.industrial.experiments.supervised_pilot.space import (
     MINIROCKET_LOGREG, MINIROCKET_RIDGE, Branch, Graph, initial, parse_graph, proposals, rank,
 )
-from benchmark.industrial.experiments.supervised_pilot.training import Recipe
+from benchmark.industrial.experiments.supervised_pilot.training import TrainingHyperparameters
 from benchmark.industrial.protocols.assets import LocalAsset
 from fedot_ind.core.optimizer.evaluation.contracts import EvaluationTask, ExecutionResult, ExecutionStatus
 
@@ -76,7 +76,7 @@ def test_initial_graphs_and_minirocket_control_score_in_fedot(model, monkeypatch
     panel = Panel('Synthetic', np.arange(len(y)), x, y)
     fold = ValidationFold(panel.take(tuple(range(16))), panel.take((16, 17, 18, 19)), (12, 13, 14, 15))
     job = Job(model, (fold,), ('a', 'b'), {}, 'cpu')
-    recipes = {branch.head: Recipe(0.001, 8) for branch in job.branches}
+    recipes = {branch.head: TrainingHyperparameters(0.001, 8) for branch in job.branches}
     try:
         result = evaluate(EvaluationTask('synthetic', 42), replace(job, recipes=recipes))
     finally:

@@ -13,7 +13,9 @@ from .data import canonical_bytes, digest, read_development
 from benchmark.industrial.experiments.supervised_pilot.protocol import search_space_version
 from .runtime import Job, ValidationFold, evaluate
 from .space import initial, proposals, rank
-from .training import Recipe, recipe_grid, training_policy
+from benchmark.industrial.experiments.supervised_pilot.training import (
+    TrainingHyperparameters, learning_rate_batch_grid, training_policy,
+)
 
 
 def write_record(path, value):
@@ -67,7 +69,7 @@ def cuda_admission(session, data, output, budget, seed, receipt_sha256, *, regre
     panel, description = read_development(data, receipt_sha256)
     folds = _folds(panel, description)[:1]
     policy = training_policy()
-    recipe = Recipe(policy.learning_rates[0], policy.batches[1])
+    recipe = TrainingHyperparameters(policy.learning_rates[0], policy.batches[1])
     graphs = tuple(graph for graph in initial(regression=regression) if graph.requires_cuda)
     jobs = tuple((graph.key, Job(graph, folds, tuple(description['classes']),
                                  {graph.branches[0].head: recipe}, 'cuda:0')) for graph in graphs)
@@ -92,7 +94,7 @@ def calibrate(session, data, output, budget, seed, receipt_sha256, *, device='cu
         if not graph.requires_cuda:
             continue
         family = graph.branches[0].head
-        for nominal, actual in recipe_grid(policy, training_sizes):
+        for nominal, actual in learning_rate_batch_grid(policy, training_sizes):
             key = f'{family}-{actual.learning_rate}-{actual.batch_size}'
             aliases.append(dict(family=family, nominal=asdict(nominal), candidate=key))
             jobs.setdefault(key, Job(graph, folds, tuple(description['classes']), {family: actual}, device))
@@ -110,7 +112,8 @@ def calibrate(session, data, output, budget, seed, receipt_sha256, *, device='cu
     if successful.keys() != families:
         raise RuntimeError('At least one architecture has no successful recipe')
     decision = dict(development_sha256=receipt_sha256,
-                    recipes={family: asdict(Recipe(*min(rows)[1:])) for family, rows in successful.items()})
+                    recipes={family: asdict(TrainingHyperparameters(*min(rows)[1:]))
+                             for family, rows in successful.items()})
     write_record(output / 'recipes.json', decision)
     return decision
 
@@ -124,7 +127,7 @@ def search(session, data, output, budget, seed, receipt_sha256, recipe_decision,
 
     if recipe_decision['development_sha256'] != receipt_sha256:
         raise ValueError('Recipes are not bound to the admitted development data')
-    recipes = {family: Recipe(**row) for family, row in recipe_decision['recipes'].items()}
+    recipes = {family: TrainingHyperparameters(**row) for family, row in recipe_decision['recipes'].items()}
     panel, description = read_development(data, receipt_sha256)
     folds = _folds(panel, description)
     objective = 'rmse' if regression else 'balanced_accuracy_loss'

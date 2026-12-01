@@ -10,7 +10,9 @@ from sklearn.metrics import accuracy_score, balanced_accuracy_score, f1_score
 from .data import Panel, canonical_bytes, digest
 from benchmark.industrial.experiments.supervised_pilot.recurrence import build_pilot_pipeline, recurrence_manifest
 from .space import NEURAL, Branch, Graph
-from .training import LabelCodec, Recipe, neural_model_specs
+from benchmark.industrial.experiments.supervised_pilot.training import (
+    LabelCodec, TrainingHyperparameters, neural_model_specs,
+)
 
 
 def _forest_factory(params):
@@ -149,7 +151,7 @@ class Job:
     graph: Graph | Branch
     folds: tuple[ValidationFold, ...]
     classes: tuple[str, ...]
-    recipes: dict[str, Recipe]
+    recipes: dict[str, TrainingHyperparameters]
     device: str
     reuse_scope: str | None = None
 

@@ -332,7 +332,7 @@ def test_common_graph_runner_accepts_regression_targets(graph, monkeypatch):
     y = x.mean(axis=(1, 2)) * 4
     panel = Panel('Synthetic', np.arange(len(y)), x, y)
     fold = ValidationFold(panel.take(tuple(range(16))), panel.take((16, 17, 18, 19)), (12, 13, 14, 15))
-    recipes = {branch.head: training.Recipe(.001, 8) for branch in graph.branches}
+    recipes = {branch.head: training.TrainingHyperparameters(.001, 8) for branch in graph.branches}
     old_threads = torch.get_num_threads()
     torch.set_num_threads(1)
     try:

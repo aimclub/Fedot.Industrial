@@ -12,7 +12,7 @@ from .runtime import Job, ValidationFold, evaluate
 from benchmark.industrial.experiments.supervised_pilot.space import (
     MINIROCKET_LOGREG, MINIROCKET_RIDGE, QUANTILE_LOGREG, QUANTILE_RIDGE, RQA_LOGREG, Branch, parse_graph,
 )
-from .training import Recipe
+from benchmark.industrial.experiments.supervised_pilot.training import TrainingHyperparameters
 
 
 _TSC_CONTROLS = (
@@ -67,7 +67,7 @@ def assess(data, output, record, recipe_decision, budget):
     models = (('winner', winner), *((label, Branch(operations)) for label, operations in controls))
     fold = (ValidationFold(dev, external, tuple(description['final_epoch_validation'])),)
     classes = tuple(description['classes'])
-    recipes = {family: Recipe(**params) for family, params in recipe_decision['recipes'].items()}
+    recipes = {family: TrainingHyperparameters(**params) for family, params in recipe_decision['recipes'].items()}
     jobs = tuple((label, Job(model, fold, classes, recipes, 'cuda:0')) for label, model in models)
     target = output / 'assessment.json'
     if target.exists():

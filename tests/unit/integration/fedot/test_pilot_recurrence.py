@@ -129,6 +129,34 @@ def test_pilot_rejects_wrong_recurrence_consumer_before_graph_adaptation(consume
     assert exc.value.code == 'invalid_consumer'
 
 
+@pytest.mark.parametrize(('producer', 'consumer', 'valid'), (
+    ('recurrence_image/1', 'logreg', False),
+    ('recurrence_image/1', None, False),
+    ('recurrence_rqa', 'cnn2d_classifier/2', False),
+    ('recurrence_image/1', 'cnn2d_classifier/2', True),
+))
+def test_pilot_validates_operation_types_with_fedot_suffixes(producer, consumer, valid, monkeypatch):
+    from fedot.core.pipelines.pipeline_builder import PipelineBuilder
+    from fedot.extensions import ExtensionContractError
+
+    params = dict(channels=1, length=16)
+    builder = PipelineBuilder().add_node(producer, params=params)
+    if consumer:
+        builder.add_node(consumer, params=params)
+
+    def build():
+        assert valid, 'An illegal edge must not reach FEDOT graph adaptation'
+        return builder
+
+    monkeypatch.setattr(builder, 'build', build)
+    if valid:
+        assert build_pilot_pipeline(builder) is builder
+    else:
+        with pytest.raises(ExtensionContractError) as exc:
+            build_pilot_pipeline(builder)
+        assert exc.value.code == 'invalid_consumer'
+
+
 def test_pilot_rejects_an_image_decoder_with_additional_parents():
     from fedot.core.pipelines.pipeline_builder import PipelineBuilder
     from fedot.extensions import ExtensionContractError
