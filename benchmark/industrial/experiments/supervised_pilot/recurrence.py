@@ -80,8 +80,15 @@ def _windows(channel):
 
 
 def _cosine_windows(windows):
+    scale = np.max(np.abs(windows), axis=1)
+    zero = scale == 0
+    bounds = np.finfo(float)
+    unsafe = (~zero & (scale < np.sqrt(bounds.tiny))) | (scale >= np.sqrt(bounds.max / windows.shape[1]))
+    if np.any(unsafe):
+        # A clipped cosine can look finite even when squaring a row lost its norm.
+        windows = windows.copy()
+        windows[unsafe] /= scale[unsafe, None]
     distances = pdist(windows, 'cosine')
-    zero = np.all(windows == 0, axis=1)
     left, right = np.triu_indices(len(windows), k=1)
     with_zero = zero[left] | zero[right]
     distances[with_zero] = np.logical_xor(zero[left], zero[right])[with_zero]
