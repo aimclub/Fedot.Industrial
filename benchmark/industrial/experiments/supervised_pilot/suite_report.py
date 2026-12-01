@@ -98,6 +98,30 @@ def _match(paired, data):
     return result
 
 
+def _outcomes(deltas):
+    return tuple(sum(predicate(value) for value in deltas) for predicate in (
+        lambda value: value > 1e-10, lambda value: abs(value) <= 1e-10, lambda value: value < -1e-10))
+
+
+def _interpret(paired, official):
+    analysis = []
+    for name, datasets in (('TSC', tuple(data for data in DATASETS if data not in TSER)), ('TSER', TSER)):
+        sign = -1 if name == 'TSER' else 1
+        matching = [pair for data in datasets for pair in _match(paired, data)]
+        delta = [sign * (b['heldout_metric'] - a['heldout_metric']) for a, b in matching]
+        branch_gap = [sign * (b['heldout_metric'] - b['strongest']) for _, b in matching
+                      if b['strongest'] is not None]
+        metric = 'rmse' if name == 'TSER' else 'accuracy'
+        test = {(r['dataset'], r['model']): r[metric] for r in official
+                if r['status'] == 'succeeded' and r['dataset'] in datasets}
+        official_gap = [sign * (test[d, 'expanded'] - test[d, 'control']) for d in datasets
+                        if (d, 'expanded') in test and (d, 'control') in test]
+        analysis.append((name, len(matching), *(' / '.join(map(str, _outcomes(values)))
+                                                for values in (delta, branch_gap, official_gap))))
+    return _table(('Задача', 'Готовых пар TRAIN', 'Расширение против контроля',
+                   'Победитель против своей сильнейшей ветви', 'TEST: расширение против контроля'), analysis)
+
+
 def _references(path, dataset):
     with path.open(newline='', encoding='utf-8-sig') as source:
         return {r['model_name']: float(r['metric_value']) for r in csv.DictReader(source)
@@ -267,7 +291,10 @@ def render(root, report, reference, tser_reference=None, test_sources=None):
                                                           'Лучший средний RMSE в сводке'), context) if context else '')
             + '<h2>Покрытие и разность на TRAIN</h2>'
             + _table(('Набор', 'Пар', 'Готовых моделей TEST', 'Медиана: расширенный − обычный'), coverage)
-            + '<p>Для TSC положительная разность означает улучшение, для TSER отрицательная.</p></section>'
+            + '<p>Для TSC положительная разность означает улучшение, для TSER отрицательная. '
+            'Ниже счёт в порядке «выигрыш / ничья / проигрыш». Два начальных значения на тех же наборах '
+            'не считаются независимыми задачами. Одноветочный победитель считается ничьей со своей ветвью.</p>'
+            + _interpret(paired, official) + '</section>'
             + '<section><h2>Исполнение Dask</h2>'
             + _table(('Набор', 'Целый граф, с', 'Разбиения, с'), technical)
             + '<p>Точный повтор классических прогнозов: ' + escape(str(cache.get('exact_classical', '—')))
