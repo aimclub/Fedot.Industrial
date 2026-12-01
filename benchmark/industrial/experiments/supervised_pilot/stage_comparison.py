@@ -91,11 +91,14 @@ def _compare(reference, staged, *, regression, device):
             for old, new in zip(left_folds, right_folds)))
 
     def winner(record):
-        return min(record['candidates'], key=lambda row: (row['value']['loss'], row['candidate_id']))['candidate_id']
+        rows = record['candidates']
+        if any(row['status'] != ExecutionStatus.SUCCEEDED for row in rows):
+            return None
+        return min(rows, key=lambda row: (row['value']['loss'], row['candidate_id']))['candidate_id']
 
-    return dict(equivalent=all(flags) and winner(reference) == winner(staged), predictions_match=flags,
-                reference_winner=winner(reference) if all(flags) else None,
-                staged_winner=winner(staged) if all(flags) else None)
+    reference_winner, staged_winner = winner(reference), winner(staged)
+    return dict(equivalent=all(flags) and reference_winner == staged_winner, predictions_match=flags,
+                reference_winner=reference_winner, staged_winner=staged_winner)
 
 
 def main(argv=None):
