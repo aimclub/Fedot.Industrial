@@ -51,7 +51,7 @@ def compare(bundle, dataset, output, *, graph=None, recipes=None, seed=42, devic
         raise ValueError('Training recipes do not match the development receipt')
     fitted_recipes = {key: TrainingHyperparameters(**value) for key, value in decision['recipes'].items()}
     if graph.requires_cuda and (device != 'cuda:0' or any(branch.head not in fitted_recipes for branch in graph.branches
-                                                         if branch.head in NEURAL)):
+                                                          if branch.head in NEURAL)):
         raise ValueError('A neural branch requires CUDA and a frozen training recipe')
 
     started = perf_counter()
