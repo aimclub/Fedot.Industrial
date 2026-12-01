@@ -10,20 +10,21 @@ from benchmark.industrial.experiments.supervised_pilot import assessment, execut
 from benchmark.industrial.experiments.supervised_pilot.__main__ import main
 from benchmark.industrial.experiments.supervised_pilot.data import Panel, canonical_bytes, digest, seal_tsc, tsc_splits
 from benchmark.industrial.experiments.supervised_pilot.protocol import (
-    TSC_SEARCH_SPACE_VERSION, TSC_VERSION, tsc_protocol,
+    TSC_SEARCH_SPACE_VERSION, TSC_VERSION, TSER_SEARCH_SPACE_VERSION, TSER_VERSION, tsc_protocol,
 )
 from benchmark.industrial.experiments.supervised_pilot.runtime import Job, ValidationFold, evaluate
 from benchmark.industrial.experiments.supervised_pilot.space import (
-    MINIROCKET_LOGREG, Branch, Graph, initial, parse_graph, proposals, rank,
+    MINIROCKET_LOGREG, MINIROCKET_RIDGE, Branch, Graph, initial, parse_graph, proposals, rank,
 )
 from benchmark.industrial.experiments.supervised_pilot.training import TrainingHyperparameters
 from benchmark.industrial.protocols.assets import LocalAsset
 from fedot_ind.core.optimizer.evaluation.contracts import EvaluationTask, ExecutionResult, ExecutionStatus
 
 
+@pytest.mark.parametrize('regression', [False, True], ids=['TSC', 'TSER'])
 @pytest.mark.parametrize('seed', [42, 123])
-def test_population_remains_unique_and_excludes_minirocket(seed):
-    population = initial()
+def test_population_remains_unique_and_excludes_minirocket(seed, regression):
+    population = initial(regression=regression)
     assert len(population) == len({graph.key for graph in population}) == 10
     assert sum(len(graph.branches) == 2 for graph in population) == 1
     scored = [(graph, i % 4) for i, graph in enumerate(population)]
@@ -31,7 +32,7 @@ def test_population_remains_unique_and_excludes_minirocket(seed):
     seen = {graph.key for graph in population}
     rng = Random(seed)
     for generation in range(1, 9):
-        new = proposals(population, seen, 8, tune=generation in {4, 8}, rng=rng)
+        new = proposals(population, seen, 8, tune=generation in {4, 8}, rng=rng, regression=regression)
         keys = {graph.key for graph in new}
         assert len(keys) == 8 and not keys & seen
         if generation in {4, 8}:
@@ -39,14 +40,17 @@ def test_population_remains_unique_and_excludes_minirocket(seed):
         seen.update(keys)
         population += new
     assert all('minirocket_extractor' not in branch.operations for graph in population for branch in graph.branches)
+    assert all(graph.regression == regression for graph in population)
 
 
-def test_minirocket_control_cannot_become_a_search_graph():
-    baseline = Branch(MINIROCKET_LOGREG)
-    for branches in ((baseline,), (*initial()[0].branches, baseline)):
-        with pytest.raises(ValueError, match='standalone TSC assessment'):
+@pytest.mark.parametrize(('operations', 'regression'), [(MINIROCKET_LOGREG, False), (MINIROCKET_RIDGE, True)])
+def test_minirocket_control_cannot_become_a_search_graph(operations, regression):
+    baseline = Branch(operations)
+    assert baseline.regression == regression
+    for branches in ((baseline,), (*initial(regression=regression)[0].branches, baseline)):
+        with pytest.raises(ValueError, match='standalone assessment'):
             Graph.of(branches)
-    with pytest.raises(ValueError, match='standalone TSC assessment'):
+    with pytest.raises(ValueError, match='standalone assessment'):
         parse_graph({'branches': [asdict(baseline)]})
     with pytest.raises(ValueError, match='baseline parameters are fixed'):
         replace(baseline, parameter=1)
@@ -81,18 +85,24 @@ def test_initial_graphs_and_minirocket_control_score_in_fedot(model, monkeypatch
     assert result['folds'][0]['keys'] == [16, 17, 18, 19]
 
 
-def test_search_writes_native_history_and_never_submits_assessment(tmp_path, monkeypatch):
+@pytest.mark.parametrize(('regression', 'search_space'), [
+    (False, TSC_SEARCH_SPACE_VERSION), (True, TSER_SEARCH_SPACE_VERSION),
+])
+def test_search_writes_native_history_and_never_submits_assessment(tmp_path, monkeypatch, regression, search_space):
     from golem.core.optimisers.opt_history_objects.opt_history import OptHistory
 
-    panel = Panel('Synthetic', np.arange(6), np.ones((6, 1, 8)), np.array(['a', 'b'] * 3))
+    target = np.arange(6, dtype=float) if regression else np.array(['a', 'b'] * 3)
+    panel = Panel('Synthetic', np.arange(6), np.ones((6, 1, 8)), target)
+    classes = () if regression else ('a', 'b')
     monkeypatch.setattr(execution, 'read_development', lambda *_: (
-        panel, dict(classes=('a', 'b'), inner=[dict(fit=[0, 1, 2, 3], score=[4, 5], epoch_validation=[2, 3])]),
+        panel, dict(classes=classes, inner=[dict(fit=[0, 1, 2, 3], score=[4, 5], epoch_validation=[2, 3])]),
     ))
 
     def fake_batch(_session, jobs, budget, seed, deadline, evaluator, attempts):
         assert len(jobs) in (8, 10)
         for _, job in jobs:
             assert isinstance(job.graph, Graph)
+            assert job.graph.regression == regression
             assert all('minirocket_extractor' not in branch.operations for branch in job.branches)
             assert len(job.folds) == 1
             assert tuple(job.folds[0].score.rows) == (4, 5)
@@ -101,21 +111,24 @@ def test_search_writes_native_history_and_never_submits_assessment(tmp_path, mon
 
     monkeypatch.setattr(execution, '_batch', fake_batch)
     result = execution.search(None, 'unused', tmp_path, tsc_protocol().search, 42, 'development',
-                              dict(development_sha256='development', recipes={}))
+                              dict(development_sha256='development', recipes={}), regression=regression)
     assert result['status'] == 'complete'
-    assert result['search_space'] == TSC_SEARCH_SPACE_VERSION
+    assert result['search_space'] == search_space
     assert len(result['generations']) == 9
     assert sum(row['evaluated'] for row in result['generations']) == 74
     assert len(OptHistory.load(str(tmp_path / 'opt_history.json')).generations) == 9
 
 
-def test_plan_identifies_the_search_space_without_changing_the_data_protocol(capsys):
-    assert main(['plan', '--protocol', TSC_VERSION]) == 0
+@pytest.mark.parametrize(('protocol', 'search_space'), [
+    (TSC_VERSION, TSC_SEARCH_SPACE_VERSION), (TSER_VERSION, TSER_SEARCH_SPACE_VERSION),
+])
+def test_plan_identifies_the_search_space_without_changing_the_data_protocol(capsys, protocol, search_space):
+    assert main(['plan', '--protocol', protocol]) == 0
     plan = json.loads(capsys.readouterr().out)
-    assert plan['protocol'] == TSC_VERSION
-    assert plan['search_space'] == TSC_SEARCH_SPACE_VERSION
+    assert plan['protocol'] == protocol
+    assert plan['search_space'] == search_space
     assert plan['official_test_used'] is False
-    assert len(plan['tasks']) == 8
+    assert (len(plan['tasks']) if protocol == TSC_VERSION else plan['prospective_searches']) == 8
 
 
 def test_assessment_scores_minirocket_and_winner_on_the_same_held_out_rows(tmp_path, monkeypatch):
@@ -164,18 +177,21 @@ def test_assessment_scores_minirocket_and_winner_on_the_same_held_out_rows(tmp_p
     assert [row['candidate_id'] for row in report['results']].count('minirocket_logreg') == 1
 
 
-def test_assessment_rejects_a_legacy_search_receipt_even_with_a_minirocket_free_winner(tmp_path, monkeypatch):
+@pytest.mark.parametrize(('regression', 'task'), [(False, 'TSC'), (True, 'TSER')])
+def test_assessment_rejects_a_legacy_search_receipt_even_with_a_minirocket_free_winner(
+    tmp_path, monkeypatch, regression, task,
+):
     def forbidden(*_args):
         pytest.fail('An older search must not open development or assessment data')
 
     monkeypatch.setattr(assessment, 'read_development', forbidden)
     monkeypatch.setattr(assessment, '_snapshot', forbidden)
-    winner = initial()[0]
+    winner = initial(regression=regression)[0]
     execution.write_record(tmp_path / 'search.json', dict(
         status='complete', development_sha256='same', recipes_sha256=digest(canonical_bytes({})),
         winner=dict(graph=asdict(winner), graph_sha256=winner.key),
     ))
-    with pytest.raises(ValueError, match='current TSC search space'):
+    with pytest.raises(ValueError, match=f'current {task} search space'):
         assessment.assess(tmp_path, tmp_path, {'development': 'same'}, {}, tsc_protocol().search)
 
 
