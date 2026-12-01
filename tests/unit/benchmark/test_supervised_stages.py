@@ -89,7 +89,7 @@ def test_staged_executor_reports_one_result_and_releases_capacity_after_failure(
                                 on_attempt=attempts.append, on_stage=receipts.append, on_success=successes.append)
     assert [r.candidate_id for r in results] == [t.candidate_id for t in tasks]
     assert [r.status for r in results] == [ExecutionStatus.SUCCEEDED, ExecutionStatus.FAILED,
-                                          ExecutionStatus.SUCCEEDED, ExecutionStatus.FAILED], [r.error for r in results]
+                                           ExecutionStatus.SUCCEEDED, ExecutionStatus.FAILED], [r.error for r in results]
     assert [r.value for r in results] == [6, None, 10, None]
     assert len(attempts) == 4 and len(receipts) == 8
     assert {item.candidate_id: item.value for item in successes} == {'good': 6, 'next': 10}
