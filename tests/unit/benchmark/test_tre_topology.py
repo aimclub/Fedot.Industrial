@@ -1,0 +1,45 @@
+import numpy as np
+import pytest
+
+from benchmark.industrial.experiments.supervised_pilot.data import Panel
+from benchmark.industrial.experiments.supervised_pilot.runtime import ValidationFold
+from benchmark.industrial.experiments.tre_topology import FeatureTable, compare_topology
+
+
+def test_identical_covariance_does_not_identify_persistence():
+    pytest.importorskip('gtda')
+    from gtda.homology import VietorisRipsPersistence
+
+    angle = np.arange(16) * 2 * np.pi / 16
+    ring = np.stack((np.cos(angle), np.sin(angle)), axis=1)
+    grid = np.stack(np.meshgrid(np.arange(4), np.arange(4)), axis=-1).reshape(16, 2)
+
+    def whiten(points):
+        x = points - points.mean(axis=0)
+        eig, axes = np.linalg.eigh(np.cov(x.T))
+        return x @ (axes * eig**-.5) @ axes.T
+
+    clouds = np.stack((whiten(ring), whiten(grid)))
+    np.testing.assert_allclose(np.cov(clouds[0].T), np.cov(clouds[1].T), atol=1e-14)
+    diagrams = VietorisRipsPersistence(homology_dimensions=(1,), n_jobs=1).fit_transform(clouds)
+    lengths = (diagrams[:, :, 1] - diagrams[:, :, 0]).max(axis=1)
+    assert lengths[0] > lengths[1] > 0
+
+
+def test_feature_join_rejects_reordered_rows():
+    a = FeatureTable((2, 1), np.array([[3.], [4.]]))
+    b = FeatureTable((1, 2), np.array([[9.], [8.]]))
+    with pytest.raises(ValueError, match='keys or order'):
+        a.join(b)
+
+
+def test_four_control_arms_match_dimensions_and_keys():
+    pytest.importorskip('gtda')
+    features = np.random.default_rng(42).standard_normal((12, 2, 32))
+    panel = Panel('Synthetic', np.arange(len(features)), features, np.array(['a', 'b'] * 6))
+    fold = ValidationFold(panel.take(tuple(range(8))), panel.take((10, 8, 11, 9)), (6, 7))
+    rows = compare_topology(fold, ('a', 'b'))['results']
+    assert set(rows) == {'spd', 'tda', 'spd_tda', 'spd_statistics'}
+    assert rows['spd_tda']['columns'] == rows['spd_statistics']['columns']
+    assert rows['spd_tda']['columns'] == rows['spd']['columns'] + rows['tda']['columns']
+    assert all(row['keys'] == (10, 8, 11, 9) for row in rows.values())
