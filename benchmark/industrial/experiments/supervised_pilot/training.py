@@ -209,9 +209,9 @@ class NeuralClassifier:
         identity = digest(canonical_bytes([type(self).__name__, self.family, self.params, asdict(self.policy),
                                            str(torch.__version__),
                                            digest(x.tobytes()), digest(y.tobytes())]))
-        cuda_device = self.device.index
-        if self.device.type == 'cuda' and cuda_device is None:
-            cuda_device = torch.cuda.current_device()
+        cuda_device = None
+        if self.device.type == 'cuda':
+            cuda_device = self.device.index if self.device.index is not None else torch.cuda.current_device()
         with torch.random.fork_rng(devices=[] if cuda_device is None else [cuda_device]):
             _seed_training(self.params['seed'], cuda_device)
             if identity in _TRAINED:

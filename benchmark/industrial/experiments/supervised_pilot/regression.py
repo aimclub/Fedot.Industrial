@@ -106,6 +106,7 @@ def observed_temporal_panel(root, name, asset):
 
 
 def regression_splits(panel, evidence: SamplingEvidence):
+    """Split development from assessment, then choose epochs inside each fit partition."""
     if tuple(panel.rows) != evidence.rows:
         raise ProtocolError('Sampling evidence does not match exactly the loaded objects')
     groups = np.array(evidence.groups) if evidence.groups else None
@@ -128,16 +129,31 @@ def regression_splits(panel, evidence: SamplingEvidence):
             return left, right
         return np.sort(left), np.sort(right)
 
-    order = (panel.rows[np.argsort(evidence.times)] if evidence.kind is Sampling.TEMPORAL else panel.rows)
-    dev, score = holdout(order, 42)
+    ordered_rows = panel.rows
+    if evidence.kind is Sampling.TEMPORAL:
+        ordered_rows = ordered_rows[np.argsort(evidence.times)]
+    development, assessment = holdout(ordered_rows, 42)
     if evidence.kind is Sampling.GROUPED:
-        splits = GroupKFold(3).split(dev, groups=groups[dev])
+        splits = GroupKFold(3).split(development, groups=groups[development])
     elif evidence.kind is Sampling.TEMPORAL:
-        splits = TimeSeriesSplit(3, gap=evidence.gap).split(dev)
+        splits = TimeSeriesSplit(3, gap=evidence.gap).split(development)
     else:
-        splits = KFold(3, shuffle=True, random_state=42).split(dev)
-    folds = tuple(InnerFold(_ids(dev[fit]), _ids(dev[val]), *map(_ids, holdout(dev[fit], 2026))) for fit, val in splits)
-    return DataSplits(_ids(dev), _ids(score), folds, *map(_ids, holdout(dev, 2026)))
+        splits = KFold(3, shuffle=True, random_state=42).split(development)
+
+    folds = []
+    for fit, score in splits:
+        fit_rows = development[fit]
+        epoch_fit, epoch_validation = holdout(fit_rows, 2026)
+        folds.append(InnerFold(
+            fit=_ids(fit_rows), score=_ids(development[score]),
+            epoch_fit=_ids(epoch_fit), epoch_validation=_ids(epoch_validation),
+        ))
+
+    final_fit, final_validation = holdout(development, 2026)
+    return DataSplits(
+        development=_ids(development), assessment=_ids(assessment), inner=tuple(folds),
+        final_epoch_fit=_ids(final_fit), final_epoch_validation=_ids(final_validation),
+    )
 
 
 def score_regression(panel, object_keys, prediction):
