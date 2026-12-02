@@ -9,7 +9,9 @@ from statistics import median
 from tempfile import TemporaryDirectory
 
 from .data import canonical_bytes, digest
-from .execution import _history_graph, read_record
+from fedot_ind.tools.graph_visualization import render_fedot_graph
+
+from .execution import read_record
 from .space import parse_graph
 from .suite_data import DATASETS, TSER
 from .suite_search import ARMS, SEEDS
@@ -218,19 +220,18 @@ def _render_graph(root, data, record):
         from matplotlib import pyplot as plt
         with TemporaryDirectory() as scratch:
             path = Path(scratch)
-            drawing = path / 'graph.png'
-            value = parse_dag(graph).to_history_graph() if kind == 'dag' else _history_graph(parse_graph(graph))
-            value.show(save_path=str(drawing), dpi=135)
-            images = [('Итоговый граф', drawing)]
+            value = (parse_dag if kind == 'dag' else parse_graph)(graph).to_history_graph()
+            images = [('Итоговый граф FEDOT', render_fedot_graph(value, dpi=135))]
             if kind == 'graph':
                 history = root / 'quality' / data / str(spec['seed']) / spec['model'] / 'opt_history.json'
                 if history.is_file():
                     plot = path / 'fitness.png'
                     OptHistory.load(history).show.fitness_line(save_path=str(plot))
-                    images.append(('Динамика целевой метрики', plot))
+                    if plot.is_file():
+                        images.append(('Динамика целевой метрики', plot.read_bytes()))
             result = ''.join(f'<figure><img alt="{label}" loading="lazy" src="data:image/png;base64,'
-                             + base64.b64encode(image.read_bytes()).decode() + f'"><figcaption>{label}</figcaption>'
-                             + '</figure>' for label, image in images if image.is_file())
+                             + base64.b64encode(image).decode('ascii') + f'"><figcaption>{label}</figcaption>'
+                             + '</figure>' for label, image in images)
             plt.close('all')
             return result
     except Exception as exc:
@@ -401,10 +402,13 @@ def render(root, report, reference, tser_reference=None, test_sources=None, aeon
               'summary{cursor:pointer;padding:7px 0}img{max-width:100%;height:auto}'
               'figure{margin:.5rem 0 1rem}figcaption{color:#46565c}</style><main>')
     context = _legacy_tser(tser_reference)
+    explorer_link = ('<p><a href="evolution.html">Графы-победители и история поколений</a></p>'
+                     if (report / 'evolution.html').is_file() else '')
     body = ('<h1>Industrial: классификация и регрессия временных рядов</h1>'
             '<p>Шесть заранее выбранных наборов. Подбор только на TRAIN; значения на стандартном TEST '
             'показаны отдельно. Это не полный рейтинг архивов.</p><nav>'
             + ' '.join(f'<a href="#{d}">{d}</a>' for d in DATASETS) + '</nav>'
+            + explorer_link
             + '<section><h2>Официальная оценка</h2>'
             + _table(('Набор', 'Метрика', 'Обычный', 'Расширенный', 'Квантили', 'MiniRocket',
                       'Mantis', 'Лучший из статьи', 'Место среди моделей статьи'), comparison)

@@ -1,0 +1,328 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Эволюция графов · Industrial</title>
+<style>
+:root{color-scheme:light;--surface:#fff;--page:#f4f6f7;--ink:#172a2c;--muted:#4b6062;--line:#cbd6d6;--teal:#086756;--warm:#814914}
+*{box-sizing:border-box}
+body{margin:0;background:var(--page);color:var(--ink);font:15px/1.5 system-ui,sans-serif}
+h1,h2,h3,p{margin:0;letter-spacing:0}
+h1{font-size:30px}
+h2{font-size:21px}
+h3{font-size:16px}
+small,.muted{color:var(--muted)}
+code{overflow-wrap:anywhere}
+a{color:var(--teal)}
+header,section,footer{border-bottom:1px solid var(--line);padding:16px max(16px,calc((100% - 1200px)/2))}
+header,section:nth-child(even){background:var(--surface)}
+.eyebrow{font-size:13px;font-weight:650;color:var(--teal)}
+.heading,.pills,.controls,.timeline{display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center}
+.heading{justify-content:space-between;margin-bottom:8px}
+.controls{margin:0 0 12px}
+label{display:grid;gap:4px;min-width:0;font-size:13px;font-weight:600}
+button,select{font:inherit;color:inherit;background:var(--surface);border:1px solid #aebebe;border-radius:5px}
+select{padding:7px;min-height:39px;max-width:100%}
+button{cursor:pointer;padding:7px 10px;text-align:left}
+button:hover{border-color:var(--teal);background:#eef7f4}
+:focus-visible{outline:2px solid #117765;outline-offset:3px}
+button[aria-pressed=true]{border-color:var(--teal);background:#e2f2eb}
+.finalists{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.finalists button{display:grid;gap:2px}
+.finalists b{font-size:19px}
+.notice{margin-top:8px;color:var(--warm);max-width:90ch}
+.timeline button{min-width:168px}
+.timeline small{display:block}
+.workbench{display:grid;grid-template-columns:minmax(0,.84fr) minmax(0,1.3fr);gap:18px;margin-top:12px}
+.comparison{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin:12px 0}
+.scroll{min-width:0;overflow:auto;background:var(--surface);border:1px solid var(--line);border-radius:5px}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+th,td{text-align:left;padding:7px 8px;border-bottom:1px solid #e0e7e7;vertical-align:top}
+tbody tr:last-child td{border-bottom:0}
+th{font-size:13px;color:var(--muted)}
+tr.selected{background:#eaf5ef}
+td button{white-space:nowrap;padding:4px 8px;font-variant-numeric:tabular-nums}
+.fedot-graph{display:block;width:100%;height:auto;min-width:390px}
+.graph-details,details{margin-top:8px}
+.graph-details{font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.status{font-size:12px;font-weight:650}
+.candidate-shape{display:block;max-width:31ch;margin-top:3px;overflow-wrap:anywhere;line-height:1.35}
+.carried{color:var(--teal)}
+.archive{color:var(--warm)}
+.pills{margin-top:8px}
+.legend{font-size:13px;color:var(--muted)}
+li{overflow-wrap:anywhere}
+.revision{font-size:13px;overflow-wrap:anywhere}
+.change{margin:4px 0}
+@media(max-width:850px){.workbench,.comparison{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:480px){.finalists{grid-template-columns:minmax(0,1fr)} .timeline button{min-width:132px} h1{font-size:25px} th,td{padding:6px}}
+</style>
+</head>
+<body>
+<header>
+  <div class="eyebrow">FEDOT.Industrial · TSC / TSER</div>
+  <div class="heading"><h1>Эволюция графов</h1><a href="index.html">Отчёт по бенчмаркам</a></div>
+  <p class="muted" id="coverage"></p>
+</header>
+<main>
+<section aria-labelledby="final-title">
+  <div class="heading"><h2 id="final-title">Графы-победители · <span id="final-dataset"></span></h2>
+    <label>Набор данных <select id="dataset"></select></label>
+  </div>
+  <div class="finalists" id="finalists"></div>
+  <p class="notice" id="same-finalist" hidden></p>
+</section>
+<section aria-labelledby="population-title">
+  <div class="heading"><h2 id="population-title">Популяция по поколениям</h2></div>
+  <div class="controls">
+    <label>Вариант поиска <select id="mode"></select></label>
+    <label>Начальное значение (seed) <select id="seed"></select></label>
+  </div>
+  <div class="timeline" id="timeline" aria-label="Поколения"></div>
+  <p id="generation-summary" class="muted" aria-live="polite"></p>
+  <div class="workbench">
+    <div class="scroll">
+      <table aria-label="Оценённые и перенесённые кандидаты выбранного поколения">
+        <thead><tr><th>Граф</th><th id="fitness-title">TRAIN</th><th>Время</th><th>Статус</th></tr></thead>
+        <tbody id="population"></tbody>
+      </table>
+    </div>
+    <div>
+      <div class="heading"><h3 id="graph-title">Выбранный граф</h3></div>
+      <div class="scroll" id="selected-graph"></div>
+      <div id="graph-details" class="graph-details"></div>
+    </div>
+  </div>
+</section>
+<section aria-labelledby="compare-title">
+  <div class="heading"><h2 id="compare-title">Сравнение с предыдущим поколением</h2></div>
+  <p class="muted">Связи между родителями и потомками не сохранены. Сравнение показывает различия двух графов, а не происхождение нового графа.</p>
+  <div id="comparison-content">
+    <label class="pills">Граф из предыдущего поколения <select id="reference"></select></label>
+    <p class="change" id="delta"></p>
+    <div class="comparison">
+      <div><h3>Предыдущее поколение</h3><div class="scroll" id="previous-graph"></div></div>
+      <div><h3>Текущее поколение</h3><div class="scroll" id="current-graph"></div></div>
+    </div>
+  </div>
+  <p id="no-prior" class="muted">Для первого поколения предыдущих графов нет.</p>
+</section>
+</main>
+<footer>
+  <p class="revision" id="provenance"></p>
+  <p class="legend">«Прошёл дальше» — тот же идентификатор есть в следующем поколении FEDOT. «В архиве» — отдельная отметка.</p>
+</footer>
+<script type="application/json" id="evidence">/* PAYLOAD */</script>
+<script>
+'use strict';
+const {datasets, freeze, revisions, images} = JSON.parse(document.getElementById('evidence').textContent);
+const $ = id => document.getElementById(id);
+const modes = {
+  control:'A · Обычный поиск', expanded:'B · Расширенный поиск',
+  tree:'Структуры · Дерево', shared:'Структуры · Общий генератор', bypass:'Структуры · Обходная связь'
+};
+const labels = {
+  input:'Вход', quantile_extractor_torch:'Квантили Torch', wavelet_basis:'Вейвлеты',
+  fourier_basis:'Преобразование Фурье', recurrence_rqa:'Рекуррентные признаки',
+  recurrence_image:'Рекуррентная диаграмма', cwt_image:'CWT-скалограмма',
+  logreg:'Логистическая регрессия', pilot_ridge:'Ridge', pilot_rf:'Случайный лес',
+  pilot_regression_forest:'Случайный лес', tsc_inception:'InceptionTime', tser_inception:'InceptionTime',
+  tsc_resnet:'ResNet-1D', tser_resnet:'ResNet-1D', cnn2d_classifier:'CNN-2D', cnn2d_regressor:'CNN-2D',
+  pilot_probability_mean:'Среднее вероятностей', pilot_value_mean:'Среднее прогнозов',
+  pilot_feature_join:'Объединение признаков', 'fusion:mean':'Простое среднее',
+  'fusion:weighted_mean':'Взвешенное среднее', 'fusion:log_pool':'Логарифмическое объединение',
+  'fusion:logistic':'Логистическое объединение', 'fusion:ridge':'Объединение Ridge'
+};
+const title = operation => labels[operation] ?? operation;
+const state = {dataset:datasets.Coffee ? 'Coffee' : Object.keys(datasets)[0], mode:'expanded', seed:'42',
+  generation:1, candidate:null, reference:null};
+const data = () => datasets[state.dataset];
+const source = () => data().runs[state.mode][state.seed];
+const current = () => source().generations[state.generation];
+const fmt = (n, digits=4) => n == null ? '—' :
+  n.toLocaleString('ru-RU', {maximumFractionDigits:digits});
+const metric = () => data().regression ? 'RMSE' : 'Сбалансированная точность';
+const score = loss => loss == null ? null : data().regression ? loss : 1-loss;
+const sortCandidates = (ids, run) => [...ids].sort((a, b) =>
+  (run.candidates[a].loss ?? Infinity) - (run.candidates[b].loss ?? Infinity) || a.localeCompare(b));
+
+function node(tag, value, attrs={}) {
+  const el=document.createElement(tag);
+  if (value != null) el.textContent = value;
+  for (const [k,v] of Object.entries(attrs)) el.setAttribute(k,v);
+  return el;
+}
+function options(el, values, active) {
+  el.replaceChildren(...values.map(([id,text])=>node('option',text,{value:id})));
+  el.value=active;
+}
+function graphNodes(graph) {
+  if (graph.nodes) return graph.nodes;
+  const nodes=[{key:'input', operation:'input', parents:[], parameter:0}];
+  const tails=graph.branches.map((branch, i)=>{
+    let tail='input';
+    branch.operations.forEach((operation,j)=>{
+      const key=i+':'+j;
+      nodes.push({key,operation,parents:[tail],parameter:j===branch.operations.length-1 ? branch.parameter : 0});
+      tail=key;
+    });
+    return tail;
+  });
+  if (tails.length>1) nodes.push({key:'fusion',operation:'fusion:'+graph.fusion,parents:tails,parameter:0});
+  return nodes;
+}
+function draw(target, id, graph) {
+  const picture=node('img',null,{class:'fedot-graph',width:675,height:450,
+    src:'data:image/png;base64,'+images[id],alt:'Граф FEDOT: '+graphText(graph)});
+  target.replaceChildren(picture);
+}
+function differences(left,right) {
+  const signature=graph=>{
+    const nodes=graphNodes(graph), byId=new Map(nodes.map(n=>[n.key,n]));
+    const label=n=>n.operation+(n.parameter ? ' №'+n.parameter : '');
+    return {nodes:nodes.map(label),
+      edges:nodes.flatMap(n=>n.parents.map(key=>byId.get(key).operation+' → '+n.operation))};
+  };
+  const delta=(oldValues,newValues)=>{
+    const removed=[...oldValues], added=[];
+    for (const value of newValues) {
+      const i=removed.indexOf(value);
+      if(i<0) added.push(value); else removed.splice(i,1);
+    }
+    return {added,removed,distance:added.length+removed.length};
+  };
+  const l=signature(left), r=signature(right);
+  return {nodes:delta(l.nodes,r.nodes),edges:delta(l.edges,r.edges)};
+}
+function graphText(graph) {
+  if (!graph.branches) return graph.nodes.map(n=>n.operation+(n.parameter ? ' (№'+n.parameter+')' : '')).join(' · ');
+  const paths=graph.branches.map(b=>b.operations.join(' → ')+(b.parameter ? ' (№'+b.parameter+')' : ''));
+  return paths.join(' | ')+(paths.length>1 ? ' · '+graph.fusion : '');
+}
+function compactGraph(graph) {
+  if(graph.branches) return graph.branches.map(b=>title(b.operations.at(-1))).join(' + ');
+  const root=graph.nodes.find(n=>n.key===graph.root);
+  return graph.nodes.filter(n=>root.parents.includes(n.key)).map(n=>title(n.operation)).join(' + ');
+}
+function finalists() {
+  $('final-dataset').textContent=state.dataset;
+  $('finalists').replaceChildren(...data().finalists.map(end=>{
+    const run=data().runs[end.mode][end.seed];
+    const graph=run.candidates[end.id].graph;
+    const active=state.mode===end.mode && state.seed===String(end.seed) && state.candidate===end.id;
+    const b=node('button',null,{'aria-pressed':active});
+    b.append(node('span',modes[end.mode]+' · seed '+end.seed),node('b','TEST · '+end.metric+' '+fmt(end.score,6)),
+      node('small',graphText(graph)));
+    b.onclick=()=>{
+      const generation=run.generations.findIndex(g=>g.new.includes(end.id));
+      Object.assign(state,{mode:end.mode,seed:String(end.seed),generation,candidate:end.id,reference:null});
+      render();
+      $('selected-graph').scrollIntoView({block:'nearest'});
+    };
+    return b;
+  }));
+  const [a,b]=data().finalists, same=a.id===b.id && a.seed===b.seed;
+  $('same-finalist').hidden=!same;
+  $('same-finalist').textContent=same
+    ? 'В обоих вариантах выбран один и тот же граф с тем же seed. Метрики получены после двух отдельных обучений на полном TRAIN. Разницу нельзя приписать смене структуры.'
+    : '';
+}
+function comparison(run, chosen) {
+  const previous=run.generations[state.generation-1];
+  $('no-prior').hidden=Boolean(previous);
+  $('comparison-content').hidden=!previous;
+  if(!previous) return;
+  const choices=sortCandidates(previous.active,run);
+  const distance=id=>{
+    const result=differences(run.candidates[id].graph,chosen.graph);
+    return result.nodes.distance+result.edges.distance;
+  };
+  if(!choices.includes(state.reference)) state.reference=choices.includes(state.candidate) ? state.candidate :
+    choices.reduce((best,id)=>distance(id)<distance(best) ? id : best);
+  options($('reference'),choices.map(id=>[id,id.slice(0,8)+' · '+fmt(score(run.candidates[id].loss))]),state.reference);
+  const reference=run.candidates[state.reference], delta=differences(reference.graph,chosen.graph);
+  $('delta').replaceChildren();
+  for (const [kind,label] of [['nodes','Узлы и параметры'],['edges','Рёбра']]) {
+    const {added,removed}=delta[kind];
+    if(added.length) $('delta').append(node('div',label+', добавлено: '+added.join('; ')));
+    if(removed.length) $('delta').append(node('div',label+', убрано: '+removed.join('; ')));
+  }
+  if (state.candidate===state.reference) $('delta').append(node('span','Подтверждённый перенос: идентификатор не изменился.'));
+  else if (!$('delta').childNodes.length)
+    $('delta').append(node('span','Совпадают наборы операций и пар связанных операций. Сами графы не идентичны.'));
+  draw($('previous-graph'),state.reference,reference.graph);
+  draw($('current-graph'),state.candidate,chosen.graph);
+}
+function selection(run) {
+  const candidate=run.candidates[state.candidate];
+  $('graph-title').textContent='Граф '+state.candidate.slice(0,8)+(state.candidate===run.winner ? ' · победитель поиска' : '');
+  draw($('selected-graph'),state.candidate,candidate.graph);
+  $('graph-details').replaceChildren(node('p',graphText(candidate.graph)),
+    node('small','Идентификатор: '+state.candidate));
+  comparison(run,candidate);
+}
+function render() {
+  $('dataset').value=state.dataset;
+  $('mode').value=state.mode;
+  const seeds=Object.keys(data().runs[state.mode]);
+  if(!seeds.includes(state.seed)) state.seed=seeds[0];
+  options($('seed'),seeds.map(s=>[s,s]),state.seed);
+  const run=source();
+  state.generation=Math.min(state.generation,run.generations.length-1);
+  const g=current(), ids=sortCandidates([...g.new,...g.carried],run);
+  if(!ids.includes(state.candidate)) state.candidate=ids[0];
+  finalists();
+  $('timeline').replaceChildren(...run.generations.map((segment,i)=>{
+    const best=sortCandidates(segment.active,run)[0];
+    const button=node('button',null,{'aria-pressed':state.generation===i});
+    button.append(node('b','Поколение '+i),
+      node('small',segment.new.length+' новых · '+segment.carried.length+' перенесено'),
+      node('small','Лучшая оценка: '+fmt(best ? score(run.candidates[best].loss) : null)));
+    button.onclick=()=>{
+      Object.assign(state,{generation:i,candidate:null,reference:null}); render();
+      $('timeline').children[i].focus();
+    };
+    return button;
+  }));
+  $('generation-summary').textContent='В составе: '+g.active.length+' · в архиве: '+g.archive.length+
+    (g.advances===null ? ' · последнее сохранённое поколение' : ' · прошли дальше: '+g.advances.length)+
+    ' · метрика TRAIN: '+metric();
+  $('fitness-title').textContent=data().regression ? 'RMSE' : 'Сбал. точность';
+  $('population').replaceChildren(...ids.map(id=>{
+    const candidate=run.candidates[id], tr=node('tr',null, {class:state.candidate===id ? 'selected' : ''});
+    const button=node('button',id.slice(0,8),{'aria-pressed':state.candidate===id,'title':id});
+    button.onclick=()=>{
+      state.candidate=id; state.reference=null; render();
+      [...$('population').querySelectorAll('button')].find(item=>item.title===id).focus();
+    };
+    const graph=node('td'); graph.append(button,node('small',compactGraph(candidate.graph),{class:'candidate-shape'}));
+    const status=node('td');
+    status.append(node('div',g.carried.includes(id)?'Перенесён':'Новый',{class:'status carried'}));
+    if (g.advances?.includes(id)) status.append(node('div','Прошёл дальше',{class:'status carried'}));
+    if (g.archive.includes(id)) status.append(node('div','В архиве',{class:'status archive'}));
+    if (id===run.winner) status.append(node('div','Победитель',{class:'status carried'}));
+    if (candidate.loss==null) status.append(node('div',candidate.status,{class:'status archive'}));
+    tr.append(graph,node('td',fmt(score(candidate.loss),6)),node('td',fmt(candidate.seconds,2)+' с'),status);
+    return tr;
+  }));
+  selection(run);
+}
+function filter(field) {
+  $(field).onchange=()=>{
+    Object.assign(state,{[field]:$(field).value,candidate:null,reference:null}); render();
+  };
+}
+options($('dataset'),Object.keys(datasets).map(x=>[x,x]),state.dataset);
+options($('mode'),Object.entries(modes),state.mode);
+['dataset','mode','seed'].forEach(filter);
+$('reference').onchange=()=>{state.reference=$('reference').value; selection(source());};
+const all=Object.values(datasets).flatMap(d=>Object.values(d.runs).flatMap(bySeed=>Object.values(bySeed)));
+const count=all.reduce((total,x)=>total+Object.keys(x.candidates).length,0);
+$('coverage').textContent=Object.keys(datasets).length+' наборов · '+all.length+' сохранённых поисков · '+count+' оценок кандидатов';
+$('provenance').textContent='Ревизии: поиск '+revisions.quality_revision+' · структуры '+revisions.structure_revision+
+  ' · итоговая оценка '+revisions.revision+' · замороженный список '+freeze;
+render();
+</script>
+</body>
+</html>

@@ -54,20 +54,6 @@ def _batch(session, jobs, budget, seed, deadline, evaluator, attempts, *, accele
                              session=session, on_attempt=attempts.append, on_success=on_success)
 
 
-def _history_graph(graph):
-    from golem.core.optimisers.graph import OptGraph, OptNode
-
-    roots = []
-    for branch in graph.branches:
-        nodes = []
-        for name in branch.operations:
-            nodes = [OptNode({'name': name, 'params': {'parameter_index': branch.parameter}
-                              if name == branch.head else {}}, nodes_from=nodes)]
-        roots.extend(nodes)
-    operation = f"pilot_{'prediction' if graph.regression else 'probability'}_{graph.fusion}"
-    return OptGraph(roots[0] if len(roots) == 1 else OptNode(operation, nodes_from=roots))
-
-
 def _folds(panel, receipt):
     return tuple(ValidationFold(panel.take(fold['fit']), panel.take(fold['score']), tuple(fold['epoch_validation']),
                                 tuple(fold.get('epoch_fit', ())))
@@ -202,7 +188,7 @@ def _search(session, data, output, budget, seed, receipt_sha256, recipe_decision
         current = tuple((graph, result.value['loss']) for graph, result in zip(graphs, results, strict=True)
                         if result.status.value == 'succeeded')
         for graph, loss in current:
-            native[graph] = Individual(_history_graph(graph), fitness=SingleObjFitness(loss), uid=graph.key)
+            native[graph] = Individual(graph.to_history_graph(), fitness=SingleObjFitness(loss), uid=graph.key)
         seen.update(graph.key for graph in graphs)
         evaluated.update(current)
         population = rank((*kept, *current))

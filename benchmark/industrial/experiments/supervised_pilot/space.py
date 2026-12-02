@@ -114,6 +114,19 @@ class Graph:
     def regression(self):
         return self.branches[0].regression
 
+    def to_history_graph(self):
+        from golem.core.optimisers.graph import OptGraph, OptNode
+
+        roots = []
+        for branch in self.branches:
+            nodes = []
+            for name in branch.operations:
+                nodes = [OptNode({'name': name, 'params': {'parameter_index': branch.parameter}
+                                  if name == branch.head else {}}, nodes_from=nodes)]
+            roots.extend(nodes)
+        operation = f"pilot_{'prediction' if self.regression else 'probability'}_{self.fusion}"
+        return OptGraph(roots[0] if len(roots) == 1 else OptNode(operation, nodes_from=roots))
+
 
 def parse_graph(value):
     branches = tuple(Branch(tuple(row['operations']), row['parameter']) for row in value['branches'])
