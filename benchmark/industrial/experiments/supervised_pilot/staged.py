@@ -8,13 +8,15 @@ import numpy as np
 from fedot_ind.core.optimizer.evaluation.dask_executor import execute_dask_plan
 from fedot_ind.core.optimizer.evaluation.dask_stages import AcceleratorBudget, DaskStages, EvaluationStage
 
+from .dag import SupervisedDag
 from .recurrence import RecurrenceTransform
 from .runtime import (
     _evaluate_branches, _evaluation_value, _manifest, _neural_params, _training_trace, _validate_prediction, evaluate,
     fold_groups, score_group,
 )
-from .space import CWT_CNN, NEURAL
+from .space import CWT_CNN, NEURAL, Branch
 from .training import LabelCodec, NeuralClassifier
+from .tsc_runtime_v3 import TscJob, classical_dag_output, evaluate_tsc, linear_output, validate_job
 
 
 @dataclass(frozen=True)
@@ -76,12 +78,24 @@ def prepare_candidate(payload):
     from fedot_ind.integration.fedot.extensions import industrial_extension_scope
 
     task, job = payload
+    extended = isinstance(job, TscJob)
+    if extended:
+        validate_job(job)
     codec = _codec(job)
-    classical = tuple(branch for branch in job.branches if branch.head not in NEURAL)
+    classical = tuple(branch for branch in job.branches if isinstance(branch, Branch) and branch.head not in NEURAL)
+
     def prepare_fold(fold):
-        predictions = iter(_evaluate_branches(task, job, fold, codec, job.reuse_scope, classical))
-        return tuple(_prepare_head(branch, fold, codec, job, task.seed) if branch.head in NEURAL
-                     else next(predictions) for branch in job.branches)
+        predictions = ((linear_output(part, job, fold, codec, task.seed) for part in classical) if extended else
+                       iter(_evaluate_branches(task, job, fold, codec, job.reuse_scope, classical)))
+        outputs = []
+        for branch in job.branches:
+            if isinstance(branch, SupervisedDag):
+                outputs.append(classical_dag_output(branch, job, fold, codec, task.seed))
+            elif branch.head in NEURAL:
+                outputs.append(_prepare_head(branch, fold, codec, job, task.seed))
+            else:
+                outputs.append(next(predictions))
+        return tuple(outputs)
 
     with industrial_extension_scope(), extension_scope(_manifest(regression=codec is None)):
         groups = tuple(tuple(map(prepare_fold, group)) for group in fold_groups(job, task.seed))
@@ -139,7 +153,7 @@ def finish_candidate(job, receipt, *, seed=None):
             hits += sum(reused for _, _, reused in valid)
         rows.append(score_group(job, codec, folds, outputs))
     value = _evaluation_value(rows, codec is None)
-    if job.reuse_scope is not None:
+    if getattr(job, 'reuse_scope', None) is not None:
         value['minirocket_reuse'] = {}
         value['classical_prediction_reuse'] = hits
     value['peak_reserved_mib'] = receipt.peak_reserved_mib
@@ -147,7 +161,8 @@ def finish_candidate(job, receipt, *, seed=None):
 
 
 def _evaluate(payload):
-    return evaluate(*payload)
+    task, job = payload
+    return (evaluate_tsc if isinstance(job, TscJob) else evaluate)(task, job)
 
 
 def _finalize(payload, value):
@@ -158,9 +173,12 @@ def _finalize(payload, value):
 def execute_pilot_stages(plan, payloads, *, session, accelerator, on_attempt=None, on_stage=None, on_success=None):
     chains = []
     for _, job in payloads:
-        if any('minirocket' in name.lower() for branch in job.branches for name in branch.operations):
+        linear = tuple(branch for branch in job.branches if isinstance(branch, Branch))
+        if any('minirocket' in name.lower() for branch in linear for name in branch.operations):
             raise ValueError('MiniRocket is excluded from new staged evaluations')
-        if not any(branch.head in NEURAL for branch in job.branches):
+        if isinstance(job, TscJob):
+            validate_job(job)
+        if not any(branch.head in NEURAL for branch in linear):
             chains.append((EvaluationStage('classical', _evaluate),))
         else:
             reserve = 0 if job.device == 'cpu' else accelerator.stage_mib

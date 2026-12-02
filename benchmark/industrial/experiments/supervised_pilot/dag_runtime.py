@@ -11,6 +11,7 @@ from .dag import Kind, SupervisedDag
 from .recurrence import RecurrenceTransform, _logreg_factory
 from .runtime import _forest_factory, _regression_forest, _ridge_factory
 from .training import LabelCodec
+from .tsc_riemann import RIEMANN_OPERATIONS, TscRiemannTransform
 
 
 @dataclass(frozen=True)
@@ -70,6 +71,13 @@ def evaluate_dag(graph: SupervisedDag, fold, classes, seed):
                 if fitting:
                     states[node.key] = RecurrenceTransform()
                 data = states[node.key].transform(parents[0].data)
+            elif name in RIEMANN_OPERATIONS:
+                values_in = parents[0].data
+                if fitting:
+                    states[node.key] = TscRiemannTransform(name, values_in.shape[1:])
+                    data = states[node.key].fit_transform(values_in, target)
+                else:
+                    data = states[node.key].transform(values_in)
             elif name == 'feature_scale':
                 if fitting:
                     states[node.key] = StandardScaler().fit(parents[0].data)
