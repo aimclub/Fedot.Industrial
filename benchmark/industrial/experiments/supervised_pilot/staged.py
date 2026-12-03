@@ -17,6 +17,7 @@ from .runtime import (
 from .space import CWT_CNN, NEURAL, Branch
 from .training import LabelCodec, NeuralClassifier
 from .tsc_runtime_v3 import TscJob, classical_dag_output, evaluate_tsc, linear_output, validate_job
+from .tsc_tuning import scalogram_spec, training_recipe
 
 
 @dataclass(frozen=True)
@@ -57,16 +58,19 @@ def _codec(job):
 
 
 def _prepare_head(branch, fold, codec, job, seed):
-    params = _neural_params(branch, fold, codec, job.recipes[branch.head], seed, job.device)
+    settings = job.settings(branch) if isinstance(job, TscJob) else {}
+    recipe = training_recipe(job.recipes[branch.head], settings.get(len(branch.operations) - 1))
+    representation = settings.get(0) if branch.operations == CWT_CNN else None
+    params = _neural_params(branch, fold, codec, recipe, seed, job.device, representation=representation)
     if branch.operations == (branch.head,):
         fit, score = fold.fit.features, fold.score.features
     elif branch.operations == ('recurrence_image', branch.head):
         transform = RecurrenceTransform(True, params['channels'], params['length'])
         fit, score = transform.transform(fold.fit.features), transform.transform(fold.score.features)
     elif branch.operations == CWT_CNN:
-        from .scalogram import cwt_inputs, default_cwt
+        from .scalogram import cwt_inputs
 
-        fit, score, params['image_shape'] = cwt_inputs(fold, default_cwt())
+        fit, score, params['image_shape'] = cwt_inputs(fold, scalogram_spec(representation))
     else:
         raise ValueError('The neural feature prefix has no split execution contract')
     return PreparedHead(branch.head, params, fit,

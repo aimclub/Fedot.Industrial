@@ -10,6 +10,7 @@ from .runtime import (
 )
 from .training import LabelCodec, TrainingHyperparameters
 from .tsc_space_v3 import TscGraph
+from .tsc_tuning import TscRecipe
 
 
 @dataclass(frozen=True)
@@ -19,6 +20,7 @@ class TscJob:
     classes: tuple[str, ...]
     recipes: dict[str, TrainingHyperparameters]
     device: str
+    recipe: TscRecipe | None = None
 
     @property
     def branches(self):
@@ -28,17 +30,21 @@ class TscJob:
     def fusion(self):
         return self.graph.fusion
 
+    def settings(self, component):
+        return {} if self.recipe is None else self.recipe.settings(component)
+
 
 def classical_dag_output(part, job, fold, codec, seed):
     expected = tuple(map(int, fold.score.rows))
-    output = evaluate_dag(part, fold, job.classes, seed)
+    output = evaluate_dag(part, fold, job.classes, seed, settings=job.settings(part))
     if output.prediction.rows != expected:
         raise ValueError('Classical DAG outputs changed score object order')
     return _validate_prediction(output.prediction.data, len(expected), codec), None, False
 
 
 def linear_output(part, job, fold, codec, seed):
-    p, trace = _branch_predictions(part, fold, codec, job.recipes, seed, job.device)
+    p, trace = _branch_predictions(part, fold, codec, job.recipes, seed, job.device,
+                                   node_settings=job.settings(part))
     return p, trace, False
 
 
@@ -51,6 +57,8 @@ def _component_outputs(job, fold, codec, seed):
 
 
 def validate_job(job):
+    if job.recipe is not None:
+        job.recipe.validate(job.graph)
     if job.graph.requires_cuda and not re.fullmatch(r'cuda:[0-9]+', job.device):
         raise ValueError('This TSC protocol requires an explicit CUDA device for a neural graph')
     if not job.folds or len(job.classes) < 2:

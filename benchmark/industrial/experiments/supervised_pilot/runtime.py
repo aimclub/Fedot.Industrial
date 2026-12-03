@@ -254,29 +254,36 @@ def _evaluate_branches(task, job, fold, codec, scope, branches=None):
         yield prediction, trace, False
 
 
-def _neural_params(branch, fold, codec, recipe, seed, device):
+def _neural_params(branch, fold, codec, recipe, seed, device, *, representation=None):
     channels, length = fold.fit.features.shape[1:]
     params = dict(learning_rate=recipe.learning_rate, batch_size=recipe.batch_size,
                   channels=channels, length=length, device=device,
                   fit_rows=fold.fit.rows.tolist(), epoch_validation=list(fold.epoch_validation), seed=seed,
                   partition_sha256=digest(canonical_bytes(
                       [fold.fit.dataset, 'regression' if codec is None else codec.classes])),
-                  representation_sha256=digest(canonical_bytes(branch.operations)))
+                  representation_sha256=digest(canonical_bytes(
+                      [branch.operations, representation] if representation else branch.operations)))
     if codec is not None:
         params['class_count'] = len(codec.classes)
     return params
 
 
-def _branch_predictions(branch, fold, codec, recipes, seed, device, rocket_scope=None):
+def _branch_predictions(branch, fold, codec, recipes, seed, device, rocket_scope=None, *, node_settings=None):
     import torch
     from fedot import create_data
     from fedot.core.pipelines.pipeline_builder import PipelineBuilder
 
-    if branch.operations == CWT_CNN:
-        from .scalogram import ScalogramClassifier, cwt_inputs, default_cwt
+    node_settings = node_settings or {}
+    if node_settings or branch.operations == CWT_CNN:
+        from .tsc_tuning import scalogram_spec, training_recipe
 
-        params = _neural_params(branch, fold, codec, recipes[branch.head], seed, device)
-        fit, score, params['image_shape'] = cwt_inputs(fold, default_cwt())
+    if branch.operations == CWT_CNN:
+        from .scalogram import ScalogramClassifier, cwt_inputs
+
+        recipe = training_recipe(recipes[branch.head], node_settings.get(1))
+        representation = node_settings.get(0)
+        params = _neural_params(branch, fold, codec, recipe, seed, device, representation=representation)
+        fit, score, params['image_shape'] = cwt_inputs(fold, scalogram_spec(representation))
         model = ScalogramClassifier(branch.head, params)
         model.fit(params['fit_rows'], fit, codec.encode(fold.fit.target), params)
         predictions = _validate_prediction(model.predict_proba(score), len(fold.score.rows), codec)
@@ -292,10 +299,11 @@ def _branch_predictions(branch, fold, codec, recipes, seed, device, rocket_scope
     evaluation = replace(evaluation, idx=torch.as_tensor(fold.score.rows), target=None, state='predict')
 
     builder = PipelineBuilder()
-    for operation in branch.operations:
+    for index, operation in enumerate(branch.operations):
         params = None
+        overrides = node_settings.get(index, {})
         if operation == 'quantile_extractor_torch':
-            params = {'use_cache': False}
+            params = {'use_cache': False, **overrides}
         elif operation == 'minirocket_extractor':
             operation, params = 'pilot_minirocket', {'seed': seed}
             if regression and rocket_scope is not None:
@@ -303,13 +311,14 @@ def _branch_predictions(branch, fold, codec, recipes, seed, device, rocket_scope
         elif operation == 'recurrence_image':
             params = dict(channels=channels, length=length)
         elif operation == 'logreg':
-            params = {'C': (1., .1, 10., 100.)[branch.parameter]}
+            params = {'C': (1., .1, 10., 100.)[branch.parameter], **overrides}
         elif operation in ('pilot_rf', 'pilot_regression_forest'):
-            params = {'n_estimators': (100, 32, 64, 128)[branch.parameter], 'random_state': seed}
+            params = {'n_estimators': (100, 32, 64, 128)[branch.parameter], 'random_state': seed, **overrides}
         elif operation == 'pilot_ridge':
             params = {'alpha': (1., .1, 10., 100.)[branch.parameter]}
         elif operation in NEURAL:
-            params = _neural_params(branch, fold, codec, recipes[operation], seed, device)
+            recipe = training_recipe(recipes[operation], overrides) if overrides else recipes[operation]
+            params = _neural_params(branch, fold, codec, recipe, seed, device)
         builder.add_node(operation, params=params)
     pipeline = build_pilot_pipeline(builder, regression=regression)
     try:
