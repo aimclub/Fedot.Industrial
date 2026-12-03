@@ -189,7 +189,7 @@ class TuningResult:
     trials: tuple[TuningTrial, ...]
 
 
-def tune_graph(graph, recipes, fits, length, evaluate, *, max_trials=12, reference=None):
+def tune_graph(graph, recipes, fits, length, evaluate, *, max_trials=12, reference=None, constraint=None):
     baseline = TscRecipe(graph.key)
     options = tuning_candidates(graph, recipes, fits, length, max_trials)
     if not options:
@@ -205,8 +205,9 @@ def tune_graph(graph, recipes, fits, length, evaluate, *, max_trials=12, referen
         elif len(result.fold_quality) != len(control.fold_quality):
             trials.append(TuningTrial(option, 'incomplete_folds'))
         else:
-            trials.append(TuningTrial(option, 'scored', result.fold_quality))
-            if isfinite(result.score) and result.score > best + 1e-12:
+            rejection = None if constraint is None else constraint(result)
+            trials.append(TuningTrial(option, rejection or 'scored', result.fold_quality))
+            if rejection is None and isfinite(result.score) and result.score > best + 1e-12:
                 best, winner = result.score, option
     reason = 'tuned' if winner != baseline else (
         'no_improvement' if any(t.status == 'scored' for t in trials) else 'no_successful_trial')

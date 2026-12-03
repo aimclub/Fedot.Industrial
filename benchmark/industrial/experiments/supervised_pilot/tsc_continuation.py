@@ -23,6 +23,18 @@ PLAN = 'tsc_v3_continue@1'
 PROFILE_KEYS = ('dataset', 'development_sha256', 'train_sha256', 'classes', 'recipes', 'accelerator', 'seed',
                 'graph_version', 'space', 'generations', 'population', 'elites')
 ASSESSMENT_KEYS = ('candidate_id', 'status', 'duration_seconds', 'value', 'error')
+RUNTIME_FILES = {
+    'dag_runtime.py': '6eeb6c4c14e1152751ca2a360a2625782512b80f',
+    'late_fusion.py': '14cd3ae6916160a3c6c23117f36a41390f3d196f',
+    'runtime.py': '16412e40459677438807d28925acc16a2e244d92',
+    'scalogram.py': '70af9b1ae4e9c48ba498cfd45681aa4ba138d192',
+    'search_journal.py': '887ec3ddc97642eac6c8210655b2db0cd1f60a5b',
+    'staged.py': '64890eda2735e594eda3c286e95a09a6cd9aa439',
+    'tsc_runtime_v3.py': 'ec7def9523b3ac779d2e9f0a3f429bbb6ca39d7f',
+    'tsc_pruning.py': '08fa9218ee6ffcfa54dea4f86b450f110019ed47',
+    'tsc_tuning.py': 'f04471d387128754ffe6439546b78c86e69e7486',
+}
+PILOT_PATH = 'benchmark/industrial/experiments/supervised_pilot'
 
 
 def _sha(value):
@@ -48,9 +60,21 @@ def _same(left, right):
     return canonical_bytes(left) == canonical_bytes(right)
 
 
-def _installed_commit():
+def _git(*args):
     root = Path(search_journal.__file__).resolve().parents[4]
-    return subprocess.check_output(('git', '-C', str(root), 'rev-parse', 'HEAD'), text=True).strip()
+    return subprocess.check_output(('git', '-C', str(root), *args), text=True).strip()
+
+
+def verify_replay_code(git=_git):
+    """Permit only the reviewed transition; equality of graph hashes alone cannot attest evaluation semantics."""
+    changes = git('diff', '--name-only', '--no-renames', '--diff-filter=DMT', LEGACY_COMMIT, 'HEAD', '--',
+                  'benchmark', 'fedot_ind', 'packages', 'pyproject.toml').splitlines()
+    paths = {f'{PILOT_PATH}/{file}': revision for file, revision in RUNTIME_FILES.items()}
+    if set(changes) - paths.keys():
+        raise ValueError('Legacy continuation does not support changes outside the attested runtime files')
+    for path, revision in paths.items():
+        if git('rev-parse', f'HEAD:{path}') != revision:
+            raise ValueError(f'Legacy continuation does not support the runtime version of {path}')
 
 
 def _profile(receipt):
@@ -135,7 +159,7 @@ def export_prefix(source, *, runtime, commit):
     profile = _profile(receipt)
     checkpoint = source / 'checkpoint'
     if (receipt['runtime_sha256'] != runtime or not _same(read_record(checkpoint / 'search-binding.json'),
-                                                         dict(schema=1, revision=runtime, **profile))):
+                                                          dict(schema=1, revision=runtime, **profile))):
         raise ValueError('Legacy runtime or checkpoint binding does not match the completed search')
     history = read_record(source / 'opt_history.json')
     groups = history['_generations']
@@ -157,17 +181,21 @@ def export_prefix(source, *, runtime, commit):
                             history_sha256=_sha(history)))
 
 
-def plan_continuation(snapshot, expected, extra_generations, runtime, *, development_sha256, train_sha256):
+def plan_continuation(snapshot, expected, extra_generations, runtime, *, legacy_runtime,
+                      development_sha256, train_sha256):
     source = checked_payload(snapshot, expected)
     if (source['version'] != SNAPSHOT or source['commit'] != LEGACY_COMMIT
             or type(extra_generations) is not int or extra_generations < 1 or not _is_sha(runtime)):
         raise ValueError('Unsupported continuation transition or generation budget')
+    if source['receipt']['runtime_sha256'] != legacy_runtime:
+        raise ValueError('The current host, Python or dependency environment differs from the legacy search')
     prefix = verified_prefix(source['receipt'], source['generations'], source['members'])
     profile = prefix.profile
     if (profile['development_sha256'], profile['train_sha256']) != (development_sha256, train_sha256):
         raise ValueError('The supplied TRAIN is not the saved search input')
     boundary = profile['generations']
     plan = seal_record(dict(version=PLAN, prefix_sha256=expected, source_runtime=source['receipt']['runtime_sha256'],
+                            source_receipt_sha256=_sha(source['receipt']),
                             source_history_sha256=source['history_sha256'], runtime=runtime,
                             from_generation=boundary, first_new_generation=boundary + 1,
                             through_generation=boundary + extra_generations, reused=prefix.evaluations,
@@ -248,12 +276,14 @@ def main(argv=None):
     if args.action == 'export':
         if args.snapshot.resolve().is_relative_to(args.source.resolve()):
             parser.error('Write the snapshot outside the original search directory')
-        snapshot = export_prefix(args.source, runtime=runtime, commit=_installed_commit())
+        snapshot = export_prefix(args.source, runtime=runtime, commit=_git('rev-parse', 'HEAD'))
         _write_or_check(args.snapshot, snapshot)
         print(snapshot['sha256'])
         return
+    verify_replay_code()
     _, meta = read_development(args.development, args.development_sha256)
     prefix, plan = plan_continuation(read_record(args.snapshot), args.snapshot_sha256, args.extra_generations, runtime,
+                                     legacy_runtime=search_journal.runtime_revision(source_commit=LEGACY_COMMIT),
                                      development_sha256=args.development_sha256, train_sha256=meta['train_sha256'])
     if args.action == 'plan':
         print(canonical_bytes(plan).decode())

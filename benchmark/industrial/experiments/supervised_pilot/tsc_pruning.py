@@ -185,7 +185,7 @@ def pruning_candidates(graph, max_trials):
     return tuple(result)
 
 
-def _guard(reference, candidate, policy):
+def pruning_guard(reference, candidate, policy):
     if len(reference.fold_quality) != len(candidate.fold_quality):
         return 'incomplete_folds'
     if any(before - after > policy.fold_drop + 1e-12
@@ -216,7 +216,8 @@ def prune_graph(graph, evaluate, *, enabled=False, policy=PruningPolicy(), refer
         if isinstance(result, EvaluationFailure):
             trial = Trial(candidate.graph, candidate.edit, None, complexity(candidate.graph), result.reason)
         else:
-            trial = Trial(candidate.graph, candidate.edit, result, complexity(candidate.graph), _guard(baseline, result, policy))
+            trial = Trial(candidate.graph, candidate.edit, result, complexity(candidate.graph),
+                          pruning_guard(baseline, result, policy))
         trials.append(trial)
     winner = min((trial for trial in trials if trial.result == 'accepted'), default=None,
                  key=lambda t: (t.complexity.fitted_nodes, t.complexity.nodes, t.measurement.predict_seconds,

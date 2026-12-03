@@ -268,7 +268,8 @@ def _neural_params(branch, fold, codec, recipe, seed, device, *, representation=
     return params
 
 
-def _branch_predictions(branch, fold, codec, recipes, seed, device, rocket_scope=None, *, node_settings=None):
+def _branch_predictions(branch, fold, codec, recipes, seed, device, rocket_scope=None, *,
+                        node_settings=None, measure=None):
     import torch
     from fedot import create_data
     from fedot.core.pipelines.pipeline_builder import PipelineBuilder
@@ -278,15 +279,18 @@ def _branch_predictions(branch, fold, codec, recipes, seed, device, rocket_scope
         from .tsc_tuning import scalogram_spec, training_recipe
 
     if branch.operations == CWT_CNN:
-        from .scalogram import ScalogramClassifier, cwt_inputs
+        from .scalogram import ScalogramClassifier, cwt_inference_inputs
 
         recipe = training_recipe(recipes[branch.head], node_settings.get(1))
         representation = node_settings.get(0)
         params = _neural_params(branch, fold, codec, recipe, seed, device, representation=representation)
-        fit, score, params['image_shape'] = cwt_inputs(fold, scalogram_spec(representation))
+        fit, prepare_score, params['image_shape'] = cwt_inference_inputs(fold, scalogram_spec(representation))
         model = ScalogramClassifier(branch.head, params)
+        score = prepare_score() if measure is None else None
         model.fit(params['fit_rows'], fit, codec.encode(fold.fit.target), params)
-        predictions = _validate_prediction(model.predict_proba(score), len(fold.score.rows), codec)
+        output = (model.predict_proba(score) if measure is None
+                  else measure(lambda: model.predict_proba(prepare_score()), device=device))
+        predictions = _validate_prediction(output, len(fold.score.rows), codec)
         return predictions, _training_trace(model.trace, device)
 
     channels, length = fold.fit.features.shape[1:]
@@ -323,7 +327,12 @@ def _branch_predictions(branch, fold, codec, recipes, seed, device, rocket_scope
     pipeline = build_pilot_pipeline(builder, regression=regression)
     try:
         pipeline.fit(training)
-        output = pipeline.predict(evaluation, output_mode='default' if regression else 'full_probs')
+
+        def predict():
+            return pipeline.predict(evaluation, output_mode='default' if regression else 'full_probs')
+
+        output = (predict() if measure is None else
+                  measure(predict, device=device if branch.head in NEURAL else 'cpu'))
         predictions = np.asarray(output.predict)
         if not np.array_equal(np.asarray(output.idx).reshape(-1), fold.score.rows) or not np.isfinite(predictions).all():
             raise ValueError('Predictions did not preserve finite values and the evaluation object keys')
@@ -371,13 +380,15 @@ def _score_fold(job, fold, codec, outputs, *, probabilities=None):
                 labels=np.asarray(job.classes)[predicted].tolist(), training=training)
 
 
-def score_group(job, codec, folds, predictions):
+def score_group(job, codec, folds, predictions, *, measure=None):
     outer, outputs = folds[-1], predictions[-1]
     if job.fusion == 'mean':
-        return _score_fold(job, outer, codec, outputs)
+        probabilities = None if measure is None else measure(
+            lambda: np.mean([prediction for prediction, _, _ in outputs], axis=0))
+        return _score_fold(job, outer, codec, outputs, probabilities=probabilities)
     if job.fusion == 'log_pool':
         p, params = combine_predictions('log_pool', np.stack([row[0] for row in outputs], axis=1),
-                                        classes=job.classes)
+                                        classes=job.classes, measure=measure)
         return {**_score_fold(job, outer, codec, outputs, probabilities=p),
                 'fusion': dict(method=job.fusion, selected_params=params)}
 
@@ -387,7 +398,8 @@ def score_group(job, codec, folds, predictions):
                      for branch, (prediction, _, _) in zip(job.branches, result, strict=True))
 
     nested = [views(fold, values) for fold, values in zip(folds[:-1], predictions[:-1], strict=True)]
-    p, extra = combine_out_of_fold(job.fusion, nested, views(outer, outputs), development=outer.fit, holdout=outer.score)
+    p, extra = combine_out_of_fold(job.fusion, nested, views(outer, outputs), development=outer.fit,
+                                   holdout=outer.score, measure=measure)
     return {**_score_fold(job, outer, codec, outputs, probabilities=p),
             'fusion': dict(method=job.fusion, **extra, oof_folds=[
                 dict(fit_keys=group[0].fitted, score_keys=group[0].predicted,

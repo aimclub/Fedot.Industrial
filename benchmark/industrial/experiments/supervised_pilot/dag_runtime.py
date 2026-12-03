@@ -44,7 +44,7 @@ def _head(node, seed, settings=None):
     return factory(dict(n_estimators=count, random_state=seed))
 
 
-def evaluate_dag(graph: SupervisedDag, fold, classes, seed, *, settings=None):
+def evaluate_dag(graph: SupervisedDag, fold, classes, seed, *, settings=None, measure=None):
     if graph.regression != (not classes):
         raise ValueError('Graph task does not match the data task')
     if not set(fold.fit.rows).isdisjoint(fold.score.rows):
@@ -111,5 +111,9 @@ def evaluate_dag(graph: SupervisedDag, fold, classes, seed, *, settings=None):
         return values
 
     execute(fold.fit, True)
-    prediction = execute(fold.score, False)[graph.root]
+
+    def predict():
+        return execute(fold.score, False)[graph.root]
+
+    prediction = predict() if measure is None else measure(predict)
     return DagEvaluation(prediction, tuple(visits))

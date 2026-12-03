@@ -39,7 +39,7 @@ def execute(output, *, budget, runtime=OLD, fail_call=None):
 
 def source_plan(source, count):
     snapshot = continuation.export_prefix(source, runtime=OLD, commit=continuation.LEGACY_COMMIT)
-    return continuation.plan_continuation(snapshot, snapshot['sha256'], count, NEW,
+    return continuation.plan_continuation(snapshot, snapshot['sha256'], count, NEW, legacy_runtime=OLD,
                                           development_sha256=BINDING['development_sha256'],
                                           train_sha256=BINDING['train_sha256'])
 
@@ -99,13 +99,17 @@ def test_invalid_transition_or_tampered_prefix_is_rejected(tmp_path):
         continuation.export_prefix(source, runtime=NEW, commit=continuation.LEGACY_COMMIT)
     snapshot = continuation.export_prefix(source, runtime=OLD, commit=continuation.LEGACY_COMMIT)
     with pytest.raises(ValueError, match='not the saved search input'):
-        continuation.plan_continuation(snapshot, snapshot['sha256'], 1, NEW,
+        continuation.plan_continuation(snapshot, snapshot['sha256'], 1, NEW, legacy_runtime=OLD,
                                        development_sha256=BINDING['development_sha256'], train_sha256='wrong')
+    with pytest.raises(ValueError, match='dependency environment'):
+        continuation.plan_continuation(snapshot, snapshot['sha256'], 1, NEW, legacy_runtime=NEW,
+                                       development_sha256=BINDING['development_sha256'],
+                                       train_sha256=BINDING['train_sha256'])
     corrupted = deepcopy(snapshot['payload'])
     corrupted['generations'][1][0]['parent'] = 'wrong'
     resealed = continuation.seal_record(corrupted)
     with pytest.raises(ValueError, match='graph or parent'):
-        continuation.plan_continuation(resealed, resealed['sha256'], 1, NEW,
+        continuation.plan_continuation(resealed, resealed['sha256'], 1, NEW, legacy_runtime=OLD,
                                        development_sha256=BINDING['development_sha256'],
                                        train_sha256=BINDING['train_sha256'])
     prefix, plan = source_plan(source, 1)
@@ -116,3 +120,17 @@ def test_invalid_transition_or_tampered_prefix_is_rejected(tmp_path):
     write_record(path, dict(read_record(path), duration_seconds=10.))
     with pytest.raises(ValueError, match='Legacy checkpoint differs'):
         source_plan(source, 1)
+
+
+def test_source_fingerprint_rejects_an_unreviewed_evaluator():
+    changed = f'{continuation.PILOT_PATH}/runtime.py'
+
+    def git(action, *args):
+        if action == 'diff':
+            return changed
+        return continuation.RUNTIME_FILES[args[0].rsplit('/', 1)[1]]
+
+    continuation.verify_replay_code(git)
+    changed = 'fedot_ind/core/other.py'
+    with pytest.raises(ValueError, match='outside the attested'):
+        continuation.verify_replay_code(git)
