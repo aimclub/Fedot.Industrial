@@ -25,7 +25,9 @@ from .training import TrainingHyperparameters, training_policy
 from .tsc_runtime_v3 import TscJob
 from .tsc_space_v3 import ELITES, EVOLUTION_GENERATIONS, POPULATION, VERSION, TscMutation, TscSpace, propose
 from .tsc_v3_admission import GpuAdmission
+from .tsc_work_cache import TscWorkCache
 from .tsc_work_dispatch import TscDaskMode, execute_tsc_work, plan_tsc_work, validate_shared_cuda
+from .tsc_work_timings import TscWorkTimings
 
 
 def _loss(result):
@@ -175,21 +177,24 @@ def run_on_development(development, receipt, output, config, seed, generations, 
     if shared:
         binding['dask_mode'] = dask_mode.value
     revision = runtime_revision()
-    deadline = monotonic() + config.total_seconds
+    deadline = None if config.total_seconds is None else monotonic() + config.total_seconds
+    cache, timings = (TscWorkCache(), TscWorkTimings()) if shared else (None, None)
     with ExitStack() as resources:
         session = None
 
         def batch(graphs, persist):
             nonlocal session
             tasks = tuple(EvaluationTask(graph.key, seed) for graph in graphs)
-            remaining = deadline - monotonic()
-            if remaining <= 0:
+            remaining = None if deadline is None else deadline - monotonic()
+            if remaining is not None and remaining <= 0:
                 from fedot_ind.core.optimizer.evaluation.contracts import ExecutionError, ExecutionResult
 
                 return tuple(ExecutionResult(task.candidate_id, ExecutionStatus.TIMED_OUT, 0.,
                                              error=ExecutionError('AttemptExpired', 'Search attempt budget elapsed'))
                              for task in tasks)
-            packet_seconds = min(remaining, config.candidate_seconds) if shared else remaining
+            packet_seconds = remaining
+            if shared and remaining is not None:
+                packet_seconds = min(remaining, config.candidate_seconds)
             plan = DaskEvaluationPlan(tasks, max_workers=config.workers, total_timeout_seconds=packet_seconds,
                                       candidate_timeout_seconds=config.candidate_seconds)
             jobs = tuple((task, TscJob(graph, folds, classes, recipes, config.device))
@@ -203,7 +208,8 @@ def run_on_development(development, receipt, output, config, seed, generations, 
             )
             if shared:
                 return execute_tsc_work(plan, plan_tsc_work(jobs), session=session, accelerator=accelerator,
-                                        mode=dask_mode, **observers)
+                                        mode=dask_mode, cache=cache, timings=timings,
+                                        on_reuse=lambda item: _append_event(events, 'reuse', item), **observers)
             return execute_pilot_stages(plan, jobs, session=session, accelerator=accelerator, **observers)
 
         return run_search(space, output, SearchJournal(output / 'checkpoint', revision), seed=seed, binding=binding,
@@ -220,9 +226,15 @@ def main(argv=None):
     parser.add_argument('--generations', type=int, default=EVOLUTION_GENERATIONS)
     parser.add_argument('--dask-mode', choices=tuple(mode.value for mode in TscDaskMode),
                         default=TscDaskMode.CANDIDATE.value)
-    for name in ('workers', 'slots', 'memory-mib', 'stage-mib', 'candidate-seconds', 'total-seconds'):
+    for name in ('workers', 'slots', 'memory-mib', 'stage-mib'):
         parser.add_argument(f'--{name}', required=True, type=int)
+    for name in ('candidate-seconds', 'total-seconds'):
+        parser.add_argument(f'--{name}', type=int)
+    parser.add_argument('--unbounded', action='store_true')
     args = parser.parse_args(argv)
+    deadlines = (args.candidate_seconds, args.total_seconds)
+    if (args.unbounded and deadlines != (None, None)) or (not args.unbounded and None in deadlines):
+        parser.error('Supply both deadlines, or explicitly select --unbounded')
     config = GpuAdmission(**{name: getattr(args, name) for name in GpuAdmission.__dataclass_fields__})
     result = run_on_development(args.development, args.development_sha256, args.output, config,
                                 args.seed, args.generations, dask_mode=TscDaskMode(args.dask_mode))

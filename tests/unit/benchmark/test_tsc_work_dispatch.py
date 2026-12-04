@@ -16,8 +16,10 @@ from benchmark.industrial.experiments.supervised_pilot.tsc_space_v3 import TscGr
 from benchmark.industrial.experiments.supervised_pilot.tsc_tuning import NodeOverride, TscRecipe
 from benchmark.industrial.experiments.supervised_pilot.tsc_v3_admission import GpuAdmission
 from benchmark.industrial.experiments.supervised_pilot.tsc_work_dispatch import (
-    TscDaskMode, _assemble, _classical, execute_tsc_work, plan_tsc_work,
+    TscDaskMode, _assemble, _classical, _partition_reuse, execute_tsc_work, plan_tsc_work,
 )
+from benchmark.industrial.experiments.supervised_pilot.tsc_work_cache import ReuseCounts, TscWorkCache, fold_key
+from benchmark.industrial.experiments.supervised_pilot.tsc_work_timings import TscWorkTimings
 from fedot_ind.core.optimizer.evaluation.contracts import (
     EvaluationTask, ExecutionError, ExecutionResult, ExecutionStatus,
 )
@@ -170,6 +172,96 @@ def test_callbacks_publish_complete_candidates_before_unrelated_work(monkeypatch
                                 on_success=published.append)
     assert outcomes[0] is published[0]
     assert all(row.status is ExecutionStatus.TIMED_OUT for row in outcomes[1:])
+
+
+def test_classical_cache_separates_inner_folds_and_reuses_outer_predictions(monkeypatch, packet):
+    payloads, _ = packet
+    requested, visits = [], []
+    cache = TscWorkCache()
+    accelerator = PilotAccelerator(AcceleratorBudget(2, 200), 100)
+
+    def run(inner, work, evaluate, *, on_success, **kwargs):
+        visits.append(len(work))
+        rows = [ExecutionResult(task.candidate_id, ExecutionStatus.SUCCEEDED, 0., evaluate((task, unit)))
+                for task, unit in work]
+        for row in rows:
+            on_success(row)
+        return rows
+
+    def replay(items):
+        plan = DaskEvaluationPlan(tuple(task for task, _ in items))
+        return execute_tsc_work(plan, plan_tsc_work(items), session=None, accelerator=accelerator,
+                                cache=cache, on_reuse=requested.append)
+
+    monkeypatch.setattr(tsc_work_dispatch, 'execute_dask_plan', run)
+    (first,) = replay(payloads[:1])
+    (weighted,) = replay(payloads[1:2])
+    (logistic,) = replay(payloads[2:])
+    assert visits == [4, 8]
+    assert requested == [ReuseCounts(4, 0, 4), ReuseCounts(12, 4, 8), ReuseCounts(12, 12, 0)]
+    for (task, job), row in zip(payloads, (first, weighted, logistic), strict=True):
+        assert row.value['folds'] == evaluate_tsc(task, job)['folds']
+
+    task, job = payloads[0]
+    first_fold, second_fold = job.folds
+    fit = replace(first_fold.fit, features=first_fold.fit.features.copy())
+    fit.features[0, 0, 0] += 1
+    changed = replace(job, folds=(replace(first_fold, fit=fit), second_fold))
+    replay(((task, changed),))
+    assert visits[-1] == 2 and requested[-1] == ReuseCounts(4, 2, 2)
+
+
+def test_cache_schedules_only_missing_members_of_shared_dag(packet):
+    (task, job), *_ = packet[0]
+    first = plan_tsc_work(((task, job),))
+    cache = TscWorkCache()
+    todo, restore, hits, counts = _partition_reuse(first.work, cache)
+    assert counts == ReuseCounts(4, 0, 4) and not hits
+    for unit in todo:
+        restore[unit.task.candidate_id].restore(_classical((unit.task, unit)).items, cache)
+
+    dag = job.branches[0]
+    override = NodeOverride.of(_component_key(dag), 2, 'pilot_rf', n_estimators=32)
+    modified = replace(job, recipe=TscRecipe(job.graph.key, (override,)))
+    alternatives = plan_tsc_work(((task, job), (EvaluationTask('different-recipe', 42), modified)))
+    todo, restore, hits, counts = _partition_reuse(alternatives.work, cache)
+    assert counts == ReuseCounts(6, 4, 2)
+    assert len(hits) == 2 and len(todo) == 2
+    assert all(len(unit.members) == 1 and unit.members[0].job.recipe for unit in todo)
+
+
+def test_cache_budget_keeps_independent_copy_and_uses_least_recently_used_policy():
+    cache = TscWorkCache(max_bytes=16, max_entries=2)
+    array = np.ones(1)
+    cache.put('first', array)
+    cache.put('second', array)
+    array[0] = 2.
+    assert cache.get('first')[0] == 1. and not cache.get('first').flags.writeable
+    cache.put('third', array)
+    assert cache.get('second') is None and cache.get('third')[0] == 2.
+    cache.put('too-large', np.ones(3))
+    assert cache.get('too-large') is None and cache.bytes_used == 16
+
+
+def test_fold_signature_preserves_key_order_and_separates_fit_and_score(packet):
+    fold = packet[0][0][1].folds[0]
+    reordered = replace(fold, score=fold.score.take(tuple(reversed(fold.score.rows))))
+    assert fold_key(fold) != fold_key(reordered)
+    assert fold_key(fold) != fold_key(ValidationFold(fold.score, fold.fit, ()))
+
+
+def test_historical_stage_cost_can_change_dispatch_order_without_reordering_candidates(packet):
+    work = plan_tsc_work(packet[0][:1])
+    timings = TscWorkTimings()
+    left = next(unit for unit in work.work if isinstance(unit.members[0].part, Branch))
+    right = next(unit for unit in work.work if isinstance(unit.members[0].part, SupervisedDag))
+    timings.observe(right, 1.)
+    timings.observe(left, 10.)
+    timings.observe(left, 12.)
+    timings.observe(left, 1000.)
+    assert timings.cost(left) == 12.
+    assert timings.order((right, left)) == (left, right)
+    assert work.candidates[0].task == packet[0][0][0]
 
 
 @pytest.mark.parametrize('shared', [False, True])

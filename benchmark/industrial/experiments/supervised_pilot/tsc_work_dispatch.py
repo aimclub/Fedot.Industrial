@@ -19,6 +19,7 @@ from .staged import PreparedCandidate, _prepare_head, fit_heads
 from .training import LabelCodec
 from .tsc_runtime_v3 import TscJob, _dag_prediction, linear_output, validate_job
 from .tsc_space_v3 import _component_key
+from .tsc_work_cache import ReuseCounts, fold_key, work_key
 
 
 class TscDaskMode(str, Enum):
@@ -214,13 +215,58 @@ def _success_observer(candidates, publish, started):
     return receive, finished
 
 
+@dataclass(frozen=True)
+class _CachedUnit:
+    keys: tuple[str, ...]
+    cached: tuple
+
+    def restore(self, fresh, cache):
+        iterator = iter(fresh)
+        outputs = []
+        for key, prediction in zip(self.keys, self.cached, strict=True):
+            if prediction is None:
+                item = next(iterator)
+                cache.put(key, item[0])
+            else:
+                item = (prediction, None, False)
+            outputs.append(item)
+        if next(iterator, None) is not None:
+            raise ValueError('Too many results for the requested classical components')
+        return _Outputs(tuple(outputs))
+
+
+def _partition_reuse(units, cache):
+    pending, cache_map, hits, folds = [], {}, {}, {}
+    requested = reused = 0
+    for unit in units:
+        if unit.neural or cache is None:
+            pending.append(unit)
+            continue
+        fold_id = id(unit.fold)
+        if fold_id not in folds:
+            folds[fold_id] = fold_key(unit.fold)
+        keys = tuple(work_key(folds[fold_id], unit.task.seed, member) for member in unit.members)
+        values = tuple(map(cache.get, keys))
+        missing = tuple(member for member, value in zip(unit.members, values, strict=True) if value is None)
+        requested += len(values)
+        reused += len(values) - len(missing)
+        receipt = _CachedUnit(keys, values)
+        if missing:
+            cache_map[unit.task.candidate_id] = receipt
+            pending.append(replace(unit, members=missing))
+        else:
+            hits[unit.task.candidate_id] = ExecutionResult(
+                unit.task.candidate_id, ExecutionStatus.SUCCEEDED, 0., receipt.restore((), cache))
+    return tuple(pending), cache_map, hits, ReuseCounts(requested, reused, requested - reused)
+
+
 def execute_tsc_work(plan, work, *, session, accelerator, on_stage=None, on_attempt=None, on_success=None,
-                     mode=None, experimental_cuda_split=False):
-    """Run a bounded packet; CUDA work requires an explicit execution policy."""
+                     mode=None, experimental_cuda_split=False, cache=None, timings=None, on_reuse=None):
+    """Run one generation packet without sharing predictions across distinct TRAIN splits."""
     if tuple(item.task for item in work.candidates) != plan.tasks:
         raise ValueError('Dask tasks do not match the fixed TSC candidates')
-    if plan.total_timeout_seconds is None or (plan.candidate_timeout_seconds is not None
-                                              and plan.total_timeout_seconds > plan.candidate_timeout_seconds):
+    if plan.candidate_timeout_seconds is not None and (
+            plan.total_timeout_seconds is None or plan.total_timeout_seconds > plan.candidate_timeout_seconds):
         raise ValueError('Shared work requires a packet deadline no longer than the candidate deadline')
     deterministic = mode is TscDaskMode.SHARED_CUDA_DETERMINISTIC
     if mode is not None and (not deterministic or experimental_cuda_split):
@@ -231,19 +277,52 @@ def execute_tsc_work(plan, work, *, session, accelerator, on_stage=None, on_atte
             raise ValueError('Shared deterministic CUDA requires a CUDA device')
     if any(unit.neural for unit in work.work) and not deterministic and experimental_cuda_split is not True:
         raise ValueError('CUDA fold splitting requires an explicit shared CUDA mode')
-    payloads = tuple((unit.task, unit) for unit in work.work)
+    if on_reuse is not None and not callable(on_reuse):
+        raise TypeError('Reuse observer must be callable')
+    started = monotonic()
+    units, cached, results, reuse = _partition_reuse(work.work, cache)
+    if on_reuse is not None:
+        on_reuse(reuse)
+    if timings is not None:
+        units = timings.order(units)
+    payloads = tuple((unit.task, unit) for unit in units)
     derived = replace(plan, tasks=tuple(task for task, _ in payloads))
     reserve = accelerator.stage_mib
     fit = partial(_neural, reserve=reserve, deterministic_cuda=deterministic)
     chains = tuple((EvaluationStage('prepare', _prepare),
                     EvaluationStage('neural', fit, reserve)) if unit.neural
-                   else (EvaluationStage('classical', _classical),) for unit in work.work)
-    started = monotonic()
+                   else (EvaluationStage('classical', _classical),) for unit in units)
     receive, published = (None, {}) if on_success is None else _success_observer(
         work.candidates, on_success, started)
-    rows = execute_dask_plan(derived, payloads, _classical, session=session, on_stage=on_stage,
-                             on_attempt=on_attempt, on_success=receive, stages=DaskStages(chains, accelerator.budget))
+    if receive is not None:
+        for row in results.values():
+            receive(row)
+
+    def complete(row):
+        entry = cached.get(row.candidate_id)
+        if entry is not None and row.status is ExecutionStatus.SUCCEEDED:
+            row = replace(row, value=entry.restore(row.value.items, cache))
+        results[row.candidate_id] = row
+        if receive is not None and row.status is ExecutionStatus.SUCCEEDED:
+            receive(row)
+
+    durations = defaultdict(float)
+
+    def observe(event):
+        if timings is not None and event.status is ExecutionStatus.SUCCEEDED:
+            durations[event.candidate_id] += event.execution_seconds
+        if on_stage is not None:
+            on_stage(event)
+
+    if units:
+        rows = execute_dask_plan(derived, payloads, _classical, session=session, on_stage=observe,
+                                 on_attempt=on_attempt, on_success=complete,
+                                 stages=DaskStages(chains, accelerator.budget))
+        for unit, row in zip(units, rows, strict=True):
+            if row.candidate_id not in results or row.status is not ExecutionStatus.SUCCEEDED:
+                complete(row)
+            if timings is not None and row.status is ExecutionStatus.SUCCEEDED:
+                timings.observe(unit, durations[row.candidate_id])
     elapsed = monotonic() - started
-    results = {row.candidate_id: row for row in rows}
     return tuple(published[candidate.task.candidate_id] if candidate.task.candidate_id in published
                  else _assemble(candidate, results, elapsed) for candidate in work.candidates)
