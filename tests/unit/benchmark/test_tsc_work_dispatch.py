@@ -1,0 +1,247 @@
+from contextlib import nullcontext
+from dataclasses import replace
+
+import numpy as np
+import pytest
+
+from benchmark.industrial.experiments.supervised_pilot import tsc_v3_search, tsc_work_dispatch
+from benchmark.industrial.experiments.supervised_pilot.dag import DagNode, SupervisedDag
+from benchmark.industrial.experiments.supervised_pilot.data import Panel
+from benchmark.industrial.experiments.supervised_pilot.runtime import ValidationFold
+from benchmark.industrial.experiments.supervised_pilot.space import Branch
+from benchmark.industrial.experiments.supervised_pilot.staged import PilotAccelerator, _deterministic_cuda_scope
+from benchmark.industrial.experiments.supervised_pilot.training import _training_numerics
+from benchmark.industrial.experiments.supervised_pilot.tsc_runtime_v3 import TscJob, evaluate_tsc
+from benchmark.industrial.experiments.supervised_pilot.tsc_space_v3 import TscGraph, _component_key
+from benchmark.industrial.experiments.supervised_pilot.tsc_tuning import NodeOverride, TscRecipe
+from benchmark.industrial.experiments.supervised_pilot.tsc_v3_admission import GpuAdmission
+from benchmark.industrial.experiments.supervised_pilot.tsc_work_dispatch import (
+    TscDaskMode, _assemble, _classical, execute_tsc_work, plan_tsc_work,
+)
+from fedot_ind.core.optimizer.evaluation.contracts import (
+    EvaluationTask, ExecutionError, ExecutionResult, ExecutionStatus,
+)
+from fedot_ind.core.optimizer.evaluation.dask_config import DaskEvaluationPlan
+from fedot_ind.core.optimizer.evaluation.dask_stages import AcceleratorBudget
+
+
+@pytest.fixture
+def packet():
+    rng = np.random.default_rng(42)
+    labels = np.tile(['up', 'down'], 15)
+    panel = Panel('Planning', np.arange(30), rng.normal(size=(30, 1, 24)), labels)
+    # Deliberately retain non-sorted score keys.
+    folds = tuple(ValidationFold(panel.take(train), panel.take(score), ()) for train, score in (
+        (tuple(range(20)), tuple(range(29, 19, -1))),
+        (tuple(range(10, 30)), tuple(range(9, -1, -1))),
+    ))
+    dag = SupervisedDag((DagNode('input', 'input'), DagNode('feat', 'recurrence_rqa', ('input',)),
+                         DagNode('rf', 'pilot_rf', ('feat',))), 'rf')
+    linear = Branch(('recurrence_rqa', 'logreg'))
+    jobs = tuple(TscJob(TscGraph.of((dag, linear), name), folds, ('down', 'up'), {}, 'cpu')
+                 for name in ('mean', 'weighted_mean', 'logistic'))
+    return tuple((EvaluationTask(job.graph.key, 42), job) for job in jobs), dag
+
+
+def test_work_shares_nested_and_outer_components_but_preserves_output_order(packet):
+    payloads, _ = packet
+    plan = plan_tsc_work(payloads)
+    assert plan.component_requests == 28
+    assert plan.unique_components == len(plan.work) == 12
+    first, second, third = plan.candidates
+    for simple, weighted, logistic in zip(first.groups, second.groups, third.groups, strict=True):
+        assert simple.references[0] == weighted.references[-1]
+        assert weighted.references == logistic.references
+        assert len({ref.work_id for row in weighted.references for ref in row}) == 6
+    results = {unit.task.candidate_id: ExecutionResult(
+        unit.task.candidate_id, ExecutionStatus.SUCCEEDED, 0., _classical((unit.task, unit)))
+        for unit in plan.work}
+    for row in plan.candidates:
+        expected = evaluate_tsc(row.task, row.job)
+        actual = _assemble(row, results, 0.).value
+        assert actual['loss'] == expected['loss']
+        assert actual['folds'] == expected['folds']
+
+
+def test_work_does_not_share_changed_settings_or_a_different_seed(packet):
+    payloads, part = packet
+    task, job = payloads[2]
+    changed = NodeOverride.of(_component_key(part), 2, 'pilot_rf', n_estimators=32)
+    new = replace(job, recipe=TscRecipe(job.graph.key, (changed,)))
+    planned = plan_tsc_work((*payloads[:2], (task, new)))
+    assert planned.unique_components == 18
+    with pytest.raises(ValueError, match='same folds, seed'):
+        plan_tsc_work((*payloads[:2], (replace(task, seed=123), new)))
+    with pytest.raises(ValueError, match='same folds, seed'):
+        plan_tsc_work((*payloads[:2], (task, replace(new, folds=tuple(list(job.folds))))))
+
+
+def test_failure_of_a_shared_unit_prevents_publishing_dependents(packet):
+    plan = plan_tsc_work(packet[0])
+    ref = plan.candidates[0].groups[0].references[0][0]
+    for candidate in plan.candidates:
+        others = {ref.work_id: ExecutionResult(ref.work_id, ExecutionStatus.TIMED_OUT, 0.,
+                                                error=ExecutionError('Timeout', 'injected'))}
+        # Successful values must never be scored if any dependency failed.
+        for group in candidate.groups:
+            for row in group.references:
+                for item in row:
+                    others.setdefault(item.work_id, ExecutionResult(item.work_id, ExecutionStatus.SUCCEEDED, 0.))
+        result = _assemble(candidate, others, 1.)
+        assert result.candidate_id == candidate.task.candidate_id
+        assert result.status is ExecutionStatus.TIMED_OUT
+        assert result.value is None
+
+
+def test_neural_split_is_not_enabled_by_the_classical_work_executor(packet):
+    payloads, part = packet
+    _, original = payloads[0]
+    graph = TscGraph.of((part, Branch(('tsc_resnet',))))
+    job = replace(original, graph=graph, device='cuda:0')
+    task = EvaluationTask(graph.key, 42)
+    work = plan_tsc_work(((task, job),))
+    assert sum(unit.neural for unit in work.work) == len(job.folds)
+    with pytest.raises(ValueError, match='requires an explicit shared CUDA mode'):
+        execute_tsc_work(DaskEvaluationPlan((task,), total_timeout_seconds=10), work,
+                         session=None, accelerator=None)
+
+
+@pytest.mark.parametrize(('workers', 'slots', 'memory'), [(1, 2, 200), (2, 1, 200), (2, 2, 199)])
+def test_shared_cuda_requires_a_joint_two_slot_budget(packet, workers, slots, memory):
+    task, job = packet[0][0]
+    work = plan_tsc_work(((task, replace(job, device='cuda:0')),))
+    plan = DaskEvaluationPlan((task,), max_workers=workers, total_timeout_seconds=10)
+    with pytest.raises(ValueError, match='two GPU slots'):
+        execute_tsc_work(plan, work, session=None, accelerator=PilotAccelerator(AcceleratorBudget(slots, memory), 100),
+                         mode=TscDaskMode.SHARED_CUDA_DETERMINISTIC)
+
+
+def test_shared_cuda_marks_neural_stages_as_deterministic(monkeypatch, packet):
+    (task, job), *_ = packet[0]
+    graph = TscGraph.of((Branch(('tsc_resnet',)),))
+    task, job = replace(task, candidate_id=graph.key), replace(job, device='cuda:0', graph=graph)
+    work = plan_tsc_work(((task, job),))
+    plan = DaskEvaluationPlan((task,), max_workers=2, total_timeout_seconds=10)
+    accelerator = PilotAccelerator(AcceleratorBudget(2, 200), 100)
+
+    def fake_execute(inner, payloads, _evaluate, *, stages, **kwargs):
+        assert len(stages.chains) == len(job.folds)
+        assert stages.accelerator == accelerator.budget
+        for chain in stages.chains:
+            prepare, neural = chain
+            assert prepare.accelerator_mib == 0
+            assert neural.accelerator_mib == 100
+            assert neural.evaluate.keywords == {'reserve': 100, 'deterministic_cuda': True}
+        return tuple(ExecutionResult(item.candidate_id, ExecutionStatus.TIMED_OUT, 0.,
+                                     error=ExecutionError('Timeout', 'injected')) for item in inner.tasks)
+
+    monkeypatch.setattr(tsc_work_dispatch, 'execute_dask_plan', fake_execute)
+    (result,) = execute_tsc_work(plan, work, session=None, accelerator=accelerator,
+                                 mode=TscDaskMode.SHARED_CUDA_DETERMINISTIC)
+    assert result.candidate_id == graph.key
+    assert result.status is ExecutionStatus.TIMED_OUT
+
+
+def test_callbacks_publish_complete_candidates_before_unrelated_work(monkeypatch, packet):
+    work = plan_tsc_work(packet[0])
+    plan = DaskEvaluationPlan(tuple(row.task for row in work.candidates), total_timeout_seconds=10)
+    published = []
+
+    def fake_execute(inner, payloads, evaluate, *, on_success, **kwargs):
+        first_deps = {ref.work_id for group in work.candidates[0].groups
+                      for refs in group.references for ref in refs}
+        pending = []
+        for task, unit in sorted(payloads, key=lambda row: row[0].candidate_id not in first_deps):
+            if task.candidate_id not in first_deps:
+                assert len(published) == 1
+                assert published[0].candidate_id == plan.tasks[0].candidate_id
+                assert published[0].status is ExecutionStatus.SUCCEEDED
+            result = (ExecutionResult(task.candidate_id, ExecutionStatus.SUCCEEDED, 0., evaluate((task, unit)))
+                      if task.candidate_id in first_deps else
+                      ExecutionResult(task.candidate_id, ExecutionStatus.TIMED_OUT, 0.,
+                                      error=ExecutionError('Timeout', 'injected')))
+            if result.status is ExecutionStatus.SUCCEEDED:
+                on_success(result)
+            pending.append(result)
+        return pending
+
+    monkeypatch.setattr(tsc_work_dispatch, 'execute_dask_plan', fake_execute)
+    outcomes = execute_tsc_work(plan, work, session=None, accelerator=PilotAccelerator(AcceleratorBudget(2, 200), 100),
+                                on_success=published.append)
+    assert outcomes[0] is published[0]
+    assert all(row.status is ExecutionStatus.TIMED_OUT for row in outcomes[1:])
+
+
+@pytest.mark.parametrize('shared', [False, True])
+def test_search_uses_opt_in_mode_and_binds_its_checkpoint(monkeypatch, tmp_path, packet, shared):
+    task, job = packet[0][0]
+    config = GpuAdmission('cuda:0', 3, 2, 200, 100, 900, 1200)
+    mode = TscDaskMode.SHARED_CUDA_DETERMINISTIC
+    panel = job.folds[0].fit
+    monkeypatch.setattr(tsc_v3_search, 'read_development', lambda *_: (
+        panel, {'classes': job.classes, 'train_sha256': 'train-digest'}))
+    monkeypatch.setattr(tsc_v3_search, '_folds', lambda *_: job.folds)
+    monkeypatch.setattr(tsc_v3_search, 'runtime_revision', lambda: 'runtime-digest')
+    monkeypatch.setattr(tsc_v3_search, 'DaskEvaluationSession', lambda *_: nullcontext('mock-session'))
+
+    def fake_search(space, output, journal, *, seed, binding, batch, budget):
+        assert binding.get('dask_mode') == (mode.value if shared else None)
+        assert seed == 42 and budget == 30
+        return batch((job.graph,), lambda row: None)
+
+    def candidate_executor(plan, jobs, *, session, **kwargs):
+        assert not shared and session == 'mock-session'
+        assert plan.tasks == (task,)
+        assert plan.candidate_timeout_seconds == 900 < plan.total_timeout_seconds <= 1200
+        return 'candidate'
+
+    def shared_executor(plan, work, *, session, **kwargs):
+        assert shared and session == 'mock-session'
+        assert plan.tasks == (task,)
+        assert plan.candidate_timeout_seconds == plan.total_timeout_seconds == 900
+        assert work.candidates[0].task == task
+        assert kwargs['mode'] is mode
+        return mode.value
+
+    monkeypatch.setattr(tsc_v3_search, 'run_search', fake_search)
+    monkeypatch.setattr(tsc_v3_search, 'execute_pilot_stages', candidate_executor)
+    monkeypatch.setattr(tsc_v3_search, 'execute_tsc_work', shared_executor)
+    options = dict(dask_mode=mode) if shared else {}
+    result = tsc_v3_search.run_on_development(tmp_path, 'receipt', tmp_path, config, 42, 30, **options)
+    assert result == (mode.value if shared else 'candidate')
+
+
+@pytest.mark.parametrize('failed', [False, True])
+def test_cuda_scope_restores_settings_and_separates_cache_identity(monkeypatch, failed):
+    import torch
+
+    cudnn = torch.backends.cudnn
+    monkeypatch.setattr(cudnn, 'is_available', lambda: True)
+    monkeypatch.setattr(cudnn, 'enabled', True)
+    monkeypatch.setattr(cudnn, 'deterministic', False)
+    monkeypatch.setattr(cudnn, 'allow_tf32', True)
+    prior = torch.get_float32_matmul_precision()
+    try:
+        torch.set_float32_matmul_precision('high')
+        device = torch.device('cuda:0')
+        fingerprint = _training_numerics(device)
+
+        def run():
+            with _deterministic_cuda_scope():
+                assert cudnn.deterministic and not cudnn.allow_tf32
+                assert torch.get_float32_matmul_precision() == 'highest'
+                assert _training_numerics(device) != fingerprint
+                assert _training_numerics(torch.device('cpu')) == ()
+                if failed:
+                    raise ArithmeticError('training failed')
+
+        if failed:
+            with pytest.raises(ArithmeticError, match='training failed'):
+                run()
+        else:
+            run()
+        assert not cudnn.deterministic and cudnn.allow_tf32
+        assert torch.get_float32_matmul_precision() == 'high'
+        assert _training_numerics(device) == fingerprint
+    finally:
+        torch.set_float32_matmul_precision(prior)

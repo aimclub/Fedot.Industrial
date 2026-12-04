@@ -1,0 +1,249 @@
+"""Opt-in generation planning with shared components on fixed TSC folds."""
+
+from collections import defaultdict
+from dataclasses import dataclass, replace
+from enum import Enum
+from functools import partial
+from time import monotonic
+
+from fedot_ind.core.optimizer.evaluation.contracts import EvaluationTask, ExecutionResult, ExecutionStatus
+from fedot_ind.core.optimizer.evaluation.dask_executor import execute_dask_plan
+from fedot_ind.core.optimizer.evaluation.dask_stages import DaskStages, EvaluationStage
+
+from .dag import SupervisedDag
+from .dag_runtime import evaluate_shared_dags
+from .data import canonical_bytes
+from .runtime import ValidationFold, _evaluation_value, _manifest, fold_groups, score_group
+from .space import LEARNED_FUSIONS, NEURAL, Branch
+from .staged import PreparedCandidate, _prepare_head, fit_heads
+from .training import LabelCodec
+from .tsc_runtime_v3 import TscJob, _dag_prediction, linear_output, validate_job
+from .tsc_space_v3 import _component_key
+
+
+class TscDaskMode(str, Enum):
+    CANDIDATE = 'candidate'
+    SHARED_CUDA_DETERMINISTIC = 'shared-cuda-deterministic'
+
+
+def validate_shared_cuda(*, workers, accelerator):
+    if (workers < 2 or accelerator.budget.slots != 2
+            or 2 * accelerator.stage_mib > accelerator.budget.memory_mib):
+        raise ValueError('Shared deterministic CUDA requires two GPU slots, two workers and memory for both stages')
+
+
+@dataclass(frozen=True)
+class ComponentRef:
+    work_id: str
+    index: int
+
+
+@dataclass(frozen=True)
+class _Member:
+    part: Branch | SupervisedDag
+    job: TscJob
+
+
+@dataclass(frozen=True)
+class _Work:
+    task: EvaluationTask
+    fold: ValidationFold
+    members: tuple[_Member, ...]
+
+    @property
+    def neural(self):
+        part = self.members[0].part
+        return isinstance(part, Branch) and part.head in NEURAL
+
+    @property
+    def priority(self):
+        # A coarse ordering only. It never changes evaluation or the budget.
+        part = self.members[0].part
+        cost = (100 if self.neural else 80 if isinstance(part, Branch) and
+                'quantile_extractor_torch' in part.operations else 1 + len(self.members))
+        return cost * len(self.fold.fit.rows)
+
+
+@dataclass(frozen=True)
+class _ScoreGroup:
+    folds: tuple[ValidationFold, ...]
+    references: tuple[tuple[ComponentRef, ...], ...]
+
+
+@dataclass(frozen=True)
+class _Candidate:
+    task: EvaluationTask
+    job: TscJob
+    groups: tuple[_ScoreGroup, ...]
+
+
+@dataclass(frozen=True)
+class TscWorkPlan:
+    work: tuple[_Work, ...]
+    candidates: tuple[_Candidate, ...]
+
+    @property
+    def component_requests(self):
+        return sum(len(refs) for row in self.candidates for group in row.groups for refs in group.references)
+
+    @property
+    def unique_components(self):
+        return sum(len(unit.members) for unit in self.work)
+
+
+def plan_tsc_work(payloads):
+    """Share only a single immutable set of TRAIN folds, seed and base recipes."""
+    if not payloads:
+        raise ValueError('A TSC work plan requires fixed candidates')
+    first_task, first = payloads[0]
+    if first_task.seed is None:
+        raise ValueError('A TSC work plan requires a fixed seed')
+    for task, job in payloads:
+        if not isinstance(job, TscJob):
+            raise ValueError('Only TSC v3 jobs can share this work plan')
+        validate_job(job)
+        if (job.folds is not first.folds or job.classes != first.classes or job.device != first.device
+                or job.recipes != first.recipes or task.seed != first_task.seed):
+            raise ValueError('A TSC work plan requires the same folds, seed, device, classes and base recipes')
+
+    split_groups, work, candidates = {}, {}, []
+
+    def request(job, part, address, fold):
+        identity = _component_key(part), canonical_bytes(job.settings(part))
+        key = (address, 'dag') if isinstance(part, SupervisedDag) else (address, identity)
+        if key not in work:
+            task = replace(first_task, candidate_id=f'component-{len(work):04d}')
+            work[key] = (task, fold, {})
+        task, _, members = work[key]
+        if identity not in members:
+            members[identity] = (len(members), _Member(part, job))
+        return ComponentRef(task.candidate_id, members[identity][0])
+
+    for task, job in payloads:
+        learned = job.fusion in LEARNED_FUSIONS
+        if learned not in split_groups:
+            split_groups[learned] = fold_groups(job, task.seed)
+        component_job = replace(job, folds=())
+        groups = []
+        for outer, folds in enumerate(split_groups[learned]):
+            references = tuple(tuple(request(component_job, part, (outer, index - len(folds)), fold)
+                                     for part in job.branches) for index, fold in enumerate(folds))
+            groups.append(_ScoreGroup(folds, references))
+        candidates.append(_Candidate(task, job, tuple(groups)))
+    units = (_Work(task, fold, tuple(member for _, member in members.values()))
+             for task, fold, members in work.values())
+    return TscWorkPlan(tuple(sorted(units, key=lambda unit: (-unit.priority, unit.task.candidate_id))),
+                       tuple(candidates))
+
+
+@dataclass(frozen=True)
+class _Outputs:
+    items: tuple
+    peak_reserved_mib: float | None = None
+
+
+def _classical(payload):
+    from fedot.extensions import extension_scope
+    from fedot_ind.integration.fedot.extensions import industrial_extension_scope
+
+    task, unit = payload
+    first = unit.members[0]
+    codec = LabelCodec(first.job.classes)
+    with industrial_extension_scope(), extension_scope(_manifest()):
+        if isinstance(first.part, Branch):
+            return _Outputs((linear_output(first.part, first.job, unit.fold, codec, task.seed),))
+        predictions, _ = evaluate_shared_dags(
+            tuple(member.part for member in unit.members), unit.fold, first.job.classes, task.seed,
+            settings=tuple(member.job.settings(member.part) for member in unit.members),
+        )
+    return _Outputs(tuple(_dag_prediction(prediction, unit.fold, codec) for prediction in predictions))
+
+
+def _prepare(payload):
+    task, unit = payload
+    member, = unit.members
+    head = _prepare_head(member.part, unit.fold, LabelCodec(member.job.classes), member.job, task.seed)
+    return PreparedCandidate(False, (((head,),),), member.job.device)
+
+
+def _neural(prepared, *, reserve, deterministic_cuda):
+    receipt = fit_heads(prepared, reservation_mib=reserve, deterministic_cuda=deterministic_cuda)
+    return _Outputs(receipt.folds[0][0], receipt.peak_reserved_mib)
+
+
+def _dependencies(candidate):
+    return tuple(dict.fromkeys(ref.work_id for group in candidate.groups for row in group.references for ref in row))
+
+
+def _assemble(candidate, results, elapsed):
+    required = _dependencies(candidate)
+    for item in required:
+        result = results[item]
+        if result.status is not ExecutionStatus.SUCCEEDED:
+            return replace(result, candidate_id=candidate.task.candidate_id, duration_seconds=elapsed)
+    codec = LabelCodec(candidate.job.classes)
+    scores = []
+    for group in candidate.groups:
+        predictions = tuple(tuple(results[ref.work_id].value.items[ref.index] for ref in row)
+                            for row in group.references)
+        scores.append(score_group(candidate.job, codec, group.folds, predictions))
+    peaks = (results[item].value.peak_reserved_mib for item in required)
+    value = _evaluation_value(scores, regression=False)
+    value['peak_reserved_mib'] = max((peak for peak in peaks if peak is not None), default=None)
+    return ExecutionResult(candidate.task.candidate_id, ExecutionStatus.SUCCEEDED, elapsed, value)
+
+
+def _success_observer(candidates, publish, started):
+    finished, available, awaiting = {}, {}, {}
+    by_work = defaultdict(list)
+    for candidate in candidates:
+        key = candidate.task.candidate_id
+        awaiting[key] = set(_dependencies(candidate))
+        for item in awaiting[key]:
+            by_work[item].append(candidate)
+
+    def receive(row):
+        available[row.candidate_id] = row
+        for candidate in by_work[row.candidate_id]:
+            key = candidate.task.candidate_id
+            awaiting[key].discard(row.candidate_id)
+            if not awaiting[key] and key not in finished:
+                finished[key] = _assemble(candidate, available, monotonic() - started)
+                publish(finished[key])
+
+    return receive, finished
+
+
+def execute_tsc_work(plan, work, *, session, accelerator, on_stage=None, on_attempt=None, on_success=None,
+                     mode=None, experimental_cuda_split=False):
+    """Run a bounded packet; CUDA work requires an explicit execution policy."""
+    if tuple(item.task for item in work.candidates) != plan.tasks:
+        raise ValueError('Dask tasks do not match the fixed TSC candidates')
+    if plan.total_timeout_seconds is None or (plan.candidate_timeout_seconds is not None
+                                              and plan.total_timeout_seconds > plan.candidate_timeout_seconds):
+        raise ValueError('Shared work requires a packet deadline no longer than the candidate deadline')
+    deterministic = mode is TscDaskMode.SHARED_CUDA_DETERMINISTIC
+    if mode is not None and (not deterministic or experimental_cuda_split):
+        raise ValueError('Invalid policy for shared TSC work')
+    if deterministic:
+        validate_shared_cuda(workers=plan.max_workers, accelerator=accelerator)
+        if any(candidate.job.device == 'cpu' for candidate in work.candidates):
+            raise ValueError('Shared deterministic CUDA requires a CUDA device')
+    if any(unit.neural for unit in work.work) and not deterministic and experimental_cuda_split is not True:
+        raise ValueError('CUDA fold splitting requires an explicit shared CUDA mode')
+    payloads = tuple((unit.task, unit) for unit in work.work)
+    derived = replace(plan, tasks=tuple(task for task, _ in payloads))
+    reserve = accelerator.stage_mib
+    fit = partial(_neural, reserve=reserve, deterministic_cuda=deterministic)
+    chains = tuple((EvaluationStage('prepare', _prepare),
+                    EvaluationStage('neural', fit, reserve)) if unit.neural
+                   else (EvaluationStage('classical', _classical),) for unit in work.work)
+    started = monotonic()
+    receive, published = (None, {}) if on_success is None else _success_observer(
+        work.candidates, on_success, started)
+    rows = execute_dask_plan(derived, payloads, _classical, session=session, on_stage=on_stage,
+                             on_attempt=on_attempt, on_success=receive, stages=DaskStages(chains, accelerator.budget))
+    elapsed = monotonic() - started
+    results = {row.candidate_id: row for row in rows}
+    return tuple(published[candidate.task.candidate_id] if candidate.task.candidate_id in published
+                 else _assemble(candidate, results, elapsed) for candidate in work.candidates)

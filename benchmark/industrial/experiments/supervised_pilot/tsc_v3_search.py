@@ -25,6 +25,7 @@ from .training import TrainingHyperparameters, training_policy
 from .tsc_runtime_v3 import TscJob
 from .tsc_space_v3 import ELITES, EVOLUTION_GENERATIONS, POPULATION, VERSION, TscMutation, TscSpace, propose
 from .tsc_v3_admission import GpuAdmission
+from .tsc_work_dispatch import TscDaskMode, execute_tsc_work, plan_tsc_work, validate_shared_cuda
 
 
 def _loss(result):
@@ -150,7 +151,13 @@ def run_search(space, output, journal, *, seed, binding, batch, budget=EVOLUTION
         return read_record(terminal)
 
 
-def run_on_development(development, receipt, output, config, seed, generations):
+def run_on_development(development, receipt, output, config, seed, generations, *, dask_mode=TscDaskMode.CANDIDATE):
+    if not isinstance(dask_mode, TscDaskMode):
+        raise ValueError('Expected an explicit TSC Dask mode')
+    shared = dask_mode is TscDaskMode.SHARED_CUDA_DETERMINISTIC
+    accelerator = PilotAccelerator(AcceleratorBudget(config.slots, config.memory_mib), config.stage_mib)
+    if shared:
+        validate_shared_cuda(workers=config.workers, accelerator=accelerator)
     panel, metadata = read_development(development, receipt)
     folds, classes = _folds(panel, metadata), tuple(metadata['classes'])
 
@@ -165,9 +172,10 @@ def run_on_development(development, receipt, output, config, seed, generations):
     binding = dict(dataset=panel.dataset, development_sha256=receipt, train_sha256=metadata['train_sha256'],
                    classes=classes, recipes={name: asdict(item) for name, item in recipes.items()},
                    accelerator=asdict(config))
+    if shared:
+        binding['dask_mode'] = dask_mode.value
     revision = runtime_revision()
     deadline = monotonic() + config.total_seconds
-    accelerator = PilotAccelerator(AcceleratorBudget(config.slots, config.memory_mib), config.stage_mib)
     with ExitStack() as resources:
         session = None
 
@@ -181,18 +189,22 @@ def run_on_development(development, receipt, output, config, seed, generations):
                 return tuple(ExecutionResult(task.candidate_id, ExecutionStatus.TIMED_OUT, 0.,
                                              error=ExecutionError('AttemptExpired', 'Search attempt budget elapsed'))
                              for task in tasks)
-            plan = DaskEvaluationPlan(tasks, max_workers=config.workers,
-                                      candidate_timeout_seconds=config.candidate_seconds, total_timeout_seconds=remaining)
+            packet_seconds = min(remaining, config.candidate_seconds) if shared else remaining
+            plan = DaskEvaluationPlan(tasks, max_workers=config.workers, total_timeout_seconds=packet_seconds,
+                                      candidate_timeout_seconds=config.candidate_seconds)
             jobs = tuple((task, TscJob(graph, folds, classes, recipes, config.device))
                          for task, graph in zip(tasks, graphs, strict=True))
             if session is None:
                 session = resources.enter_context(DaskEvaluationSession(config.workers, DaskExecutionConfig()))
             events = output / 'dask-events.jsonl'
-            return execute_pilot_stages(
-                plan, jobs, session=session, accelerator=accelerator, on_success=persist,
+            observers = dict(on_success=persist,
                 on_attempt=lambda item: _append_event(events, 'attempt', item),
                 on_stage=lambda item: _append_event(events, 'stage', item),
             )
+            if shared:
+                return execute_tsc_work(plan, plan_tsc_work(jobs), session=session, accelerator=accelerator,
+                                        mode=dask_mode, **observers)
+            return execute_pilot_stages(plan, jobs, session=session, accelerator=accelerator, **observers)
 
         return run_search(space, output, SearchJournal(output / 'checkpoint', revision), seed=seed, binding=binding,
                           batch=batch, budget=generations)
@@ -206,12 +218,14 @@ def main(argv=None):
     parser.add_argument('--seed', type=int, required=True)
     parser.add_argument('--device', default='cuda:0')
     parser.add_argument('--generations', type=int, default=EVOLUTION_GENERATIONS)
+    parser.add_argument('--dask-mode', choices=tuple(mode.value for mode in TscDaskMode),
+                        default=TscDaskMode.CANDIDATE.value)
     for name in ('workers', 'slots', 'memory-mib', 'stage-mib', 'candidate-seconds', 'total-seconds'):
         parser.add_argument(f'--{name}', required=True, type=int)
     args = parser.parse_args(argv)
     config = GpuAdmission(**{name: getattr(args, name) for name in GpuAdmission.__dataclass_fields__})
     result = run_on_development(args.development, args.development_sha256, args.output, config,
-                                args.seed, args.generations)
+                                args.seed, args.generations, dask_mode=TscDaskMode(args.dask_mode))
     return 0 if result['status'] == 'complete' else 1
 
 
