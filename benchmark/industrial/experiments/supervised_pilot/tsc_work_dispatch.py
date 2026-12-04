@@ -9,6 +9,7 @@ from time import monotonic
 from fedot_ind.core.optimizer.evaluation.contracts import EvaluationTask, ExecutionResult, ExecutionStatus
 from fedot_ind.core.optimizer.evaluation.dask_executor import execute_dask_plan
 from fedot_ind.core.optimizer.evaluation.dask_stages import DaskStages, EvaluationStage
+from fedot_ind.core.optimizer.evaluation.executors import _invoke
 
 from .dag import SupervisedDag
 from .dag_runtime import evaluate_shared_dags
@@ -17,6 +18,8 @@ from .runtime import ValidationFold, _evaluation_value, _manifest, fold_groups, 
 from .space import LEARNED_FUSIONS, NEURAL, Branch
 from .staged import PreparedCandidate, _prepare_head, fit_heads
 from .training import LabelCodec
+from .tsc_cpu_packing import CpuBatch, dispatch_counts, pack_cpu_work
+from .tsc_feature_prefix import fit_prefix, fit_prefix_head, quantile_prefix
 from .tsc_runtime_v3 import TscJob, _dag_prediction, linear_output, validate_job
 from .tsc_space_v3 import _component_key
 from .tsc_work_cache import ReuseCounts, fold_key, work_key
@@ -143,7 +146,7 @@ class _Outputs:
     peak_reserved_mib: float | None = None
 
 
-def _classical(payload):
+def _classical(payload, *, prefix_store=None):
     from fedot.extensions import extension_scope
     from fedot_ind.integration.fedot.extensions import industrial_extension_scope
 
@@ -152,12 +155,34 @@ def _classical(payload):
     codec = LabelCodec(first.job.classes)
     with industrial_extension_scope(), extension_scope(_manifest()):
         if isinstance(first.part, Branch):
+            prefix = None if prefix_store is None else quantile_prefix(first.part, first.job)
+            if prefix is not None:
+                if prefix not in prefix_store:
+                    prefix_store[prefix] = fit_prefix(first, unit.fold, codec, task.seed)
+                return _Outputs((fit_prefix_head(first, unit.fold, codec, task.seed, prefix_store[prefix]),))
             return _Outputs((linear_output(first.part, first.job, unit.fold, codec, task.seed),))
         predictions, _ = evaluate_shared_dags(
             tuple(member.part for member in unit.members), unit.fold, first.job.classes, task.seed,
             settings=tuple(member.job.settings(member.part) for member in unit.members),
         )
     return _Outputs(tuple(_dag_prediction(prediction, unit.fold, codec) for prediction in predictions))
+
+
+def _classical_batch(payload):
+    _, batch = payload
+    evaluate = partial(_classical, prefix_store={}) if batch.shared_prefix else _classical
+    return tuple(_invoke(unit.task, (unit.task, unit), evaluate) for unit in batch.units)
+
+
+def _expand_receipt(item, receipt):
+    if not isinstance(item, CpuBatch):
+        return (receipt,)
+    keys = tuple(unit.task.candidate_id for unit in item.units)
+    if receipt.status is not ExecutionStatus.SUCCEEDED:
+        return tuple(replace(receipt, candidate_id=key) for key in keys)
+    if tuple(result.candidate_id for result in receipt.value) != keys:
+        raise ValueError('Returned CPU batch does not match the admitted logical tasks')
+    return receipt.value
 
 
 def _prepare(payload):
@@ -261,7 +286,8 @@ def _partition_reuse(units, cache):
 
 
 def execute_tsc_work(plan, work, *, session, accelerator, on_stage=None, on_attempt=None, on_success=None,
-                     mode=None, experimental_cuda_split=False, cache=None, timings=None, on_reuse=None):
+                     mode=None, experimental_cuda_split=False, cache=None, timings=None, on_reuse=None,
+                     optimize_cpu=False, on_dispatch=None):
     """Run one generation packet without sharing predictions across distinct TRAIN splits."""
     if tuple(item.task for item in work.candidates) != plan.tasks:
         raise ValueError('Dask tasks do not match the fixed TSC candidates')
@@ -279,19 +305,24 @@ def execute_tsc_work(plan, work, *, session, accelerator, on_stage=None, on_atte
         raise ValueError('CUDA fold splitting requires an explicit shared CUDA mode')
     if on_reuse is not None and not callable(on_reuse):
         raise TypeError('Reuse observer must be callable')
+    if on_dispatch is not None and not callable(on_dispatch):
+        raise TypeError('Dispatch observer must be callable')
     started = monotonic()
     units, cached, results, reuse = _partition_reuse(work.work, cache)
     if on_reuse is not None:
         on_reuse(reuse)
     if timings is not None:
         units = timings.order(units)
-    payloads = tuple((unit.task, unit) for unit in units)
+    scheduled = pack_cpu_work(units, timings, workers=plan.max_workers) if optimize_cpu else units
+    if on_dispatch is not None:
+        on_dispatch(dispatch_counts(units, scheduled))
+    payloads = tuple((item.task, item) for item in scheduled)
     derived = replace(plan, tasks=tuple(task for task, _ in payloads))
     reserve = accelerator.stage_mib
     fit = partial(_neural, reserve=reserve, deterministic_cuda=deterministic)
-    chains = tuple((EvaluationStage('prepare', _prepare),
-                    EvaluationStage('neural', fit, reserve)) if unit.neural
-                   else (EvaluationStage('classical', _classical),) for unit in units)
+    chains = tuple((EvaluationStage('prepare', _prepare), EvaluationStage('neural', fit, reserve)) if item.neural
+                   else (EvaluationStage('classical', _classical_batch if isinstance(item, CpuBatch) else _classical),)
+                   for item in scheduled)
     receive, published = (None, {}) if on_success is None else _success_observer(
         work.candidates, on_success, started)
     if receive is not None:
@@ -307,6 +338,14 @@ def execute_tsc_work(plan, work, *, session, accelerator, on_stage=None, on_atte
             receive(row)
 
     durations = defaultdict(float)
+    observed = set()
+    by_id = {item.task.candidate_id: item for item in scheduled}
+
+    def received(row):
+        item = by_id[row.candidate_id]
+        for result in _expand_receipt(item, row):
+            complete(result)
+        observed.add(row.candidate_id)
 
     def observe(event):
         if timings is not None and event.status is ExecutionStatus.SUCCEEDED:
@@ -314,15 +353,21 @@ def execute_tsc_work(plan, work, *, session, accelerator, on_stage=None, on_atte
         if on_stage is not None:
             on_stage(event)
 
-    if units:
+    if scheduled:
         rows = execute_dask_plan(derived, payloads, _classical, session=session, on_stage=observe,
-                                 on_attempt=on_attempt, on_success=complete,
+                                 on_attempt=on_attempt, on_success=received,
                                  stages=DaskStages(chains, accelerator.budget))
-        for unit, row in zip(units, rows, strict=True):
-            if row.candidate_id not in results or row.status is not ExecutionStatus.SUCCEEDED:
-                complete(row)
+        for row in rows:
+            item = by_id[row.candidate_id]
+            if row.candidate_id not in observed or row.status is not ExecutionStatus.SUCCEEDED:
+                received(row)
             if timings is not None and row.status is ExecutionStatus.SUCCEEDED:
-                timings.observe(unit, durations[row.candidate_id])
+                if not isinstance(item, CpuBatch):
+                    timings.observe(item, durations[row.candidate_id])
+                elif not item.shared_prefix:
+                    for unit, result in zip(item.units, row.value, strict=True):
+                        if result.status is ExecutionStatus.SUCCEEDED:
+                            timings.observe(unit, result.duration_seconds)
     elapsed = monotonic() - started
     return tuple(published[candidate.task.candidate_id] if candidate.task.candidate_id in published
                  else _assemble(candidate, results, elapsed) for candidate in work.candidates)

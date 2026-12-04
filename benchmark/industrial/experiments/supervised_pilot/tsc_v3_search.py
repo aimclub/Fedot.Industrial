@@ -176,6 +176,7 @@ def run_on_development(development, receipt, output, config, seed, generations, 
                    accelerator=asdict(config))
     if shared:
         binding['dask_mode'] = dask_mode.value
+        binding['cpu_plan'] = 'shared-prefix-and-short-batches@1'
     revision = runtime_revision()
     deadline = None if config.total_seconds is None else monotonic() + config.total_seconds
     cache, timings = (TscWorkCache(), TscWorkTimings()) if shared else (None, None)
@@ -208,7 +209,8 @@ def run_on_development(development, receipt, output, config, seed, generations, 
             )
             if shared:
                 return execute_tsc_work(plan, plan_tsc_work(jobs), session=session, accelerator=accelerator,
-                                        mode=dask_mode, cache=cache, timings=timings,
+                                        mode=dask_mode, cache=cache, timings=timings, optimize_cpu=True,
+                                        on_dispatch=lambda item: _append_event(events, 'dispatch', item),
                                         on_reuse=lambda item: _append_event(events, 'reuse', item), **observers)
             return execute_pilot_stages(plan, jobs, session=session, accelerator=accelerator, **observers)
 

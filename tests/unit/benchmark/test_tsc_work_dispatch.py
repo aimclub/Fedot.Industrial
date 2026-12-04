@@ -20,6 +20,7 @@ from benchmark.industrial.experiments.supervised_pilot.tsc_work_dispatch import 
 )
 from benchmark.industrial.experiments.supervised_pilot.tsc_work_cache import ReuseCounts, TscWorkCache, fold_key
 from benchmark.industrial.experiments.supervised_pilot.tsc_work_timings import TscWorkTimings
+from benchmark.industrial.experiments.supervised_pilot.tsc_cpu_packing import CpuBatch, pack_cpu_work
 from fedot_ind.core.optimizer.evaluation.contracts import (
     EvaluationTask, ExecutionError, ExecutionResult, ExecutionStatus,
 )
@@ -262,6 +263,109 @@ def test_historical_stage_cost_can_change_dispatch_order_without_reordering_cand
     assert timings.cost(left) == 12.
     assert timings.order((right, left)) == (left, right)
     assert work.candidates[0].task == packet[0][0][0]
+
+
+def _run_stages_locally(plan, payloads, _evaluate, *, stages, on_success, **kwargs):
+    from fedot_ind.core.optimizer.evaluation.executors import _invoke
+
+    results = [_invoke(task, (task, item), chain[0].evaluate)
+               for (task, item), chain in zip(payloads, stages.chains, strict=True)]
+    for row in results:
+        if row.status is ExecutionStatus.SUCCEEDED:
+            on_success(row)
+    return results
+
+
+@pytest.mark.parametrize('representation', [(), ('fourier_basis',), ('wavelet_basis',)])
+def test_identical_quantile_prefix_runs_once_per_fold_and_preserves_probabilities(
+        monkeypatch, packet, representation):
+    _, basis = packet[0][0]
+    prefix = (*representation, 'quantile_extractor_torch')
+    second = Branch((*prefix, 'logreg'), parameter=1) if representation else Branch((*prefix, 'pilot_rf'))
+    branches = (Branch((*prefix, 'logreg')), second)
+    graph = TscGraph.of(branches, 'mean')
+    job = replace(basis, graph=graph, folds=basis.folds[:1])
+    task = EvaluationTask(graph.key, 42)
+    work = plan_tsc_work(((task, job),))
+    expected = evaluate_tsc(task, job)
+    expected_components = {unit.task.candidate_id: _classical((unit.task, unit)).items[0][0]
+                           for unit in work.work}
+    fitted, evaluated, counts = [], [], []
+    fit_prefix = tsc_work_dispatch.fit_prefix
+    fit_head = tsc_work_dispatch.fit_prefix_head
+
+    def trace(*args):
+        fitted.append(args[1])
+        return fit_prefix(*args)
+
+    def trace_head(member, fold, codec, seed, features):
+        item = fit_head(member, fold, codec, seed, features)
+        evaluated.append(item[0])
+        return item
+
+    monkeypatch.setattr(tsc_work_dispatch, 'fit_prefix', trace)
+    monkeypatch.setattr(tsc_work_dispatch, 'fit_prefix_head', trace_head)
+    monkeypatch.setattr(tsc_work_dispatch, 'execute_dask_plan', _run_stages_locally)
+    accelerator = PilotAccelerator(AcceleratorBudget(2, 200), 100)
+    (result,) = execute_tsc_work(DaskEvaluationPlan((task,)), work, session=None, accelerator=accelerator,
+                                 optimize_cpu=True, on_dispatch=counts.append)
+    assert fitted == [job.folds[0]]
+    for unit, values in zip(work.work, evaluated, strict=True):
+        np.testing.assert_array_equal(values, expected_components[unit.task.candidate_id])
+    assert result.value['folds'] == expected['folds']
+    assert (counts[0].submitted_tasks, counts[0].prefix_batches) == (1, 1)
+
+
+def test_prefix_groups_respect_parameters_and_fold_identity(monkeypatch, packet):
+    _, base = packet[0][0]
+    part = Branch(('quantile_extractor_torch', 'logreg'))
+    other = Branch(('quantile_extractor_torch', 'pilot_rf'))
+    graph = TscGraph.of((part, other))
+    changed = replace(base, graph=graph)
+    task = EvaluationTask(graph.key, 42)
+    with monkeypatch.context() as scoped:
+        scoped.setattr(TscJob, 'settings', lambda job, branch: {0: {'window_size': 3}} if branch == part else {})
+        work = plan_tsc_work(((task, changed),))
+        assert len(work.work) == 4 and pack_cpu_work(work.work, None) == work.work
+
+    work = plan_tsc_work(((task, changed),))
+    packed = pack_cpu_work(work.work, None)
+    assert len(packed) == 2 and all(batch.shared_prefix for batch in packed)
+    assert all(batch.units[0].fold is batch.units[1].fold for batch in packed)
+
+
+def test_measured_short_batch_isolates_failed_logical_task(monkeypatch, packet):
+    _, original = packet[0][0]
+    folds = original.folds[:1]
+    graphs = tuple(TscGraph.of((part,)) for part in original.branches)
+    jobs = tuple((EvaluationTask(graph.key, 42), replace(original, graph=graph, folds=folds))
+                 for graph in graphs)
+    work = plan_tsc_work(jobs)
+    timings = TscWorkTimings()
+    for unit in work.work:
+        timings.observe(unit, .5)
+    packed, = pack_cpu_work(work.work, timings)
+    assert isinstance(packed, CpuBatch) and not packed.shared_prefix
+    assert pack_cpu_work(work.work, timings, workers=2) == work.work
+    failure = packed.units[0].task.candidate_id
+    counts, published = [], []
+
+    def sometimes_fails(payload):
+        if payload[0].candidate_id == failure:
+            raise RuntimeError('localized failure')
+        return _classical(payload)
+
+    monkeypatch.setattr(tsc_work_dispatch, '_classical', sometimes_fails)
+    monkeypatch.setattr(tsc_work_dispatch, 'execute_dask_plan', _run_stages_locally)
+    plan = DaskEvaluationPlan(tuple(task for task, _ in jobs))
+    accelerator = PilotAccelerator(AcceleratorBudget(2, 200), 100)
+    results = execute_tsc_work(plan, work, session=None, accelerator=accelerator, optimize_cpu=True,
+                               timings=timings, on_dispatch=counts.append, on_success=published.append)
+    assert tuple(row.candidate_id for row in results) == tuple(task.candidate_id for task, _ in jobs)
+    failed, = (r for r in results if r.status is ExecutionStatus.FAILED)
+    assert failed.error.message == 'localized failure'
+    assert published == [next(r for r in results if r.status is ExecutionStatus.SUCCEEDED)]
+    assert (counts[0].submitted_tasks, counts[0].short_batches) == (1, 1)
 
 
 @pytest.mark.parametrize('shared', [False, True])

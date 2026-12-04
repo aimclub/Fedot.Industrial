@@ -30,11 +30,13 @@ class TscWorkTimings:
         self._samples.setdefault(_signature(unit), deque(maxlen=5)).append(seconds)
         self._scale.append(seconds / unit.priority)
 
-    def cost(self, unit):
+    def measured_cost(self, unit):
         samples = self._samples.get(_signature(unit))
-        if samples:
-            return median(samples)
-        return unit.priority * (median(self._scale) if self._scale else 1.)
+        return median(samples) if samples else None
+
+    def cost(self, unit):
+        measured = self.measured_cost(unit)
+        return measured if measured is not None else unit.priority * (median(self._scale) if self._scale else 1.)
 
     def order(self, units):
         return tuple(sorted(units, key=lambda unit: (-self.cost(unit), unit.task.candidate_id)))

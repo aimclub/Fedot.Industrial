@@ -268,32 +268,10 @@ def _neural_params(branch, fold, codec, recipe, seed, device, *, representation=
     return params
 
 
-def _branch_predictions(branch, fold, codec, recipes, seed, device, rocket_scope=None, *,
-                        node_settings=None, measure=None):
+def _branch_inputs(fold, codec):
     import torch
     from fedot import create_data
-    from fedot.core.pipelines.pipeline_builder import PipelineBuilder
 
-    node_settings = node_settings or {}
-    if node_settings or branch.operations == CWT_CNN:
-        from .tsc_tuning import scalogram_spec, training_recipe
-
-    if branch.operations == CWT_CNN:
-        from .scalogram import ScalogramClassifier, cwt_inference_inputs
-
-        recipe = training_recipe(recipes[branch.head], node_settings.get(1))
-        representation = node_settings.get(0)
-        params = _neural_params(branch, fold, codec, recipe, seed, device, representation=representation)
-        fit, prepare_score, params['image_shape'] = cwt_inference_inputs(fold, scalogram_spec(representation))
-        model = ScalogramClassifier(branch.head, params)
-        score = prepare_score() if measure is None else None
-        model.fit(params['fit_rows'], fit, codec.encode(fold.fit.target), params)
-        output = (model.predict_proba(score) if measure is None
-                  else measure(lambda: model.predict_proba(prepare_score()), device=device))
-        predictions = _validate_prediction(output, len(fold.score.rows), codec)
-        return predictions, _training_trace(model.trace, device)
-
-    channels, length = fold.fit.features.shape[1:]
     regression = codec is None
     inputs = partial(create_data, task='regression' if regression else 'classification', data_type='ts',
                      use_cache=False)
@@ -301,9 +279,18 @@ def _branch_predictions(branch, fold, codec, recipes, seed, device, rocket_scope
     evaluation = inputs(fold.score.features)
     training = replace(training, idx=torch.as_tensor(fold.fit.rows))
     evaluation = replace(evaluation, idx=torch.as_tensor(fold.score.rows), target=None, state='predict')
+    return training, evaluation
 
+
+def _branch_pipeline(branch, fold, codec, recipes, seed, device, rocket_scope=None, *, node_settings, indexes=None):
+    from fedot.core.pipelines.pipeline_builder import PipelineBuilder
+    from .tsc_tuning import training_recipe
+
+    channels, length = fold.fit.features.shape[1:]
+    regression = codec is None
     builder = PipelineBuilder()
-    for index, operation in enumerate(branch.operations):
+    for index in range(len(branch.operations)) if indexes is None else indexes:
+        operation = branch.operations[index]
         params = None
         overrides = node_settings.get(index, {})
         if operation == 'quantile_extractor_torch':
@@ -324,12 +311,35 @@ def _branch_predictions(branch, fold, codec, recipes, seed, device, rocket_scope
             recipe = training_recipe(recipes[operation], overrides) if overrides else recipes[operation]
             params = _neural_params(branch, fold, codec, recipe, seed, device)
         builder.add_node(operation, params=params)
-    pipeline = build_pilot_pipeline(builder, regression=regression)
+    return build_pilot_pipeline(builder, regression=regression)
+
+
+def _branch_predictions(branch, fold, codec, recipes, seed, device, rocket_scope=None, *,
+                        node_settings=None, measure=None):
+    node_settings = node_settings or {}
+    if branch.operations == CWT_CNN:
+        from .scalogram import ScalogramClassifier, cwt_inference_inputs
+        from .tsc_tuning import scalogram_spec, training_recipe
+
+        recipe = training_recipe(recipes[branch.head], node_settings.get(1))
+        representation = node_settings.get(0)
+        params = _neural_params(branch, fold, codec, recipe, seed, device, representation=representation)
+        fit, prepare_score, params['image_shape'] = cwt_inference_inputs(fold, scalogram_spec(representation))
+        model = ScalogramClassifier(branch.head, params)
+        score = prepare_score() if measure is None else None
+        model.fit(params['fit_rows'], fit, codec.encode(fold.fit.target), params)
+        output = (model.predict_proba(score) if measure is None
+                  else measure(lambda: model.predict_proba(prepare_score()), device=device))
+        predictions = _validate_prediction(output, len(fold.score.rows), codec)
+        return predictions, _training_trace(model.trace, device)
+
+    training, evaluation = _branch_inputs(fold, codec)
+    pipeline = _branch_pipeline(branch, fold, codec, recipes, seed, device, rocket_scope, node_settings=node_settings)
     try:
         pipeline.fit(training)
 
         def predict():
-            return pipeline.predict(evaluation, output_mode='default' if regression else 'full_probs')
+            return pipeline.predict(evaluation, output_mode='default' if codec is None else 'full_probs')
 
         output = (predict() if measure is None else
                   measure(predict, device=device if branch.head in NEURAL else 'cpu'))
