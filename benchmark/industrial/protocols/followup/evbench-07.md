@@ -53,3 +53,13 @@ python -m benchmark.industrial.experiments.supervised_pilot.stage_comparison \
 | --- | --- | --- |
 | [DaskEvaluationSession](https://github.com/aimclub/Fedot.Industrial/blob/3bf144f41ed16917d5441730cdad52d4754a3f13/fedot_ind/core/optimizer/evaluation/dask_executor.py) | Сохраняет сеанс и жизненный цикл задач | Добавить явное выполнение стадий и журнал длительностей |
 | [Исполнение графов пилота](https://github.com/aimclub/Fedot.Industrial/blob/3bf144f41ed16917d5441730cdad52d4754a3f13/benchmark/industrial/experiments/supervised_pilot/execution.py) | Собирает граф кандидата | Разделить разрешённые CPU/GPU стадии без изменения графа |
+
+## Сравнение числа процессов
+
+Исполнитель `stage_capacity` чередует 2 и 3 процесса при двух допусках к одному GPU. Вариант `packet` сравнивает один фиксированный пакет и сверяет прогнозы. Вариант `budget` считает успешные оценки при одинаковом времени; незавершённые попытки сохраняются. В квитанции отдельно записываются время расчёта, полный цикл с запуском и закрытием Dask, пропускная способность, ожидание CPU-стадии и резерв PyTorch по исполнителям. Это не ограничение ресурсов между независимыми координаторами и не доказательство ускорения.
+
+```bash
+python -m benchmark.industrial.experiments.supervised_pilot.stage_capacity \
+  --development PATH --receipt-sha256 HASH --output capacity.json \
+  --packet-repeats 5 --budget-repeats 5 --budget-seconds 90
+```

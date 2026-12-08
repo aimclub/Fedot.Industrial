@@ -16,6 +16,7 @@ spacy>=3.5,<3.6
 torch>=2.6,<2.7
 torchvision>=0.21,<0.22
 fastai==2.7.19
+fastdownload<0.0.9; sys_platform == 'win32'
 giotto-tda==0.6.2
 scikit-tda>=1.1.1,<2
 chardet>=5.2,<6
