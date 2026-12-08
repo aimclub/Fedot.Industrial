@@ -6,6 +6,8 @@ import numpy as np
 import pywt
 from industrial_forecasting.neural.wavelet_attention import WaveletAttentionSpec, cwt_view
 
+from .training import NeuralClassifier
+
 
 @dataclass(frozen=True)
 class ScalogramSpec:
@@ -80,3 +82,24 @@ class ScalogramNormalization:
             raise ValueError('Incompatible CWT planes or frequency grid')
         result = (batch.values - self.mean[None, :, :, None]) / self.scale[None, :, :, None]
         return result.astype(np.float32)
+
+
+def default_cwt():
+    return ScalogramSpec(tuple(np.geomspace(.025, .25, num=12).tolist()))
+
+
+def cwt_inputs(fold, spec):
+    fit, score = scalograms(fold.fit, spec), scalograms(fold.score, spec)
+    if fit.rows != tuple(fold.fit.rows) or score.rows != tuple(fold.score.rows):
+        raise ValueError('The scalogram cannot change object order')
+    validation = set(fold.epoch_validation)
+    normalizer = ScalogramNormalization.fit(fit, tuple(row for row in fit.rows if row not in validation))
+    return normalizer.transform(fit), normalizer.transform(score), fit.values.shape[1:]
+
+
+class ScalogramClassifier(NeuralClassifier):
+    def _features(self, features):
+        x = np.asarray(features, dtype=np.float32)
+        if x.ndim != 4 or x.shape[1:] != tuple(self.params['image_shape']) or not np.isfinite(x).all():
+            raise ValueError('CNN expected the exact CWT image shape and finite inputs')
+        return np.ascontiguousarray(x)

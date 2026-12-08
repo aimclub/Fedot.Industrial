@@ -57,21 +57,36 @@ def _payloads(folds, classes, device, seed):
                  for graph in graphs)
 
 
-def _run(payloads, workers, timeout, accelerator=None):
-    plan = DaskEvaluationPlan(tuple(task for task, _ in payloads), workers, timeout, timeout * len(payloads))
-    attempts, stages = [], []
+def _run(payloads, workers, timeout, accelerator=None, *, total_timeout=None,
+         staged_executor=execute_pilot_stages, timeline=False):
+    plan = DaskEvaluationPlan(tuple(task for task, _ in payloads), workers, timeout,
+                              timeout * len(payloads) if total_timeout is None else total_timeout)
+    attempts, stages, stage_ends, completed = [], [], [], {}
     with DaskEvaluationSession(workers, DaskExecutionConfig()) as session:
         started = monotonic()
+
+        def finish(result):
+            completed[result.candidate_id] = monotonic() - started
+
+        def stage_event(event):
+            stage_ends.append(monotonic() - started)
+            stages.append(event)
+
         if accelerator is None:
-            results = execute_dask_plan(plan, payloads, _whole, session=session, on_attempt=attempts.append)
+            results = execute_dask_plan(plan, payloads, _whole, session=session, on_attempt=attempts.append,
+                                        on_success=finish if timeline else None)
         else:
-            results = execute_pilot_stages(plan, payloads, session=session, accelerator=accelerator,
-                                           on_attempt=attempts.append, on_stage=stages.append)
+            results = staged_executor(plan, payloads, session=session, accelerator=accelerator,
+                                      on_attempt=attempts.append, on_stage=stage_event if timeline else stages.append,
+                                      on_success=finish if timeline else None)
         elapsed = monotonic() - started
+        closing = monotonic()
     return dict(seconds=elapsed, workers=workers, startup_seconds=session.startup_seconds,
+                shutdown_seconds=monotonic() - closing,
                 candidates=[dict(graph=asdict(job.graph), **asdict(result))
                             for (_, job), result in zip(payloads, results, strict=True)],
-                attempts=[asdict(item) for item in attempts], stages=[asdict(item) for item in stages])
+                attempts=[asdict(item) for item in attempts], stages=[asdict(item) for item in stages],
+                **(dict(completed_seconds=completed, stage_end_seconds=stage_ends) if timeline else {}))
 
 
 def _compare(reference, staged, *, regression, device):

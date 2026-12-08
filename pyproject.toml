@@ -30,6 +30,8 @@ dependencies = [
     "torch>=2.6,<2.7",
     "torchvision>=0.21,<0.22",
     "fastai==2.7.19",
+    # fastdownload 0.0.9 imports the Unix-only fcntl module on Windows.
+    "fastdownload<0.0.9; sys_platform == 'win32'",
     "giotto-tda==0.6.2",
     "scikit-tda>=1.1.1,<2",
     "chardet>=5.2,<6",
@@ -98,6 +100,7 @@ fedot_ind = [
     "integration/fedot/extensions/catalog.json",
     "integration/fedot/compat/manifest.json",
     "integration/fedot/compat/patches/*.patch",
+    "tools/supervised_graph_report.html",
 ]
 
 [tool.coverage.report]
