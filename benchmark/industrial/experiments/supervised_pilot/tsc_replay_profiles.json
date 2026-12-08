@@ -1,6 +1,7 @@
 {
   "legacy_commit": "12ee56d8abfdcbba48814132fcd2250cbf8b0f3a",
   "candidate_trees": {
-    "finalization": "48f9c9787998a7d5785857be44bcb367dd4a74001d724801316c931792a0e3f6"
+    "finalization": "48f9c9787998a7d5785857be44bcb367dd4a74001d724801316c931792a0e3f6",
+    "finalization-reporting": "55845fbbeee892b157bf1b6cb9af4ade346849b73feae87a5c3e826657552af5"
   }
 }
