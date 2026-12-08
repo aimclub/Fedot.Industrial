@@ -5,6 +5,8 @@ from scipy.linalg import logm
 from torch.autograd import gradcheck
 
 from benchmark.industrial.experiments import tre_learned_anchor as anchors
+from benchmark.industrial.experiments.supervised_pilot.data import Panel
+from benchmark.industrial.experiments.supervised_pilot.runtime import ValidationFold
 
 
 def test_log_gradient_matches_independent_difference_at_repeated_eigenvalue():
@@ -60,3 +62,14 @@ def test_failure_does_not_publish_a_partially_updated_estimator(monkeypatch):
     assert state.losses == ()
     torch.testing.assert_close(state.anchor, initial)
     assert state.weights.count_nonzero() == state.bias.count_nonzero() == 0
+
+
+def test_anchor_comparison_keeps_both_lag_coordinates_and_score_order():
+    x = np.random.default_rng(42).standard_normal((12, 1, 21))
+    panel = Panel('Anchor', np.arange(len(x)), x, np.array(['a', 'b'] * 6))
+    fold = ValidationFold(panel.take(tuple(range(8))), panel.take((11, 8, 10, 9)), (6, 7))
+    result = anchors.compare_anchors(fold, ('a', 'b'))
+    assert np.asarray(result['initial']).shape == (2, 2)
+    assert result['keys'] == [11, 8, 10, 9]
+    assert set(result['results']) == {'fixed', 'exponential', 'riemannian'}
+    assert all(row['rejected'] is None for row in result['results'].values())

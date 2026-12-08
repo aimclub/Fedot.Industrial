@@ -17,8 +17,8 @@ from .supervised_pilot.data import read_development
 from .supervised_pilot.execution import _folds, write_record
 from .supervised_pilot.training import LabelCodec
 from .tre_local import _metrics
-from .tre_product import _FLOOR, block_panel
-from .tre_temporal import compare_cases
+from .tre_product import _FLOOR, aligned_block_panel
+from .tre_temporal import compare_cases, target_interval
 
 
 class _SymmetricFunction(torch.autograd.Function):
@@ -142,9 +142,11 @@ def fit_anchor(block, target, classes, initial, *, route, steps=60, head_rate=.0
 
 
 def compare_anchors(fold, classes):
-    views = compare_cases()[2][1]
-    fit, = block_panel(fold.fit.features, views).matrices
-    score, = block_panel(fold.score.features, views).matrices
+    if fold.fit.features.shape[1:] != fold.score.features.shape[1:]:
+        raise ValueError('Anchor comparisons require matching channel and time axes')
+    case = next(case for case in compare_cases() if case.name == 'delay_covariance')
+    fit, = aligned_block_panel(fold.fit.features, case).matrices
+    score, = aligned_block_panel(fold.score.features, case).matrices
     initial = mean_riemann(fit, eigenvalue_floor=_FLOOR)
     if classes:
         target = torch.tensor(LabelCodec(classes).encode(fold.fit.target), dtype=torch.long)
@@ -165,21 +167,27 @@ def compare_anchors(fold, classes):
             receipt.update(metrics=_metrics(fold, classes, prediction), anchor=state.anchor.tolist(),
                            relative_anchor_shift=float(anchor_shift), predictions=prediction.tolist())
         results[route] = receipt
-    return dict(results=results, keys=fold.score.rows.tolist(), initial=initial.tolist())
+    return dict(results=results, keys=fold.score.rows.tolist(), initial=initial.tolist(),
+                target_interval=target_interval(fold.fit.features.shape[-1], case))
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--development', required=True, type=Path)
     parser.add_argument('--receipt-sha256', required=True)
+    parser.add_argument('--fold', type=int, default=0)
     parser.add_argument('--output', required=True, type=Path)
     args = parser.parse_args(argv)
     if args.output.exists():
         raise FileExistsError(args.output)
     panel, receipt = read_development(args.development, args.receipt_sha256)
-    result = compare_anchors(_folds(panel, receipt)[0], tuple(receipt['classes']))
+    folds = _folds(panel, receipt)
+    if not 0 <= args.fold < len(folds):
+        parser.error('Choose an existing TRAIN fold by its zero-based index')
+    result = compare_anchors(folds[args.fold], tuple(receipt['classes']))
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    write_record(args.output, dict(dataset=panel.dataset, official_test_used=False,
+    write_record(args.output, dict(protocol='tre_learned_anchor@2', dataset=panel.dataset, official_test_used=False,
+                                   fold=args.fold,
                                    development_sha256=args.receipt_sha256, **result))
     return 0 if all(value['rejected'] is None for value in result['results'].values()) else 2
 
