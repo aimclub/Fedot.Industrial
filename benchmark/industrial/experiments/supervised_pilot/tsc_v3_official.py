@@ -24,6 +24,30 @@ from .tsc_v3_ucr import FALLBACK, PREPROCESSING, VARIABLE_LENGTH, hash_archive, 
 
 SEEDS = (42, 123)
 FREEZE_VERSION = 'tsc_ucr_winners@3'
+SINGLE_SEED_FREEZE = 'tsc_ucr_winners_single_seed@1'
+ARCHIVE_ALLOWLIST = 'tsc_ucr_seed42_archive_allowlist@1'
+
+
+def _is_digest(value):
+    return isinstance(value, str) and re.fullmatch(r'[0-9a-f]{64}', value) is not None
+
+
+def _archive_receipts(record, expected, seal, runtime):
+    if not isinstance(record, dict) or set(record) != {'version', 'seal_sha256', 'runtime_sha256', 'receipts'}:
+        raise ValueError('Invalid seed-42 archive allowlist format')
+    if (record['version'] != ARCHIVE_ALLOWLIST or record['runtime_sha256'] != runtime
+            or record['seal_sha256'] != digest(canonical_bytes(seal)) or not _is_digest(expected)
+            or digest(canonical_bytes(record)) != expected):
+        raise ValueError('The approved seed-42 archive allowlist does not match the seal or runtime')
+    receipts = record['receipts']
+    if (not isinstance(receipts, dict) or not receipts
+            or any(not isinstance(item, dict) or set(item) != {'receipt_sha256', 'search_runtime_sha256'}
+                   or not all(_is_digest(value) for value in item.values()) for item in receipts.values())):
+        raise ValueError('Every approved dataset requires immutable search receipt and runtime digests')
+    eligible = {entry['dataset'] for entry in seal['datasets'] if entry['method'] == 'evolution'}
+    if not receipts.keys() <= eligible:
+        raise ValueError('Seed-42 allowlist contains a dataset outside the sealed evolution tasks')
+    return receipts
 
 
 def _matches_budget(row):
@@ -35,9 +59,9 @@ def _matches_budget(row):
                     for i, step in enumerate(steps)))
 
 
-def _choice(entry, rows, runtime):
-    if tuple(row['seed'] for row in rows) != SEEDS:
-        raise ValueError('A dataset requires terminal receipts for both fixed seeds')
+def _choice(entry, rows, runtime, *, seeds=SEEDS):
+    if tuple(row['seed'] for row in rows) != seeds:
+        raise ValueError(f'A dataset requires terminal receipts for the fixed seeds {seeds}')
     finals, states = [], []
     expected = {key: rows[0][key] for key in ('generations', 'recipes', 'classes', 'accelerator')}
     for row in rows:
@@ -63,11 +87,14 @@ def _choice(entry, rows, runtime):
                            default=None))
 
 
-def freeze_plan(seal, read_search, runtime):
+def freeze_plan(seal, read_search, runtime, *, archive_allowlist=None, allowlist_sha256=None):
     """Freeze winners without a TEST argument or effect."""
     if (seal['official_test_used'] is not False or seal['preprocessing'] != PREPROCESSING
             or seal['variable_length'] != VARIABLE_LENGTH):
         raise ValueError('Expected the sealed official UCR TRAIN bundle')
+    archived = None
+    if archive_allowlist is not None or allowlist_sha256 is not None:
+        archived = _archive_receipts(archive_allowlist, allowlist_sha256, seal, runtime)
     entries = seal['datasets']
     found = set()
     decisions = []
@@ -81,19 +108,32 @@ def freeze_plan(seal, read_search, runtime):
             raise ValueError('Fallback is allowed only for the four fixed datasets')
         if expected_method == '1nn_euclidean':
             decisions.append(dict(**entry, searches=[], choice=None))
-        else:
+        elif archived is None:
             decisions.append(_choice(entry, tuple(read_search(name, seed) for seed in SEEDS), runtime))
+        elif name not in archived:
+            decisions.append(dict(**entry, searches=[], choice=None, reason='not_in_approved_archive'))
+        else:
+            row = read_search(name, 42)
+            approved = archived[name]
+            if digest(canonical_bytes(row)) != approved['receipt_sha256']:
+                raise ValueError(f'The archived search differs from the approved receipt: {name}')
+            decisions.append(_choice(entry, (row,), approved['search_runtime_sha256'], seeds=(42,)))
     if not decisions:
         raise ValueError('No UCR datasets in the seal')
     payload = dict(version=FREEZE_VERSION, official_test_used=False, runtime_sha256=runtime,
                    archive_sha256=seal['archive_sha256'], seal_sha256=digest(canonical_bytes(seal)),
                    decisions=decisions)
+    if archived is not None:
+        payload.update(version=SINGLE_SEED_FREEZE, archive_allowlist_sha256=allowlist_sha256)
     return dict(payload=payload, sha256=digest(canonical_bytes(payload)))
 
 
 def checked_freeze(record, expected, seal, runtime):
     payload = record['payload']
-    if (payload['version'] != FREEZE_VERSION or payload['official_test_used'] is not False
+    version = payload['version']
+    if (version not in (FREEZE_VERSION, SINGLE_SEED_FREEZE)
+            or (version == SINGLE_SEED_FREEZE and not _is_digest(payload.get('archive_allowlist_sha256')))
+            or payload['official_test_used'] is not False
             or payload['runtime_sha256'] != runtime or payload['seal_sha256'] != digest(canonical_bytes(seal))
             or payload['archive_sha256'] != seal['archive_sha256']
             or digest(canonical_bytes(payload)) != record['sha256'] or record['sha256'] != expected):
@@ -111,7 +151,8 @@ def score_locked(decision, train, metadata, read_test, *, evaluate=evaluate_tsc)
     """Score one checked decision. The caller must verify the freeze and archive first."""
     choice, method = decision['choice'], decision['method']
     if choice is None and method == 'evolution':
-        return dict(dataset=decision['dataset'], status='not_evaluated', reason='no_completed_search',
+        return dict(dataset=decision['dataset'], status='not_evaluated',
+                    reason=decision.get('reason', 'no_completed_search'),
                     official_test_used=False)
     classes = tuple(metadata['classes'])
     if (train.dataset != decision['dataset'] or metadata['train_sha256'] != decision['train_sha256']
@@ -208,16 +249,24 @@ def main(argv=None):
     parser.add_argument('--output', required=True, type=Path)
     parser.add_argument('--archive', type=Path)
     parser.add_argument('--freeze-sha256')
+    parser.add_argument('--archive-allowlist', type=Path)
+    parser.add_argument('--allowlist-sha256')
     parser.add_argument('--reference', type=Path)
     args = parser.parse_args(argv)
+    if (args.archive_allowlist is None) != (args.allowlist_sha256 is None):
+        parser.error('An archive allowlist and its approved digest must be supplied together')
+    if args.action == 'score' and args.archive_allowlist is not None:
+        parser.error('An archive allowlist is used only when freezing the winners')
     seal = read_record(args.bundle / 'seal.json')
     runtime = runtime_revision()
     args.output.mkdir(parents=True, exist_ok=True)
     freeze = args.output / 'frozen-winners.json'
     with FileLock(str(args.output / 'campaign.lock'), timeout=0):
         if args.action == 'freeze':
+            allowlist = read_record(args.archive_allowlist) if args.archive_allowlist else None
             record = freeze_plan(seal, lambda name, seed: read_record(
-                args.output / 'search' / name / str(seed) / 'search.json'), runtime)
+                args.output / 'search' / name / str(seed) / 'search.json'), runtime,
+                archive_allowlist=allowlist, allowlist_sha256=args.allowlist_sha256)
             if freeze.exists() and read_record(freeze) != record:
                 raise ValueError('The freeze already exists with a different decision')
             if not freeze.exists():
