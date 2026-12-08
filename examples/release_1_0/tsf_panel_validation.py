@@ -13,7 +13,9 @@ from benchmark.industrial.experiments.tsf_comparison import (
 )
 from benchmark.industrial.models.tser import TSERRegressor, restore_tser_panel
 from benchmark.industrial.regression import compute_regression_metric
-from fedot_ind.core.models.early_classification.confidence import fit_ecec, fit_prefix_probabilities, fit_teaser
+from fedot_ind.core.models.early_classification.confidence import (
+    ProbabilityThresholdPolicy, fit_ecec, fit_prefix_probabilities, fit_teaser,
+)
 from fedot_ind.core.models.early_classification.economy import fit_cluster_economy, fit_gamma_economy
 from fedot_ind.core.models.early_classification.mlstm_fcn import fit_mlstm_fcn
 from fedot_ind.core.models.early_classification.neighbors import fit_early_nearest_neighbor
@@ -58,6 +60,7 @@ def compare_early(x, labels, *, groups=None, with_weasel=False):
         scale = extra.get("delay_scale")
         delay = None if scale is None else partial(_delay_cost, scale=scale, width=width)
         scores = evaluate_decisions(decisions, y_eval, np.full(len(evaluate), width), delay_cost=delay)
+        scores["forced_fraction"] = float(np.mean([item.forced for item in decisions]))
         if scale is not None:
             scores["total_cost"] = 1 - scores["accuracy"] + scores["delay_cost"]
         rows.append(dict(model=name, **scores, **extra))
@@ -73,6 +76,10 @@ def compare_early(x, labels, *, groups=None, with_weasel=False):
     teaser = fit_teaser(scores, y_train, classes)
     add("teaser_logistic", [probabilities.predict_one(item, teaser) for item in x_eval])
     for threshold in (.8, .95):
+        for consecutive in (1, 2):
+            control = ProbabilityThresholdPolicy(threshold, consecutive)
+            add("probability_threshold", [probabilities.predict_one(item, control) for item in x_eval],
+                threshold=threshold, consecutive=consecutive)
         policy = fit_ecec(scores, y_train, classes, threshold=threshold)
         add("ecec", [probabilities.predict_one(item, policy) for item in x_eval], threshold=threshold)
     for delay_scale in (0., .1, .5):

@@ -3,7 +3,7 @@ import pytest
 
 from fedot_ind.core.models.early_classification import PrefixSchedule, evaluate_decisions, run_early
 from fedot_ind.core.models.early_classification.confidence import (
-    _calibration_splits, _features, fit_ecec, fit_prefix_probabilities, fit_teaser,
+    ProbabilityThresholdPolicy, _calibration_splits, _features, fit_ecec, fit_prefix_probabilities, fit_teaser,
 )
 from fedot_ind.core.models.early_classification.economy import fit_cluster_economy, fit_gamma_economy
 from fedot_ind.core.models.early_classification.neighbors import _stable_lengths, fit_early_nearest_neighbor
@@ -68,6 +68,26 @@ def test_calibration_and_cost_policies():
         assert trained.predict_one(x[-1], model).observed == 2
         for transition in model.transitions:
             np.testing.assert_allclose(transition.sum(axis=1), 1.)
+
+
+def test_probability_threshold_controls_confidence_and_consistency_without_future_values():
+    single = ProbabilityThresholdPolicy(.8)
+    consecutive = ProbabilityThresholdPolicy(.8, 2)
+    trace = np.array([[.9, .1], [.2, .8], [.1, .9]])
+    assert single.choose(trace[:1], None) == 0
+    assert consecutive.choose(trace[:2], None) is None
+    assert consecutive.choose(trace, None) == 1
+    assert consecutive.choose(np.array([[.3, .7], [.1, .9]]), None) is None
+
+    x, y, schedule = panel()
+    trained = fit_prefix_probabilities(x, y, schedule, folds=2)
+    first = trained.predict_one(x[0], single)
+    altered = x[0].copy()
+    altered[:, first.observed:] = np.nan
+    assert first.observed == 2 and first.label == y[0] and not first.forced
+    assert trained.predict_one(altered, single) == first
+    forced = trained.predict_one(x[0], ProbabilityThresholdPolicy(1.))
+    assert forced.observed == 8 and forced.label == y[0] and forced.forced
 
 
 def test_shapelet_votes_and_reverse_neighbor_minima():

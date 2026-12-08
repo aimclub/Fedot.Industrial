@@ -105,6 +105,28 @@ def _calibration(scores, target, classes):
 
 
 @dataclass(frozen=True)
+class ProbabilityThresholdPolicy:
+    """Stop when the same confident class is seen on consecutive deadlines."""
+
+    threshold: float
+    consecutive: int = 1
+
+    def __post_init__(self):
+        if (isinstance(self.threshold, bool) or not 0 < self.threshold <= 1
+                or type(self.consecutive) is not int or self.consecutive < 1):
+            raise ValueError("Expected a probability threshold and a positive number of deadlines.")
+
+    def choose(self, trace, _prefix):
+        if len(trace) < self.consecutive:
+            return None
+        recent = trace[-self.consecutive:]
+        labels = recent.argmax(axis=1)
+        if np.all(labels == labels[-1]) and np.all(recent[:, labels[-1]] >= self.threshold):
+            return int(labels[-1])
+        return None
+
+
+@dataclass(frozen=True)
 class TeaserPolicy:
     gates: tuple
     consecutive: int
