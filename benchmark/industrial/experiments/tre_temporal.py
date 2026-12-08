@@ -1,6 +1,7 @@
 """Controlled temporal SPD comparisons on sealed development folds."""
 
 import argparse
+from dataclasses import dataclass
 from pathlib import Path
 from time import perf_counter
 
@@ -18,14 +19,41 @@ from .supervised_pilot.regression import score_regression
 from .supervised_pilot.training import LabelCodec
 
 
+@dataclass(frozen=True)
+class TemporalCase:
+    name: str
+    views: tuple[dict, ...]
+    target_start: int
+    repeat_channels: int = 1
+
+
 def compare_cases():
     raw = dict(name='covariance', builder='covariance', params=dict(estimator='cov'))
     delay = dict(name='lag1', builder='delay_covariance', params=dict(lags=[0, 1], estimator='cov'))
     spectral = dict(name='spectral', builder='cospectra', params=dict(window=16))
     return (
-        ('full_covariance', (raw,), 0), ('matched_covariance', (raw,), 1),
-        ('delay_covariance', (delay,), 0), ('cospectra', (spectral,), 0), ('delay_cospectra', (delay, spectral), 0),
+        TemporalCase('full_covariance', (raw,), 0),
+        TemporalCase('matched_covariance', (raw,), 1),
+        TemporalCase('matched_duplicate_covariance', (raw,), 1, repeat_channels=2),
+        TemporalCase('delay_covariance', (delay,), 1),
+        TemporalCase('cospectra', (spectral,), 1),
+        TemporalCase('delay_cospectra', (delay, spectral), 1),
     )
+
+
+def aligned_views(features, case: TemporalCase):
+    """Keep the same target grid, supplying an earlier prefix only to lag builders."""
+    if features.ndim != 3 or features.shape[-1] - case.target_start < 2:
+        raise ValueError('The common comparison interval must contain at least two time samples')
+    for view in case.views:
+        lags = view['params']['lags'] if view['builder'] == 'delay_covariance' else (0,)
+        start = case.target_start - max(lags)
+        if start < 0:
+            raise ValueError('The common comparison interval does not leave enough lag history')
+        view_input = features[..., start:]
+        if case.repeat_channels > 1:
+            view_input = np.concatenate((view_input,) * case.repeat_channels, axis=1)
+        yield view, view_input
 
 
 def score_table(x, z, fold, classes):
@@ -45,12 +73,19 @@ def score_table(x, z, fold, classes):
     return score_regression(fold.score, fold.score.rows, prediction), prediction
 
 
-def evaluate_case(fold, classes, views, trim):
+def evaluate_case(fold, classes, case: TemporalCase):
     started = perf_counter()
-    estimator = MultiViewRiemannFeatures(dict(views=views, tangent_metric='logeuclid',
-                                              centroid_params=dict(eigenvalue_floor=1e-10)))
-    x = estimator.fit_transform(fold.fit.features[..., trim:]).cpu().numpy()
-    z = estimator.transform(fold.score.features[..., trim:]).cpu().numpy()
+    if fold.fit.features.shape[1:] != fold.score.features.shape[1:]:
+        raise ValueError('Comparison requires matching channel and time axes on both sides')
+    fit, score = [], []
+    for (view, train_features), (_, score_features) in zip(
+            aligned_views(fold.fit.features, case), aligned_views(fold.score.features, case), strict=True):
+        # A log-Euclidean mean is separable across views; the inputs need not share their history prefix.
+        estimator = MultiViewRiemannFeatures(dict(views=(view,), tangent_metric='logeuclid',
+                                                  centroid_params=dict(eigenvalue_floor=1e-10)))
+        fit.append(estimator.fit_transform(train_features).cpu().numpy())
+        score.append(estimator.transform(score_features).cpu().numpy())
+    x, z = np.concatenate(fit, axis=1), np.concatenate(score, axis=1)
     metrics, prediction = score_table(x, z, fold, classes)
     return dict(status='succeeded', metrics=metrics, seconds=perf_counter() - started,
                 feature_columns=x.shape[1], feature_bytes=x.nbytes + z.nbytes, keys=fold.score.rows.tolist(),
@@ -69,18 +104,20 @@ def main(argv=None):
     classes = tuple(receipt['classes'])
     folds = _folds(panel, receipt)
     report, failures = {}, 0
-    for label, views, trim in compare_cases():
+    for case in compare_cases():
         rows = []
         for fold in folds:
             try:
-                row = evaluate_case(fold, classes, views, trim)
+                row = evaluate_case(fold, classes, case)
             except (ValueError, RuntimeError) as error:
                 failures += 1
                 row = dict(status='failed', reason=f'{type(error).__name__}: {error}', keys=fold.score.rows.tolist())
             rows.append(row)
-        report[label] = dict(views=views, trimmed_samples=trim, folds=rows)
+        report[case.name] = dict(views=case.views, target_start=case.target_start,
+                                 repeat_channels=case.repeat_channels, folds=rows)
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    write_record(args.output, dict(dataset=panel.dataset, official_test_used=False, development=args.receipt_sha256,
+    write_record(args.output, dict(protocol='tre_temporal@2', dataset=panel.dataset, official_test_used=False,
+                                   development=args.receipt_sha256,
                                    classes=classes, folds=len(folds), failures=failures, results=report))
     return 0 if not failures else 2
 
