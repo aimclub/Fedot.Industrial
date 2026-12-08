@@ -19,20 +19,26 @@ from .supervised_pilot.regression import score_regression
 from .supervised_pilot.training import LabelCodec
 
 
+_SPECTRAL_WINDOW = 16
+_SPECTRAL_OVERLAP = .75
+
+
 @dataclass(frozen=True)
 class TemporalCase:
     name: str
     views: tuple[dict, ...]
     target_start: int
     repeat_channels: int = 1
+    match_spectral_windows: bool = True
 
 
 def compare_cases():
     raw = dict(name='covariance', builder='covariance', params=dict(estimator='cov'))
     delay = dict(name='lag1', builder='delay_covariance', params=dict(lags=[0, 1], estimator='cov'))
-    spectral = dict(name='spectral', builder='cospectra', params=dict(window=16))
+    spectral = dict(name='spectral', builder='cospectra',
+                    params=dict(window=_SPECTRAL_WINDOW, overlap=_SPECTRAL_OVERLAP))
     return (
-        TemporalCase('full_covariance', (raw,), 0),
+        TemporalCase('full_covariance', (raw,), 0, match_spectral_windows=False),
         TemporalCase('matched_covariance', (raw,), 1),
         TemporalCase('matched_duplicate_covariance', (raw,), 1, repeat_channels=2),
         TemporalCase('delay_covariance', (delay,), 1),
@@ -41,16 +47,31 @@ def compare_cases():
     )
 
 
-def aligned_views(features, case: TemporalCase):
-    """Keep the same target grid, supplying an earlier prefix only to lag builders."""
-    if features.ndim != 3 or features.shape[-1] - case.target_start < 2:
+def target_interval(n_times: int, case: TemporalCase) -> tuple[int, int]:
+    """Return the common half-open interval covered by complete spectral windows."""
+    start = case.target_start
+    length = n_times - start
+    if length < 2:
         raise ValueError('The common comparison interval must contain at least two time samples')
+    if case.match_spectral_windows:
+        if length < _SPECTRAL_WINDOW:
+            raise ValueError('The common comparison interval must fit at least one full spectral window')
+        step = int((1. - _SPECTRAL_OVERLAP) * _SPECTRAL_WINDOW)
+        length -= (length - _SPECTRAL_WINDOW) % step
+    return start, start + length
+
+
+def aligned_views(features, case: TemporalCase):
+    """Keep the common interval, supplying an earlier prefix only to lag builders."""
+    if features.ndim != 3:
+        raise ValueError('Expected (objects, channels, time) data')
+    target_start, target_stop = target_interval(features.shape[-1], case)
     for view in case.views:
         lags = view['params']['lags'] if view['builder'] == 'delay_covariance' else (0,)
-        start = case.target_start - max(lags)
+        start = target_start - max(lags)
         if start < 0:
             raise ValueError('The common comparison interval does not leave enough lag history')
-        view_input = features[..., start:]
+        view_input = features[..., start:target_stop]
         if case.repeat_channels > 1:
             view_input = np.concatenate((view_input,) * case.repeat_channels, axis=1)
         yield view, view_input
@@ -87,9 +108,10 @@ def evaluate_case(fold, classes, case: TemporalCase):
         score.append(estimator.transform(score_features).cpu().numpy())
     x, z = np.concatenate(fit, axis=1), np.concatenate(score, axis=1)
     metrics, prediction = score_table(x, z, fold, classes)
+    _, target_stop = target_interval(fold.fit.features.shape[-1], case)
     return dict(status='succeeded', metrics=metrics, seconds=perf_counter() - started,
                 feature_columns=x.shape[1], feature_bytes=x.nbytes + z.nbytes, keys=fold.score.rows.tolist(),
-                predictions=prediction.tolist())
+                target_stop=target_stop, predictions=prediction.tolist())
 
 
 def main(argv=None):
@@ -116,7 +138,7 @@ def main(argv=None):
         report[case.name] = dict(views=case.views, target_start=case.target_start,
                                  repeat_channels=case.repeat_channels, folds=rows)
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    write_record(args.output, dict(protocol='tre_temporal@2', dataset=panel.dataset, official_test_used=False,
+    write_record(args.output, dict(protocol='tre_temporal@3', dataset=panel.dataset, official_test_used=False,
                                    development=args.receipt_sha256,
                                    classes=classes, folds=len(folds), failures=failures, results=report))
     return 0 if not failures else 2
