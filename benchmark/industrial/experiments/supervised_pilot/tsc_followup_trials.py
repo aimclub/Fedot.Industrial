@@ -124,8 +124,17 @@ def measure_trial(job, seed, policy, *, evaluator=evaluate_tsc):
     if len(folds) != len(job.folds) or any(row['keys'] != fold.score.rows.tolist()
                                            for row, fold in zip(folds, job.folds, strict=True)):
         raise ValueError('The evaluation lost one or more requested TRAIN objects or folds')
+    sizes = [len(row['keys']) for row in folds]
+    timings = [row['prediction_seconds'] for row in folds]
+    if any(seconds <= 0 for seconds in timings):
+        raise ValueError('Expected positive inference timings for each fold')
     return dict(status='succeeded', fold_quality=[row['balanced_accuracy'] for row in folds],
-                prediction_seconds=median(row['prediction_seconds'] for row in folds),
+                fold_log_loss=[row['log_loss'] for row in folds],
+                prediction_seconds=median(timings),
+                prediction_objects_per_second=median(size / seconds for size, seconds in
+                                                     zip(sizes, timings, strict=True)),
+                prediction_score_batch_rows=sizes, timing_warmups=policy.warmups, timing_repeats=policy.repeats,
+                measurement_device=job.device if job.graph.requires_cuda else 'cpu',
                 evaluation_seconds=perf_counter() - started, peak_cuda_reserved_mib=peak())
 
 

@@ -243,13 +243,15 @@ def score_test(data, plan_sha256, frozen, expected, bundle, output, archive_path
 
 
 def write_comparison(output, rows, reference=None):
-    columns = ('dataset', 'variant', 'status', 'accuracy', 'balanced_accuracy', 'f1_macro', 'nodes',
-               'fitted_nodes', 'prediction_seconds', 'evaluation_seconds', 'peak_cuda_reserved_mib',
-               'accuracy_delta_A_pp', 'balanced_accuracy_delta_A_pp', 'prediction_delta_A_seconds',
+    columns = ('dataset', 'variant', 'status', 'accuracy', 'balanced_accuracy', 'f1_macro', 'log_loss', 'nodes',
+               'fitted_nodes', 'parameter_count', 'prediction_seconds', 'prediction_objects_per_second',
+               'measurement_device', 'timing_warmups', 'timing_repeats', 'evaluation_seconds', 'peak_cuda_reserved_mib',
+               'accuracy_delta_A_pp', 'balanced_accuracy_delta_A_pp', 'log_loss_delta_A', 'prediction_delta_A_seconds',
                'mantis', 'best_in_article', 'best_models', 'delta_mantis_pp', 'delta_best_pp', 'reason',
                'reason_selection')
     indexed = {(row['dataset'], row['variant']): row for row in rows}
-    timing_columns = ('prediction_seconds', 'evaluation_seconds', 'peak_cuda_reserved_mib')
+    timing_columns = ('prediction_seconds', 'evaluation_seconds', 'peak_cuda_reserved_mib',
+                      'prediction_objects_per_second', 'measurement_device', 'timing_warmups', 'timing_repeats')
     published = {}
     if reference is not None:
         for variant in dict.fromkeys(row['variant'] for row in rows):
@@ -268,12 +270,14 @@ def write_comparison(output, rows, reference=None):
             base = indexed[(row['dataset'], 'A')]
             base_metrics, base_timing = base.get('metrics', {}), base['train_measurement'] or {}
             writer.writerow(dict(row, **metrics, **row['complexity'], **{key: timing.get(key) for key in timing_columns},
+                                 parameter_count=timing.get('parameter_count', 'not_measured'),
                                  mantis=paper.get('mantis'), best_in_article=paper.get('best_in_article'),
                                  best_models='; '.join(paper.get('best_models', ())),
                                  accuracy_delta_A_pp=difference(metrics.get(
                                      'accuracy'), base_metrics.get('accuracy'), 100),
                                  balanced_accuracy_delta_A_pp=difference(
                                      metrics.get('balanced_accuracy'), base_metrics.get('balanced_accuracy'), 100),
+                                 log_loss_delta_A=difference(metrics.get('log_loss'), base_metrics.get('log_loss')),
                                  prediction_delta_A_seconds=difference(timing.get('prediction_seconds'),
                                                                        base_timing.get('prediction_seconds')),
                                  delta_mantis_pp=100 * paper['delta_mantis'] if 'delta_mantis' in paper else None,
@@ -286,11 +290,16 @@ def write_comparison(output, rows, reference=None):
             if a is None:
                 continue
             ok = a['status'] == b['status'] == 'scored'
+            fit_a, fit_b = a['train_measurement'] or {}, b['train_measurement'] or {}
             pairs.append(dict(dataset=name, treatment=treatment, control=control, complete=ok,
                               quality_delta_pp={k: difference(a['metrics'][k], b['metrics'][k], 100) for k in measures}
-                              if ok else {}, prediction_delta_seconds=difference(
-                                  (a['train_measurement'] or {}).get('prediction_seconds'),
-                                  (b['train_measurement'] or {}).get('prediction_seconds'))))
+                              if ok else {},
+                              log_loss_delta=difference(a['metrics'].get('log_loss'), b['metrics'].get('log_loss'))
+                              if ok else None,
+                              prediction_delta_seconds=difference(fit_a.get('prediction_seconds'),
+                                                                  fit_b.get('prediction_seconds')),
+                              prediction_delta_objects_per_second=difference(
+                                  fit_a.get('prediction_objects_per_second'), fit_b.get('prediction_objects_per_second'))))
     write_record(output / 'paired-summary.json', dict(
         datasets=len({row['dataset'] for row in rows}), scored=sum(row['status'] == 'scored' for row in rows), pairs=pairs))
 

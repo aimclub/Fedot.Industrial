@@ -183,6 +183,11 @@ def score_locked(decision, train, metadata, read_test, *, evaluate=evaluate_tsc)
         if row['keys'] != test.rows.tolist():
             raise ValueError('The prediction keys differ from the official test order')
         metrics = {key: row[key] for key in ('accuracy', 'balanced_accuracy', 'f1_macro')}
+        if 'log_loss' in row:
+            loss = row['log_loss']
+            if not isfinite(loss) or loss < 0:
+                raise ValueError('The evaluation returned an invalid log loss')
+            metrics['log_loss'] = float(loss)
         training = row['training']
     return dict(dataset=train.dataset, status='scored', official_test_used=True, test_sha256=test_digest,
                 test_objects=len(test.rows), method=method, graph_id=None if graph is None else graph.key,
