@@ -57,8 +57,9 @@ def _payloads(folds, classes, device, seed):
                  for graph in graphs)
 
 
-def _run(payloads, workers, timeout, accelerator=None):
-    plan = DaskEvaluationPlan(tuple(task for task, _ in payloads), workers, timeout, timeout * len(payloads))
+def _run(payloads, workers, timeout, accelerator=None, *, total_timeout=None):
+    plan = DaskEvaluationPlan(tuple(task for task, _ in payloads), workers, timeout,
+                              timeout * len(payloads) if total_timeout is None else total_timeout)
     attempts, stages = [], []
     with DaskEvaluationSession(workers, DaskExecutionConfig()) as session:
         started = monotonic()
@@ -68,7 +69,9 @@ def _run(payloads, workers, timeout, accelerator=None):
             results = execute_pilot_stages(plan, payloads, session=session, accelerator=accelerator,
                                            on_attempt=attempts.append, on_stage=stages.append)
         elapsed = monotonic() - started
+        closing = monotonic()
     return dict(seconds=elapsed, workers=workers, startup_seconds=session.startup_seconds,
+                shutdown_seconds=monotonic() - closing,
                 candidates=[dict(graph=asdict(job.graph), **asdict(result))
                             for (_, job), result in zip(payloads, results, strict=True)],
                 attempts=[asdict(item) for item in attempts], stages=[asdict(item) for item in stages])
