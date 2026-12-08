@@ -38,8 +38,17 @@ def test_four_control_arms_match_dimensions_and_keys():
     features = np.random.default_rng(42).standard_normal((12, 2, 32))
     panel = Panel('Synthetic', np.arange(len(features)), features, np.array(['a', 'b'] * 6))
     fold = ValidationFold(panel.take(tuple(range(8))), panel.take((10, 8, 11, 9)), (6, 7))
-    rows = compare_topology(fold, ('a', 'b'))['results']
+    report = compare_topology(fold, ('a', 'b'))
+    assert (report['target_start'], report['target_stop']) == (1, 29)
+    rows = report['results']
     assert set(rows) == {'spd', 'tda', 'spd_tda', 'spd_statistics'}
     assert rows['spd_tda']['columns'] == rows['spd_statistics']['columns']
     assert rows['spd_tda']['columns'] == rows['spd']['columns'] + rows['tda']['columns']
     assert all(row['keys'] == (10, 8, 11, 9) for row in rows.values())
+    altered = features.copy()
+    altered[..., 29:] += 1000.
+    panels = Panel(panel.dataset, panel.rows, altered, panel.target)
+    changed = ValidationFold(panels.take(tuple(range(8))), panels.take((10, 8, 11, 9)), (6, 7))
+    changed_rows = compare_topology(changed, ('a', 'b'))['results']
+    for arm, row in rows.items():
+        np.testing.assert_array_equal(changed_rows[arm]['predictions'], row['predictions'])

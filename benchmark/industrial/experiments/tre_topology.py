@@ -1,7 +1,7 @@
 """Control topology's contribution separately from feature count."""
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from time import perf_counter
 
@@ -12,7 +12,7 @@ from fedot_ind.core.operation.transformation.representation.topological.topologi
 
 from .supervised_pilot.data import read_development
 from .supervised_pilot.execution import _folds, write_record
-from .tre_temporal import compare_cases, score_table
+from .tre_temporal import aligned_views, compare_cases, score_table, target_interval
 
 
 @dataclass(frozen=True)
@@ -55,24 +55,34 @@ def _statistics(panel, width):
 
 
 def compare_topology(fold, classes):
-    views = compare_cases()[-1][1]
-    spd = MultiViewRiemannFeatures(dict(views=views, tangent_metric='logeuclid',
-                                        centroid_params=dict(eigenvalue_floor=1e-10)))
+    if fold.fit.features.shape[1:] != fold.score.features.shape[1:]:
+        raise ValueError('Topology comparisons require matching channel and time axes')
+    case = next(case for case in compare_cases() if case.name == 'delay_cospectra')
+    start, stop = target_interval(fold.fit.features.shape[-1], case)
     timing = perf_counter()
-    x = FeatureTable(tuple(map(int, fold.fit.rows)), spd.fit_transform(fold.fit.features).cpu().numpy())
-    z = FeatureTable(tuple(map(int, fold.score.rows)), spd.transform(fold.score.features).cpu().numpy())
+    fit_tables, score_tables = [], []
+    for (view, fit_input), (_, score_input) in zip(
+            aligned_views(fold.fit.features, case), aligned_views(fold.score.features, case), strict=True):
+        spd = MultiViewRiemannFeatures(dict(views=(view,), tangent_metric='logeuclid',
+                                            centroid_params=dict(eigenvalue_floor=1e-10)))
+        fit_tables.append(spd.fit_transform(fit_input).cpu().numpy())
+        score_tables.append(spd.transform(score_input).cpu().numpy())
+    x = FeatureTable(tuple(map(int, fold.fit.rows)), np.concatenate(fit_tables, axis=1))
+    z = FeatureTable(tuple(map(int, fold.score.rows)), np.concatenate(score_tables, axis=1))
     spd_seconds = perf_counter() - timing
+    fit_panel = replace(fold.fit, features=fold.fit.features[..., start:stop])
+    score_panel = replace(fold.score, features=fold.score.features[..., start:stop])
     topology = TopologicalExtractor(dict(multivariate_strategy='joint', max_homology_dimension=1,
                                          window_size_as_share=.125, backend='gtda', normalize=True))
     timing = perf_counter()
-    x_tda, fit_names, dropped_fit = _topology(topology, fold.fit)
-    z_tda, score_names, dropped_score = _topology(topology, fold.score)
+    x_tda, fit_names, dropped_fit = _topology(topology, fit_panel)
+    z_tda, score_names, dropped_score = _topology(topology, score_panel)
     tda_seconds = perf_counter() - timing
     width = x_tda.values.shape[1]
     if fit_names != score_names or width != z_tda.values.shape[1]:
         raise ValueError('Topology did not preserve the training feature schema')
     timing = perf_counter()
-    x_stats, z_stats = _statistics(fold.fit, width), _statistics(fold.score, width)
+    x_stats, z_stats = _statistics(fit_panel, width), _statistics(score_panel, width)
     stats_seconds = perf_counter() - timing
     configurations = {
         'spd': (x, z, spd_seconds),
@@ -86,21 +96,27 @@ def compare_topology(fold, classes):
         metrics, prediction = score_table(fit.values, score.values, fold, classes)
         results[name] = dict(metrics=metrics, seconds=duration + perf_counter() - started, columns=fit.values.shape[1],
                              predictions=prediction.tolist(), keys=score.rows)
-    return dict(results=results, empty_diagram_values_replaced=dropped_fit + dropped_score)
+    return dict(results=results, target_start=start, target_stop=stop,
+                empty_diagram_values_replaced=dropped_fit + dropped_score)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--development', required=True, type=Path)
     parser.add_argument('--receipt-sha256', required=True)
+    parser.add_argument('--fold', type=int, default=0)
     parser.add_argument('--output', required=True, type=Path)
     args = parser.parse_args(argv)
     if args.output.exists():
         raise FileExistsError(args.output)
     panel, receipt = read_development(args.development, args.receipt_sha256)
-    result = compare_topology(_folds(panel, receipt)[0], tuple(receipt['classes']))
+    folds = _folds(panel, receipt)
+    if not 0 <= args.fold < len(folds):
+        parser.error('Choose an existing TRAIN fold by its zero-based index')
+    result = compare_topology(folds[args.fold], tuple(receipt['classes']))
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    write_record(args.output, dict(dataset=panel.dataset, official_test_used=False,
+    write_record(args.output, dict(protocol='tre_topology@2', dataset=panel.dataset, official_test_used=False,
+                                   fold=args.fold,
                                    development_sha256=args.receipt_sha256, **result))
     return 0
 
