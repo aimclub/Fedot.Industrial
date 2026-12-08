@@ -7,6 +7,7 @@ from benchmark.industrial.experiments.supervised_pilot.dag import (
     DagNode, SupervisedDag, parse_dag, read_supervised_graph, shared_comparison_graph,
 )
 from benchmark.industrial.experiments.supervised_pilot.dag_runtime import evaluate_dag
+from benchmark.industrial.experiments.supervised_pilot.dag_repeats import paired_reports
 from benchmark.industrial.experiments.supervised_pilot.data import Panel
 from benchmark.industrial.experiments.supervised_pilot.runtime import Job, ValidationFold, evaluate
 from benchmark.industrial.experiments.supervised_pilot.space import Branch, Graph
@@ -44,6 +45,20 @@ def test_hash_and_serialized_fedot_history_keep_shared_identity():
     native = graph.to_history_graph()
     first, second = native.root_node.nodes_from
     assert first.nodes_from[0] is second.nodes_from[0]
+
+
+def test_paired_repeats_alternate_order_and_never_hide_mismatching_predictions():
+    orders = []
+
+    def evaluate(order):
+        orders.append(order)
+        return {name: dict(keys=(2, 1), predictions=[int(name == 'copied' or len(orders) == 1)],
+                           seconds=float(len(orders))) for name in order}
+
+    pairs, summary = paired_reports(evaluate, ('copied', 'shared'), 3)
+    assert orders == [('copied', 'shared'), ('shared', 'copied'), ('copied', 'shared')]
+    assert [pair['equivalent'] for pair in pairs] == [True, False, False]
+    assert summary['shared'] == dict(median_seconds=2., min_seconds=1., max_seconds=3.)
 
 
 @pytest.mark.parametrize(('nodes', 'root', 'message'), [
