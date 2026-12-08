@@ -20,8 +20,8 @@ def _representation(panel, kind):
         spec = default_cwt()
         batch = scalograms(panel, spec)
         return batch.values, dict(planes=[dict(wavelet=name, channel=i) for name, i in batch.planes],
-                                 frequencies=list(batch.frequencies), x_axis='time_index',
-                                 y_axis='cycles_per_sample', value='log1p_wavelet_power_before_normalization')
+                                  frequencies=list(batch.frequencies), x_axis='time_index',
+                                  y_axis='cycles_per_sample', value='log1p_wavelet_power_before_normalization')
     if kind != 'recurrence':
         raise ValueError('Expected cwt or recurrence representation')
     operation = RecurrenceTransform(image=True, channels=channels, length=length)

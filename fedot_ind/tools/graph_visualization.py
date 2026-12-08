@@ -21,7 +21,7 @@ def render_fedot_graph(graph: 'Graph', *, dpi: int = 110) -> bytes:
     canvas = FigureCanvasAgg(figure)
     axis = figure.subplots()
     GraphVisualizer(graph).draw_nx_dag(ax=axis, node_names_placement='nodes',
-                                      font_size_scale=0.62, node_size_scale=0.75)
+                                       font_size_scale=0.62, node_size_scale=0.75)
     axis.margins(0.26)
     axis.set_axis_off()
     with BytesIO() as output:

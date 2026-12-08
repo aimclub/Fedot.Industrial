@@ -164,8 +164,8 @@ def test_verified_archive_score_is_reused_without_reading_test_member_again(tmp_
     development.parent.mkdir(parents=True)
     panel = Panel('ECG200', np.arange(16), np.random.default_rng(42).normal(size=(16, 1, 8)), np.tile(['a', 'b'], 8))
     _write_role(development, panel, dict(role='development', train_sha256='train', development=panel.rows.tolist(),
-                                       classes=['a', 'b'], raw_length=8,
-                                       final_epoch_validation=[0, 1], final_epoch_fit=list(range(2, 16))))
+                                         classes=['a', 'b'], raw_length=8,
+                                         final_epoch_validation=[0, 1], final_epoch_fit=list(range(2, 16))))
     path = tmp_path / 'synthetic.zip'
     with ZipFile(path, 'w') as archive:
         archive.writestr('ECG200/ECG200_TEST.ts',

@@ -378,7 +378,8 @@ def score_group(job, codec, folds, predictions):
                      for branch, (prediction, _, _) in zip(job.branches, result, strict=True))
 
     nested = [views(fold, values) for fold, values in zip(folds[:-1], predictions[:-1], strict=True)]
-    p, extra = combine_out_of_fold(job.fusion, nested, views(outer, outputs), development=outer.fit, holdout=outer.score)
+    p, extra = combine_out_of_fold(job.fusion, nested, views(outer, outputs),
+                                   development=outer.fit, holdout=outer.score)
     return {**_score_fold(job, outer, codec, outputs, probabilities=p),
             'fusion': dict(method=job.fusion, **extra, oof_folds=[
                 dict(fit_keys=group[0].fitted, score_keys=group[0].predicted,

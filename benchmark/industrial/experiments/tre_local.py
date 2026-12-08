@@ -143,7 +143,8 @@ def main(argv=None):
     parser.add_argument('--development', required=True, type=Path)
     parser.add_argument('--receipt-sha256', required=True)
     parser.add_argument('--output', required=True, type=Path)
-    parser.add_argument('--shared-regimes', action='store_true', help='Only compare shared-anchor models over all folds')
+    parser.add_argument('--shared-regimes', action='store_true',
+                        help='Only compare shared-anchor models over all folds')
     args = parser.parse_args(argv)
     if args.output.exists():
         raise FileExistsError(args.output)
