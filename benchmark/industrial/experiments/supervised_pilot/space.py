@@ -52,6 +52,8 @@ def _fusion_options(branches):
     if branches[0].regression:
         return ('mean',) if any(branch.head in NEURAL for branch in branches) else REGRESSION_FUSIONS
     return FUSIONS
+
+
 ANCHOR_OPERATIONS = (
     QUANTILE_LOGREG,
     ('fourier_basis', 'quantile_extractor_torch', 'logreg'),

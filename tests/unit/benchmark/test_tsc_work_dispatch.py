@@ -84,7 +84,7 @@ def test_failure_of_a_shared_unit_prevents_publishing_dependents(packet):
     ref = plan.candidates[0].groups[0].references[0][0]
     for candidate in plan.candidates:
         others = {ref.work_id: ExecutionResult(ref.work_id, ExecutionStatus.TIMED_OUT, 0.,
-                                                error=ExecutionError('Timeout', 'injected'))}
+                                               error=ExecutionError('Timeout', 'injected'))}
         # Successful values must never be scored if any dependency failed.
         for group in candidate.groups:
             for row in group.references:

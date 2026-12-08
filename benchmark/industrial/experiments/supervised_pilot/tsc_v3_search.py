@@ -204,9 +204,9 @@ def run_on_development(development, receipt, output, config, seed, generations, 
                 session = resources.enter_context(DaskEvaluationSession(config.workers, DaskExecutionConfig()))
             events = output / 'dask-events.jsonl'
             observers = dict(on_success=persist,
-                on_attempt=lambda item: _append_event(events, 'attempt', item),
-                on_stage=lambda item: _append_event(events, 'stage', item),
-            )
+                             on_attempt=lambda item: _append_event(events, 'attempt', item),
+                             on_stage=lambda item: _append_event(events, 'stage', item),
+                             )
             if shared:
                 return execute_tsc_work(plan, plan_tsc_work(jobs), session=session, accelerator=accelerator,
                                         mode=dask_mode, cache=cache, timings=timings, optimize_cpu=True,

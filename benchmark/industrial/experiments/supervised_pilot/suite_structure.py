@@ -5,7 +5,6 @@ from itertools import product
 from random import Random
 from time import monotonic, time
 
-import numpy as np
 from sklearn.metrics import accuracy_score, balanced_accuracy_score
 
 from fedot_ind.core.optimizer.evaluation.dask_config import DaskExecutionConfig
@@ -15,7 +14,7 @@ from .dag import parse_dag, shared_comparison_graph
 from .dag_mutations import add_feature_path
 from .dag_runtime import evaluate_dag
 from .data import read_assessment, read_development
-from .execution import _batch, _folds, read_record, write_record
+from .execution import _batch, _folds, write_record
 from .late_fusion import probability_log_loss
 from .regression import score_regression
 from .runtime import ValidationFold, _evaluation_value
@@ -110,7 +109,8 @@ def _measure(case, root, revision, seed, mode):
             for index in range(2):
                 if index:
                     good = [row for row in phases[-1] if row['status'] == 'succeeded']
-                    parent = min(good, key=lambda row: (row['value']['loss'], row['params']))['params'] if good else None
+                    parent = min(good, key=lambda row: (row['value']['loss'], row['params']))[
+                        'params'] if good else None
                     pairs = [pair for pair in _proposal_order(seed + 1, parent) if pair not in first][:2]
                 else:
                     pairs = first
@@ -134,9 +134,9 @@ def _measure(case, root, revision, seed, mode):
         assessment = _dag_task(EvaluationTask('winner', seed), DagJob(parse_dag(winner['graph']), (fold,), classes))
     visits = sum(len(fold['node_visits']) for row in candidates for fold in row['value']['folds'])
     write_record(root / 'result.json', dict(status=status, official_test_used=False, seed=seed, mode=mode,
-                                           winner=winner, assessment=assessment, candidates=len(candidates),
-                                           seconds=elapsed, node_visits=visits, train_sha256=case.development,
-                                           heldout_train_sha256=case.assessment))
+                                            winner=winner, assessment=assessment, candidates=len(candidates),
+                                            seconds=elapsed, node_visits=visits, train_sha256=case.development,
+                                            heldout_train_sha256=case.assessment))
 
 
 def compare_structure(cases, root, revision):

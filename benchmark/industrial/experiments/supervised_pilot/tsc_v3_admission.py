@@ -68,7 +68,8 @@ def check_train(development, receipt, output, seed):
                                 seconds=perf_counter() - before, error_type=type(error).__name__, error=str(error)))
     row = dict(version=VERSION, dataset=panel.dataset, seed=seed, development_sha256=receipt,
                official_test_used=False, neural_gpu_admitted=False, folds=1, device='cpu',
-               riemann_view=riemann_view(*panel.features.shape[1:]) if RIEMANN_OPERATIONS[0] in space.transforms else None,
+               riemann_view=riemann_view(*panel.features.shape[1:]
+                                         ) if RIEMANN_OPERATIONS[0] in space.transforms else None,
                learned_fusion=space.learned_fusion, trials=reports)
     output.parent.mkdir(parents=True, exist_ok=True)
     write_record(output, row)

@@ -26,7 +26,7 @@ def _summary(run):
     peaks = [(row['value'] or {}).get('peak_reserved_mib') for row in rows]
     return dict(workers=run['workers'], seconds=run['seconds'], statuses=dict(statuses),
                 classical_queue_seconds=waits, gpu_peak_reserved_mib=max((p for p in peaks if p is not None),
-                                                                        default=None))
+                                                                         default=None))
 
 
 def main(argv=None):
