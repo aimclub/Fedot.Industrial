@@ -16,6 +16,9 @@ def test_local_and_global_experts_share_a_gate_and_do_not_use_score_targets(regr
     fold = ValidationFold(panel.take(tuple(range(28))), panel.take(tuple(range(35, 27, -1))), (24, 25, 26, 27))
     result = compare_charts(fold, classes)
     assert result['keys'] == list(range(35, 27, -1))
+    assert result['target_interval'] == (1, 29)
+    if not regression:
+        assert result['feature_widths']['class_charts'] == len(classes) * result['feature_widths']['global']
     assert len(result['clusters']) == 2
     assert not any(row['fallback'] for row in result['clusters'])
     np.testing.assert_allclose(np.asarray(result['gates']).sum(axis=1), 1)

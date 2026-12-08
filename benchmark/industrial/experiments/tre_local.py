@@ -23,8 +23,8 @@ from .supervised_pilot.data import read_development
 from .supervised_pilot.execution import _folds, write_record
 from .supervised_pilot.regression import score_regression
 from .supervised_pilot.training import LabelCodec
-from .tre_product import _FLOOR, block_panel
-from .tre_temporal import compare_cases
+from .tre_product import _FLOOR, aligned_block_panel
+from .tre_temporal import compare_cases, target_interval
 
 
 def _coordinates(bank, refs=None):
@@ -95,8 +95,11 @@ def _distortion(bank, global_coords, local_coords, mode_distances):
 
 
 def compare_charts(fold, classes, *, seed=42):
-    views = compare_cases()[-1][1]
-    fit, score = block_panel(fold.fit.features, views), block_panel(fold.score.features, views)
+    if fold.fit.features.shape[1:] != fold.score.features.shape[1:]:
+        raise ValueError('Local charts require matching channel and time axes')
+    case = next(case for case in compare_cases() if case.name == 'delay_cospectra')
+    fit = aligned_block_panel(fold.fit.features, case)
+    score = aligned_block_panel(fold.score.features, case)
     y = LabelCodec(classes).encode(fold.fit.target) if classes else fold.fit.target
     prefix = np.ones(len(y), dtype=bool)
     global_ref = _references(fit, prefix)
@@ -104,11 +107,13 @@ def compare_charts(fold, classes, *, seed=42):
     global_model = _model(x, y, bool(classes))
     base = _predict(global_model, z, bool(classes))
     variants = {'global': base}
+    widths = dict.fromkeys(('global', 'global_ensemble', 'local_ensemble'), x.shape[1])
     if classes:
         class_refs = tuple(_references(fit, y == index) for index in range(len(classes)))
         cx = np.concatenate(tuple(_coordinates(fit, ref) for ref in class_refs), axis=1)
         cz = np.concatenate(tuple(_coordinates(score, ref) for ref in class_refs), axis=1)
         variants['class_charts'] = _predict(_model(cx, y, True), cz, True)
+        widths['class_charts'] = cx.shape[1]
 
     labels, weights, distances = _gate(_coordinates(fit), _coordinates(score), k=2, seed=seed)
     global_routes, local_routes, projections, counts = [], [], [], []
@@ -130,6 +135,7 @@ def compare_charts(fold, classes, *, seed=42):
     variants['local_ensemble'] = np.einsum('nk,kn...->n...', weights, np.stack(local_routes))
     return dict(
         metrics={key: _metrics(fold, classes, value) for key, value in variants.items()},
+        feature_widths=widths, target_interval=target_interval(fold.fit.features.shape[-1], case),
         keys=fold.score.rows.tolist(), gates=weights.tolist(), clusters=counts,
         distortion=_distortion(score, z, projections, distances),
     )
@@ -139,15 +145,20 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--development', required=True, type=Path)
     parser.add_argument('--receipt-sha256', required=True)
+    parser.add_argument('--fold', type=int, default=0)
     parser.add_argument('--output', required=True, type=Path)
     args = parser.parse_args(argv)
     if args.output.exists():
         raise FileExistsError(args.output)
     panel, receipt = read_development(args.development, args.receipt_sha256)
     started = perf_counter()
-    result = compare_charts(_folds(panel, receipt)[0], tuple(receipt['classes']))
+    folds = _folds(panel, receipt)
+    if not 0 <= args.fold < len(folds):
+        parser.error('Choose an existing TRAIN fold by its zero-based index')
+    result = compare_charts(folds[args.fold], tuple(receipt['classes']))
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    write_record(args.output, dict(dataset=panel.dataset, official_test_used=False, seed=42,
+    write_record(args.output, dict(protocol='tre_local@2', dataset=panel.dataset, official_test_used=False,
+                                   fold=args.fold, seed=42,
                                    development_sha256=args.receipt_sha256, seconds=perf_counter() - started, **result))
     return 0
 
