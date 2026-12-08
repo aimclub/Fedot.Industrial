@@ -100,6 +100,7 @@ fedot_ind = [
     "integration/fedot/extensions/catalog.json",
     "integration/fedot/compat/manifest.json",
     "integration/fedot/compat/patches/*.patch",
+    "tools/supervised_graph_report.html",
 ]
 
 [tool.coverage.report]

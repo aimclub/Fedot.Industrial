@@ -6,14 +6,14 @@ from zipfile import ZipFile
 import numpy as np
 import pytest
 
-from benchmark.industrial.experiments.supervised_pilot.data import Panel, _write_role, digest
+from benchmark.industrial.experiments.supervised_pilot.data import Panel, _write_role, canonical_bytes, digest
 from benchmark.industrial.experiments.supervised_pilot.search_journal import SearchJournal
 from benchmark.industrial.experiments.supervised_pilot.tsc_v3_campaign import campaign_plan
 from benchmark.industrial.experiments.supervised_pilot.tsc_space_v3 import (
     EVOLUTION_GENERATIONS, VERSION, TscGraph, TscSpace, feature_component,
 )
 from benchmark.industrial.experiments.supervised_pilot.tsc_v3_official import (
-    checked_freeze, compare_accuracy, freeze_plan, score_archive, score_locked,
+    ARCHIVE_ALLOWLIST, SINGLE_SEED_FREEZE, checked_freeze, compare_accuracy, freeze_plan, score_archive, score_locked,
 )
 from benchmark.industrial.experiments.supervised_pilot.tsc_v3_search import _append_event, run_search
 from benchmark.industrial.experiments.supervised_pilot.tsc_v3_ucr import (
@@ -124,6 +124,46 @@ def test_freeze_uses_train_loss_and_rejects_incomplete_or_tampered_runs(tmp_path
         freeze_plan(_seal(), lambda _, seed: rows[seed], REVISION)
     rows[123]['status'] = 'incomplete'
     assert freeze_plan(_seal(), lambda _, seed: rows[seed], REVISION)['payload']['decisions'][0]['choice']['seed'] == 42
+
+
+def test_seed42_archive_requires_approved_receipt_and_does_not_change_default_policy(tmp_path):
+    graph = TscGraph.of((feature_component('riemann_torch_tangent_mdm', 'logreg'),))
+    legacy = 'd' * 64
+    row = dict(_locked_candidate(graph, 42, .3), runtime_sha256=legacy)
+    seal = _seal()
+    seal['datasets'].append(dict(seal['datasets'][0], dataset='ArrowHead'))
+    allowlist = dict(version=ARCHIVE_ALLOWLIST, seal_sha256=digest(canonical_bytes(seal)),
+                     runtime_sha256=REVISION, receipts={'ECG200': dict(
+                         receipt_sha256=digest(canonical_bytes(row)), search_runtime_sha256=legacy)})
+    approval = digest(canonical_bytes(allowlist))
+    calls = []
+
+    def archived(name, seed):
+        calls.append((name, seed))
+        return row
+
+    with pytest.raises(ValueError, match='fixed seeds'):
+        freeze_plan(seal, archived, REVISION)
+    assert calls == [('ECG200', 42), ('ECG200', 123)]
+    calls.clear()
+    options = dict(archive_allowlist=allowlist, allowlist_sha256=approval)
+    freeze = freeze_plan(seal, archived, REVISION, **options)
+    assert calls == [('ECG200', 42)]
+    payload = checked_freeze(freeze, freeze['sha256'], seal, REVISION)
+    assert payload['version'] == SINGLE_SEED_FREEZE and payload['archive_allowlist_sha256'] == approval
+    approved, omitted = payload['decisions']
+    assert approved['choice']['seed'] == 42 and approved['choice']['graph_sha256'] == graph.key
+    assert omitted['choice'] is None and omitted['reason'] == 'not_in_approved_archive'
+    assert score_locked(omitted, None, None, None)['official_test_used'] is False
+
+    with pytest.raises(ValueError, match='approved receipt'):
+        freeze_plan(seal, lambda _, __: dict(row, generations=0), REVISION, **options)
+    with pytest.raises(ValueError, match='allowlist does not match'):
+        freeze_plan(seal, archived, REVISION, archive_allowlist=allowlist, allowlist_sha256='0' * 64)
+    tampered = deepcopy(freeze)
+    tampered['payload']['archive_allowlist_sha256'] = '0' * 64
+    with pytest.raises(ValueError, match='approved pre-TEST freeze'):
+        score_archive(tmp_path, tmp_path, Path('unread-test.zip'), tampered, freeze['sha256'], seal, REVISION)
 
 
 def test_locked_graph_reads_synthetic_test_once_and_compares_official_accuracy(tmp_path):

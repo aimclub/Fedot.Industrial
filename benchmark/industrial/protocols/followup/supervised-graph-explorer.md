@@ -15,3 +15,10 @@
 ```console
 python -m benchmark.industrial.experiments.supervised_pilot.suite_explorer --receipts <результаты> --output <отчёт>/evolution.html
 ```
+
+Для просмотра из установленного пакета сначала сформируйте переносимый JSON в рабочей копии с проверенными квитанциями. JSON содержит графы, историю, метрики и готовые изображения, но не исходные выборки или веса. Установленный Industrial отрисовывает этот пакет автономно; он не загружает квитанции и не повторяет их проверку.
+
+```console
+python -m benchmark.industrial.experiments.supervised_pilot.suite_explorer --receipts <результаты> --export-payload evolution.json
+python -m fedot_ind.tools.supervised_graph_report --payload evolution.json --output evolution.html
+```
