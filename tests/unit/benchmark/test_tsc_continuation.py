@@ -1,5 +1,6 @@
 from copy import deepcopy
 from hashlib import sha256
+import json
 import subprocess
 
 import pytest
@@ -18,7 +19,7 @@ BINDING = dict(dataset='Fixture', development_sha256='e' * 64, train_sha256='d' 
 SPACE = TscSpace(1, 24)
 
 
-def execute(output, *, budget, runtime=OLD, fail_call=None):
+def execute(output, *, budget, runtime=OLD, fail_call=None, binding=BINDING):
     log = []
 
     def batch(graphs, persist):
@@ -35,7 +36,7 @@ def execute(output, *, budget, runtime=OLD, fail_call=None):
             outputs.append(row)
         return tuple(outputs)
     journal = SearchJournal(output / 'checkpoint', runtime)
-    return run_search(SPACE, output, journal, seed=42, binding=BINDING, batch=batch, budget=budget), log
+    return run_search(SPACE, output, journal, seed=42, binding=binding, batch=batch, budget=budget), log
 
 
 def source_plan(source, count):
@@ -179,3 +180,43 @@ def test_replay_catalogue_must_attest_the_pinned_source(replay_checkout):
     git('commit', '-qm', 'Invalid replay catalogue')
     with pytest.raises(ValueError, match='Invalid legacy continuation profile'):
         continuation.verify_replay_code(git)
+
+
+def test_legacy_cli_keeps_candidate_backend_on_shared_work_branch(tmp_path, monkeypatch, capsys):
+    from benchmark.industrial.experiments.supervised_pilot.tsc_work_dispatch import TscDaskMode
+
+    source, target = tmp_path / 'old', tmp_path / 'continued'
+    binding = dict(BINDING, accelerator=dict(device='cuda:0', workers=3, slots=2, memory_mib=200, stage_mib=100,
+                                             candidate_seconds=90, total_seconds=900))
+    execute(source, budget=2, binding=binding)
+    original = contents(source)
+    snapshot = continuation.export_prefix(source, runtime=OLD, commit=continuation.LEGACY_COMMIT)
+    snapshot_path = tmp_path / 'prefix.json'
+    write_record(snapshot_path, snapshot)
+    monkeypatch.setattr(continuation.search_journal, 'runtime_revision', lambda *, source_commit=None:
+                        OLD if source_commit == continuation.LEGACY_COMMIT else NEW)
+    monkeypatch.setattr(continuation, 'verify_replay_code', lambda: None)
+    monkeypatch.setattr(continuation, 'read_development', lambda *_: (None, {'train_sha256': binding['train_sha256']}))
+    calls = []
+
+    def run(development, receipt, output, config, seed, generations, *, dask_mode):
+        assert dask_mode is TscDaskMode.CANDIDATE
+        assert development == tmp_path / 'train'
+        assert (receipt, output, seed, generations) == (binding['development_sha256'], target, 42, 4)
+        assert config.device == 'cuda:0' and config.candidate_seconds == 90
+        result, submitted = execute(output, budget=generations, runtime=NEW, binding=binding)
+        calls.extend(submitted)
+        return result
+
+    monkeypatch.setattr(continuation, 'run_on_development', run)
+    flags = ['--snapshot', str(snapshot_path), '--snapshot-sha256', snapshot['sha256'],
+             '--development', str(tmp_path / 'train'), '--development-sha256', binding['development_sha256'],
+             '--extra-generations', '2']
+    continuation.main(['plan', *flags])
+    plan = json.loads(capsys.readouterr().out)
+    assert not target.exists() and not calls
+    assert plan['payload']['reused'] == 26 and plan['payload']['first_new_generation'] == 3
+    assert continuation.main(['run', *flags, '--output', str(target), '--plan-sha256', plan['sha256']]) == 0
+    _, uninterrupted_calls = execute(tmp_path / 'reference', budget=4, binding=binding)
+    assert calls == uninterrupted_calls[26:]
+    assert contents(source) == original

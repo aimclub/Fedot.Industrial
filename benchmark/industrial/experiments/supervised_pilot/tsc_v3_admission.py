@@ -83,14 +83,17 @@ class GpuAdmission:
     slots: int
     memory_mib: int
     stage_mib: int
-    candidate_seconds: int
-    total_seconds: int
+    candidate_seconds: int | None
+    total_seconds: int | None
 
     def __post_init__(self):
+        fixed = (self.workers, self.slots, self.memory_mib, self.stage_mib)
+        candidate, total = self.candidate_seconds, self.total_seconds
+        deadline_ok = (candidate is None and total is None) or (
+            type(candidate) is int and type(total) is int and 0 < candidate < total)
         if (not re.fullmatch(r'cuda:[0-9]+', self.device)
-                or min(self.workers, self.slots, self.memory_mib, self.stage_mib, self.candidate_seconds) < 1
-                or self.slots > self.workers or self.slots * self.stage_mib > self.memory_mib
-                or self.candidate_seconds >= self.total_seconds):
+                or any(type(value) is not int or value < 1 for value in fixed)
+                or self.slots > self.workers or self.slots * self.stage_mib > self.memory_mib or not deadline_ok):
             raise ValueError('Inconsistent Dask GPU admission budget')
 
 
