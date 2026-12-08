@@ -6,8 +6,9 @@ from benchmark.industrial.experiments.supervised_pilot.dag import shared_compari
 from benchmark.industrial.experiments.supervised_pilot.data import canonical_bytes, digest
 from benchmark.industrial.experiments.supervised_pilot.space import Branch, Graph, QUANTILE_LOGREG
 from benchmark.industrial.experiments.supervised_pilot.suite_explorer import (
-    _candidate, _finalist, _generations, _graph_images, render,
+    _candidate, _finalist, _generations, _graph_images, main, render,
 )
+from fedot_ind.tools.supervised_graph_report import PORTABLE_REPORT, main as render_portable
 
 
 def _history(pools, archives):
@@ -63,14 +64,26 @@ def test_finalist_reads_only_metric_and_verifies_freeze(tmp_path):
 
 
 def test_embedded_json_cannot_close_the_script_element(tmp_path, monkeypatch):
-    data = {'datasets': {}, 'example': '</script><img src="incorrect">', 'images': {}}
+    data = {'datasets': {}, 'revisions': {'example': '</script>'}, 'freeze': 'sample'}
     monkeypatch.setattr('benchmark.industrial.experiments.supervised_pilot.suite_explorer.build_payload',
                         lambda _: data)
     out = tmp_path / 'evolution.html'
     render(tmp_path, out)
     payload = out.read_text(encoding='utf-8').split('id="evidence">')[1].split('</script>')[0]
     assert '<' not in payload
-    assert json.loads(payload) == data
+    assert json.loads(payload) == dict(data, images={}, version=PORTABLE_REPORT)
+
+
+def test_portable_report_can_be_rebuilt_without_benchmark_receipts(tmp_path, monkeypatch):
+    data = {'datasets': {}, 'revisions': {'revision': 'sample'}, 'freeze': 'sample'}
+    monkeypatch.setattr('benchmark.industrial.experiments.supervised_pilot.suite_explorer.build_payload',
+                        lambda _: dict(data))
+    payload = tmp_path / 'evolution.json'
+    main(['--receipts', str(tmp_path), '--export-payload', str(payload)])
+    direct, portable = tmp_path / 'direct.html', tmp_path / 'portable.html'
+    render(tmp_path, direct)
+    render_portable(['--payload', str(payload), '--output', str(portable)])
+    assert portable.read_bytes() == direct.read_bytes()
 
 
 def test_render_once_for_a_candidate_seen_across_multiple_runs(monkeypatch):

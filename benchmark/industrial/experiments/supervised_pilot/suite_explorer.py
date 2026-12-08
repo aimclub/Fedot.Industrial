@@ -8,6 +8,7 @@ from math import isfinite
 from pathlib import Path
 
 from fedot_ind.tools.graph_visualization import render_fedot_graph
+from fedot_ind.tools.supervised_graph_report import PORTABLE_REPORT, write_graph_report
 
 from ...protocols.json_io import parse_protocol_json
 from .dag import parse_dag
@@ -136,21 +137,29 @@ def _graph_images(datasets):
     return images
 
 
-def render(root, output):
+def portable_payload(root):
     payload = build_payload(root)
     payload['images'] = _graph_images(payload['datasets'])
-    embedded = json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
-    template = Path(__file__).with_suffix('.html').read_text(encoding='utf-8')
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(template.replace('/* PAYLOAD */', embedded.replace('<', r'\u003c'), 1), encoding='utf-8')
+    return dict(payload, version=PORTABLE_REPORT)
+
+
+def render(root, output):
+    write_graph_report(portable_payload(root), output)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--receipts', required=True, type=Path)
-    parser.add_argument('--output', required=True, type=Path)
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument('--output', type=Path)
+    target.add_argument('--export-payload', type=Path)
     args = parser.parse_args(argv)
-    render(args.receipts, args.output)
+    if args.export_payload is None:
+        render(args.receipts, args.output)
+    else:
+        payload = portable_payload(args.receipts)
+        args.export_payload.parent.mkdir(parents=True, exist_ok=True)
+        args.export_payload.write_text(json.dumps(payload, ensure_ascii=False, allow_nan=False), encoding='utf-8')
 
 
 if __name__ == '__main__':
