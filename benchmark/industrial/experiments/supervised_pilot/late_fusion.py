@@ -44,11 +44,10 @@ def _assemble(fold, branches, classes):
     return first, np.stack([item.values for item in fold], axis=1)
 
 
-def _stack(folds, assessment, *, development, holdout):
+def _stack(folds, assessment, *, development, holdout, classes):
     if not folds or not assessment:
         raise ValueError('At least one development fold and an assessment table are required')
     branches = tuple(item.branch for item in assessment)
-    classes = assessment[0].classes
     test, test_values = _assemble(assessment, branches, classes)
     if (development.dataset != holdout.dataset or test.fitted != tuple(development.rows)
             or test.predicted != tuple(holdout.rows)):
@@ -63,7 +62,7 @@ def _stack(folds, assessment, *, development, holdout):
         seen.update(first.predicted)
         keys.extend(first.predicted)
         values.append(matrix)
-    return classes, tuple(keys), np.concatenate(values), test_values
+    return branches, tuple(keys), np.concatenate(values), test_values
 
 
 def _weights(count):
@@ -89,8 +88,12 @@ def _class_targets(panel, classes):
         raise ValueError('A label is absent from the frozen class order') from error
 
 
-def evaluate_fusion(folds, assessment, *, development, holdout):
-    classes, keys, train, score = _stack(folds, assessment, development=development, holdout=holdout)
+def evaluate_fusion(folds, assessment, *, development, holdout, classes):
+    """Compare combiners and controls on identical branch predictions and TRAIN roles."""
+    branches, keys, train, score = _stack(folds, assessment, development=development, holdout=holdout,
+                                          classes=classes)
+    if development.target.shape != development.rows.shape or holdout.target.shape != holdout.rows.shape:
+        raise ValueError('Fusion requires one target per object')
     fit_panel = development.take(keys)
     if classes:
         train_y, score_y = _class_targets(fit_panel, classes), _class_targets(holdout, classes)
@@ -113,15 +116,24 @@ def evaluate_fusion(folds, assessment, *, development, holdout):
         return dict(method=method, selected_params=params, seconds=duration, metrics=prepare(prediction),
                     predictions=prediction.tolist())
 
-    def weighted():
-        def loss(weights):
-            prediction = np.einsum('nb...,b->n...', train, weights)
-            if not classes:
-                return _rmse(train_y, prediction)
-            return log_loss(train_y, prediction, labels=np.arange(len(classes)))
+    def tuning_loss(prediction):
+        if classes:
+            return float(log_loss(train_y, prediction, labels=np.arange(len(classes))))
+        return _rmse(train_y, prediction)
 
-        weights = min(_weights(train.shape[1]), key=lambda w: (loss(w), np.linalg.norm(w - 1 / train.shape[1])))
+    def weighted():
+        def rank(weights):
+            loss = tuning_loss(np.einsum('nb...,b->n...', train, weights))
+            return loss, np.linalg.norm(weights - 1 / len(branches))
+
+        weights = min(_weights(len(branches)), key=rank)
         return np.einsum('nb...,b->n...', score, weights), dict(weights=weights.tolist())
+
+    def best_single():
+        losses = [tuning_loss(train[:, index]) for index in range(len(branches))]
+        index = int(np.argmin(losses))
+        return score[:, index], dict(branch=branches[index], metric='log_loss' if classes else 'rmse',
+                                     oof_loss=losses[index])
 
     def fitted():
         model = LogisticRegression(C=1., max_iter=500) if classes else Ridge(alpha=1.)
@@ -134,4 +146,11 @@ def evaluate_fusion(folds, assessment, *, development, holdout):
         results.append(run('log_pool', lambda: (softmax(np.log(np.maximum(score, 1e-12)).mean(axis=1), axis=1),
                                                 dict(probability_floor=1e-12))))
     results.append(run('logistic' if classes else 'ridge', fitted))
+    results.append(run('best_single', best_single))
+    baselines = {row['method']: row['metrics'] for row in (results[0], results[-1])}
+    for row in results:
+        row['metric_deltas'] = {
+            name: {metric: value - control[metric] for metric, value in row['metrics'].items()}
+            for name, control in baselines.items()
+        }
     return dict(classes=classes, tuning_keys=keys, assessment_keys=tuple(map(int, holdout.rows)), methods=results)
