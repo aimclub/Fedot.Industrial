@@ -13,7 +13,7 @@ from .execution import _batch, _folds, read_record, search, write_record
 from .protocol import tsc_protocol
 from .runtime import Job, ValidationFold, evaluate
 from .search_journal import SearchJournal
-from .space import NEURAL, Branch, parse_graph
+from .space import NEURAL, parse_graph
 from .staged import PilotAccelerator
 from .training import TrainingHyperparameters, training_policy
 

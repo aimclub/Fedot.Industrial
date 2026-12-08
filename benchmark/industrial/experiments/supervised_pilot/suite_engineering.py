@@ -1,6 +1,5 @@
 """Short controls for the Dask tail and the real candidate checkpoint."""
 
-from pathlib import Path
 from shutil import copy2, copytree
 
 import numpy as np

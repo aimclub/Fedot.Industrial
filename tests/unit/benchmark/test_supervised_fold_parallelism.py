@@ -89,7 +89,7 @@ def test_partial_evaluation_never_reports_success(monkeypatch, bad_status):
     monkeypatch.setattr(pilot, 'execute_pilot_stages', run)
     accepted = []
     result, = pilot.execute_fold_pilot(_plan(payloads), payloads, session=None, accelerator=None,
-                                      on_success=accepted.append)
+                                       on_success=accepted.append)
     assert result.candidate_id == payloads[0][0].candidate_id
     assert result.status is bad_status and result.value is None and not accepted
 
@@ -107,7 +107,7 @@ def test_fold_adapter_rejects_a_longer_batch_deadline_than_a_graph():
     jobs = _jobs()
     with pytest.raises(ValueError, match='shared deadline'):
         pilot.execute_fold_pilot(replace(_plan(jobs), total_timeout_seconds=241), jobs,
-                                session=None, accelerator=None)
+                                 session=None, accelerator=None)
 
 
 def test_deadline_counts_only_complete_graphs_and_clips_slot_occupancy():

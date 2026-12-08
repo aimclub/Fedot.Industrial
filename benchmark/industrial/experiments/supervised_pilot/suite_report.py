@@ -201,7 +201,7 @@ def _spd(root, dataset):
     if not rows:
         return '<p>Сопоставление SPD недоступно.</p>'
     outcomes = [(seed, metric, *(_number(median(row['metrics'][name][metric] for row in rows
-                                               if row['seed'] == seed))
+                                                if row['seed'] == seed))
                                  for name in ('global', 'global_ensemble'))) for seed in SEEDS]
     return _table(('Seed', 'Метрика', 'Глобальная модель', 'Два режима с общей опорой'), outcomes)
 
@@ -370,7 +370,7 @@ def render(root, report, reference, tser_reference=None, test_sources=None, aeon
                          + _render_graph(root, data, r) + '</details>' for r in current
                          if r['record']['kind'] in ('graph', 'dag'))
         test = [(_label(r['model']), r['test_rows'], _number(r[main_metric]),
-                  _number(r['mae'] if data in TSER else r['balanced_accuracy'])) for r in current]
+                 _number(r['mae'] if data in TSER else r['balanced_accuracy'])) for r in current]
         sections.append(f'<section id="{data}"><h2>{data}</h2><h3>Парный поиск · отложенный TRAIN</h3>'
                         + _table(('Seed', 'Вариант', 'Статус', 'Оценок', _primary(data),
                                   'MAE / log loss', 'Одиночная ветвь', 'Время, с'), details)

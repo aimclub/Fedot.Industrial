@@ -24,7 +24,7 @@ def comparison_jobs(folds, classes, *, seed, recipe):
     comparisons = dict(recurrence=Graph.of((recurrence,)), cwt=Graph.of((cwt,)),
                        **{method: Graph.of((recurrence, cwt), method) for method in FUSIONS})
     return tuple((EvaluationTask(label, seed), Job(graph, folds if label in ('recurrence', 'cwt', 'mean') else folds[:1],
-                                                    classes, {'cnn2d_classifier': recipe}, 'cuda:0'))
+                                                   classes, {'cnn2d_classifier': recipe}, 'cuda:0'))
                  for label, graph in comparisons.items())
 
 

@@ -78,6 +78,7 @@ def prepare_candidate(payload):
     task, job = payload
     codec = _codec(job)
     classical = tuple(branch for branch in job.branches if branch.head not in NEURAL)
+
     def prepare_fold(fold):
         predictions = iter(_evaluate_branches(task, job, fold, codec, job.reuse_scope, classical))
         return tuple(_prepare_head(branch, fold, codec, job, task.seed) if branch.head in NEURAL
