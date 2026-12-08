@@ -1,5 +1,6 @@
 from copy import deepcopy
 from hashlib import sha256
+import subprocess
 
 import pytest
 
@@ -122,15 +123,59 @@ def test_invalid_transition_or_tampered_prefix_is_rejected(tmp_path):
         source_plan(source, 1)
 
 
-def test_source_fingerprint_rejects_an_unreviewed_evaluator():
-    changed = f'{continuation.PILOT_PATH}/runtime.py'
+@pytest.fixture
+def replay_checkout(tmp_path):
+    def git(*args):
+        return subprocess.check_output(
+            ('git', '-C', str(tmp_path), '-c', 'user.name=Replay Test', '-c', 'user.email=replay@example.invalid',
+             '-c', 'commit.gpgsign=false', *args), encoding='utf-8').strip()
 
-    def git(action, *args):
-        if action == 'diff':
-            return changed
-        return continuation.RUNTIME_FILES[args[0].rsplit('/', 1)[1]]
+    git('init', '-q')
+    source = tmp_path / 'fedot_ind' / 'evaluator.py'
+    source.parent.mkdir()
+    source.write_text('MODEL_THREADS = 1\n', encoding='utf-8')
+    git('add', '--', 'fedot_ind')
+    git('commit', '-qm', 'Fixture runtime')
+    expected = continuation.replay_tree_sha256(git)
+    catalogue = tmp_path / continuation.REPLAY_CATALOG
+    catalogue.parent.mkdir(parents=True)
+    write_record(catalogue, dict(legacy_commit=continuation.LEGACY_COMMIT, candidate_trees={'fixture': expected}))
+    git('add', '--', continuation.REPLAY_CATALOG)
+    git('commit', '-qm', 'Approve fixture')
+    return git, source
 
+
+def test_replay_profile_accepts_identical_tree_after_commit_rewriting(replay_checkout):
+    git, _ = replay_checkout
+    old_head = git('rev-parse', 'HEAD')
     continuation.verify_replay_code(git)
-    changed = 'fedot_ind/core/other.py'
-    with pytest.raises(ValueError, match='outside the attested'):
+    git('commit', '--allow-empty', '-qm', 'Same runtime under a different revision')
+    assert git('rev-parse', 'HEAD') != old_head
+    continuation.verify_replay_code(git)
+
+
+@pytest.mark.parametrize('change', ('edit', 'add', 'delete'))
+def test_replay_profile_rejects_unknown_runtime_changes(replay_checkout, change):
+    git, source = replay_checkout
+    if change == 'edit':
+        source.write_text('MODEL_THREADS = 7\n', encoding='utf-8')
+    elif change == 'add':
+        source.with_name('new_module.py').write_text('pass\n', encoding='utf-8')
+    else:
+        source.unlink()
+    with pytest.raises(ValueError, match='committed runtime'):
+        continuation.verify_replay_code(git)
+    git('add', '-A')
+    git('commit', '-qm', 'Unreviewed runtime')
+    with pytest.raises(ValueError, match='does not support this runtime tree'):
+        continuation.verify_replay_code(git)
+
+
+def test_replay_catalogue_must_attest_the_pinned_source(replay_checkout):
+    git, source = replay_checkout
+    catalogue = source.parents[1] / continuation.REPLAY_CATALOG
+    write_record(catalogue, dict(legacy_commit='unknown', candidate_trees={'fixture': 'a' * 64}))
+    git('add', '--', continuation.REPLAY_CATALOG)
+    git('commit', '-qm', 'Invalid replay catalogue')
+    with pytest.raises(ValueError, match='Invalid legacy continuation profile'):
         continuation.verify_replay_code(git)

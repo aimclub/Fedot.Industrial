@@ -15,6 +15,7 @@ from benchmark.industrial.experiments.supervised_pilot.data import canonical_byt
 from benchmark.industrial.experiments.supervised_pilot.execution import read_record, write_record
 from benchmark.industrial.experiments.supervised_pilot.tsc_space_v3 import ELITES, POPULATION, VERSION, TscSpace
 from benchmark.industrial.experiments.supervised_pilot.tsc_v3_search import _proposals, _rank, run_on_development
+from benchmark.industrial.protocols.json_io import parse_protocol_json
 from fedot_ind.core.optimizer.evaluation.contracts import ExecutionStatus
 
 LEGACY_COMMIT = '12ee56d8abfdcbba48814132fcd2250cbf8b0f3a'
@@ -23,18 +24,8 @@ PLAN = 'tsc_v3_continue@1'
 PROFILE_KEYS = ('dataset', 'development_sha256', 'train_sha256', 'classes', 'recipes', 'accelerator', 'seed',
                 'graph_version', 'space', 'generations', 'population', 'elites')
 ASSESSMENT_KEYS = ('candidate_id', 'status', 'duration_seconds', 'value', 'error')
-RUNTIME_FILES = {
-    'dag_runtime.py': '6eeb6c4c14e1152751ca2a360a2625782512b80f',
-    'late_fusion.py': '14cd3ae6916160a3c6c23117f36a41390f3d196f',
-    'runtime.py': '16412e40459677438807d28925acc16a2e244d92',
-    'scalogram.py': '70af9b1ae4e9c48ba498cfd45681aa4ba138d192',
-    'search_journal.py': '887ec3ddc97642eac6c8210655b2db0cd1f60a5b',
-    'staged.py': '64890eda2735e594eda3c286e95a09a6cd9aa439',
-    'tsc_runtime_v3.py': 'ec7def9523b3ac779d2e9f0a3f429bbb6ca39d7f',
-    'tsc_pruning.py': '08fa9218ee6ffcfa54dea4f86b450f110019ed47',
-    'tsc_tuning.py': 'f04471d387128754ffe6439546b78c86e69e7486',
-}
-PILOT_PATH = 'benchmark/industrial/experiments/supervised_pilot'
+REPLAY_CATALOG = 'benchmark/industrial/experiments/supervised_pilot/tsc_replay_profiles.json'
+REPLAY_SCOPE = ('benchmark', 'fedot_ind', 'packages', 'pyproject.toml', 'requirements.txt')
 
 
 def _sha(value):
@@ -62,19 +53,28 @@ def _same(left, right):
 
 def _git(*args):
     root = Path(search_journal.__file__).resolve().parents[4]
-    return subprocess.check_output(('git', '-C', str(root), *args), text=True).strip()
+    return subprocess.check_output(('git', '-C', str(root), *args), encoding='utf-8').strip()
+
+
+def replay_tree_sha256(git=_git, *, tree='HEAD'):
+    """Hash the exact tracked modes, paths and blobs, independent of commit ancestry."""
+    entries = git('ls-tree', '-r', '--full-tree', '-z', tree, '--', *REPLAY_SCOPE).split('\0')
+    # The catalogue cannot include its own blob in the fingerprint.
+    return _sha([entry for entry in entries if entry and entry.partition('\t')[2] != REPLAY_CATALOG])
 
 
 def verify_replay_code(git=_git):
-    """Permit only the reviewed transition; equality of graph hashes alone cannot attest evaluation semantics."""
-    changes = git('diff', '--name-only', '--no-renames', '--diff-filter=DMT', LEGACY_COMMIT, 'HEAD', '--',
-                  'benchmark', 'fedot_ind', 'packages', 'pyproject.toml').splitlines()
-    paths = {f'{PILOT_PATH}/{file}': revision for file, revision in RUNTIME_FILES.items()}
-    if set(changes) - paths.keys():
-        raise ValueError('Legacy continuation does not support changes outside the attested runtime files')
-    for path, revision in paths.items():
-        if git('rev-parse', f'HEAD:{path}') != revision:
-            raise ValueError(f'Legacy continuation does not support the runtime version of {path}')
+    """Allow only reviewed code for the legacy candidate evaluator."""
+    if git('status', '--porcelain', '--untracked-files=normal', '--', *REPLAY_SCOPE):
+        raise ValueError('Legacy continuation requires committed runtime sources')
+    profiles = parse_protocol_json(git('show', f'HEAD:{REPLAY_CATALOG}'))
+    if (not isinstance(profiles, dict) or set(profiles) != {'legacy_commit', 'candidate_trees'}
+            or profiles['legacy_commit'] != LEGACY_COMMIT
+            or not isinstance(profiles['candidate_trees'], dict) or not profiles['candidate_trees']
+            or not all(_is_sha(value) for value in profiles['candidate_trees'].values())):
+        raise ValueError('Invalid legacy continuation profile catalogue')
+    if replay_tree_sha256(git) not in profiles['candidate_trees'].values():
+        raise ValueError('Legacy continuation does not support this runtime tree')
 
 
 def _profile(receipt):
@@ -293,6 +293,7 @@ def main(argv=None):
     if not _same(asdict(config), prefix.profile['accelerator']):
         raise ValueError('The saved executor configuration changed during validation')
     initialize_continuation(args.output, prefix, plan)
+    # The archived binding uses candidate execution; a different evaluator needs a separate transition.
     receipt = run_on_development(args.development, args.development_sha256, args.output, config,
                                  prefix.profile['seed'], request['through_generation'])
     return 0 if receipt['status'] == 'complete' else 1
