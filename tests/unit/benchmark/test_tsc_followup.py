@@ -63,6 +63,7 @@ def _measure(job, _seed, _policy):
     assert max(max(fold.score.rows) for fold in job.folds) < 12
     score = .8 if job.recipe.overrides else .72
     return dict(status='succeeded', fold_quality=[score], prediction_seconds=.01 * len(job.branches),
+                prediction_objects_per_second=400 / len(job.branches),
                 evaluation_seconds=1., peak_cuda_reserved_mib=None)
 
 
@@ -79,7 +80,8 @@ def test_manifest_and_freeze_are_train_only_and_test_is_scored_once(protocol, tm
         jobs.append((job.graph.key, job.recipe.key))
         assert job.folds[0].fit.rows.tolist() == list(range(12))
         assert job.folds[0].score.rows.tolist() == [12, 13]
-        return {'folds': [dict(keys=[12, 13], training=[], accuracy=1., balanced_accuracy=1., f1_macro=1.)]}
+        return {'folds': [dict(keys=[12, 13], training=[], accuracy=1., balanced_accuracy=1., f1_macro=1.,
+                               log_loss=.3 if job.recipe.overrides else .5)]}
 
     monkeypatch.setattr(followup, 'load_test', observe)
     plan = followup.build_plan(manifest, tmp_path, seal, 'f' * 64)
@@ -110,7 +112,16 @@ def test_manifest_and_freeze_are_train_only_and_test_is_scored_once(protocol, tm
         table = list(csv.DictReader(stream))
     assert {row['variant'] for row in table} == set(followup.VARIANTS)
     assert {row['status'] for row in table} == {'scored'}
-    assert len(read_record(output / 'paired-summary.json')['pairs']) == 5
+    by_variant = {row['variant']: row for row in table}
+    assert float(by_variant['A']['log_loss']) == .5
+    assert float(by_variant['C']['log_loss_delta_A']) == pytest.approx(-.2)
+    assert float(by_variant['B']['prediction_objects_per_second']) == 400
+    assert by_variant['A']['parameter_count'] == 'not_measured'
+    pairs = read_record(output / 'paired-summary.json')['pairs']
+    assert len(pairs) == 5
+    contrasts = {(row['treatment'], row['control']): row for row in pairs}
+    assert contrasts['C', 'A']['log_loss_delta'] == pytest.approx(-.2)
+    assert contrasts['B', 'A']['prediction_delta_objects_per_second'] == 200
     abandoned = next((output / 'official').glob('*.json'))
     write_record(abandoned, dict(read_record(abandoned), status='started'))
     with pytest.raises(ValueError, match='attempt was interrupted'):
