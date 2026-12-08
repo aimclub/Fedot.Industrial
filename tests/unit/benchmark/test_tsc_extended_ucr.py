@@ -46,7 +46,8 @@ def test_default_space_includes_mixed_graphs_and_excludes_minirocket():
     with pytest.raises(ValueError, match='outside'):
         TscGraph.of((Branch(MINIROCKET_LOGREG),))
     with pytest.raises(ValueError, match='outside'):
-        parse_tsc_graph(dict(graph.record(), components=[dict(operations=MINIROCKET_LOGREG, parameter=0)], fusion='mean'))
+        parse_tsc_graph(dict(graph.record(), components=[dict(
+            operations=MINIROCKET_LOGREG, parameter=0)], fusion='mean'))
 
 
 def test_space_can_propose_30_generations_without_repeating_evaluations():

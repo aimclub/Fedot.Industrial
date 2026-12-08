@@ -147,9 +147,9 @@ def _score_models(case, row, test_root, root, freeze_hash, test_identity):
         except (ValueError, RuntimeError, TimeoutError, OSError) as exc:
             result = dict(status='failed', error=dict(error_type=type(exc).__name__, message=str(exc)))
         write_record(root / f'{label}.json', dict(**spec, result=result, official_test_used=True,
-                                                 train_rows=len(train.rows), test_rows=len(test.rows),
-                                                 freeze_sha256=freeze_hash, test_sha256=source,
-                                                 test_target=test.target.tolist(), elapsed=monotonic() - started))
+                                                  train_rows=len(train.rows), test_rows=len(test.rows),
+                                                  freeze_sha256=freeze_hash, test_sha256=source,
+                                                  test_target=test.target.tolist(), elapsed=monotonic() - started))
         print(f'{case.dataset}/{label}: official TEST {result["status"]}', flush=True)
 
 
