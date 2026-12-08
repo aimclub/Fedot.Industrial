@@ -47,3 +47,9 @@ python -m benchmark.industrial.experiments.supervised_pilot.dag_comparison \
 | --- | --- | --- |
 | [Branch и Graph](https://github.com/aimclub/Fedot.Industrial/blob/3bf144f41ed16917d5441730cdad52d4754a3f13/benchmark/industrial/experiments/supervised_pilot/space.py) | Описывают ветви пилота | Добавить представление общих узлов с явными связями и чтение старых версий |
 | [Сборка графа FEDOT](https://github.com/aimclub/Fedot.Industrial/blob/3bf144f41ed16917d5441730cdad52d4754a3f13/benchmark/industrial/experiments/supervised_pilot/execution.py) | Переводит представление пилота в исполнение | Сохранить одну идентичность производителя признаков |
+
+Для повторной проверки используйте `dag_comparison --fold 0 --repeats 5`
+с закреплёнными `--development`, `--receipt-sha256` и новым `--output`.
+Порядок двух графов чередуется, каждый граф восстанавливается из записи до замера.
+`--measure-python-memory` отдельно измеряет пик отслеживаемых Python-выделений.
+Эта величина не характеризует память всего процесса или ускорение поиска.
