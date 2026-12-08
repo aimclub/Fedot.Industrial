@@ -115,6 +115,20 @@ python <новая-копия>/benchmark/industrial/experiments/supervised_pilot
 
 Следующие команды выполняют **из новой чистой копии**. Первая печатает JSON с планом и отпечатком; вторая требует именно этот отпечаток и новый каталог результата. Если процесс остановится, повторяют ту же команду с теми же параметрами и тем же каталогом.
 
+Перед чтением снимка проверяются точные отпечатки дерева Git из
+`tsc_replay_profiles.json`. Они учитывают файлы, пути и режимы в
+`benchmark`, `fedot_ind`, `packages`, `pyproject.toml` и `requirements.txt`.
+Сам каталог профилей не входит в собственный отпечаток, но читается
+только из записанного дерева, а незакоммиченные правки отклоняются.
+Идентичное дерево после squash проходит эту проверку; неизвестное
+содержимое, в том числе изменения автоформатирования после утверждения
+профиля, нет. Для нового дерева нужен отдельный просмотр изменений и
+проверка продолжения, затем явное добавление отпечатка в каталог.
+Переход сохраняет прежний режим оценки по целому кандидату. Его
+нельзя совмещать с переходом на другой режим Dask в рамках того же журнала.
+Отпечаток окружения, SHA-256 исходного TRAIN и проверка кандидатов
+первых поколений сохраняются.
+
 ```console
 python -m benchmark.industrial.experiments.supervised_pilot.tsc_continuation plan --snapshot <prefix.json> --snapshot-sha256 <prefix-sha> --development <sealed-train/dataset/development> --development-sha256 <development-sha> --extra-generations 10
 python -m benchmark.industrial.experiments.supervised_pilot.tsc_continuation run --snapshot <prefix.json> --snapshot-sha256 <prefix-sha> --development <sealed-train/dataset/development> --development-sha256 <development-sha> --extra-generations 10 --output <continuation> --plan-sha256 <plan-sha>
