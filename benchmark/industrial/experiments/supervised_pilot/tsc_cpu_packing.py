@@ -1,6 +1,7 @@
 """Co-locate common quantile prefixes and batch measured short CPU tasks."""
 
 from dataclasses import dataclass, replace
+from enum import Enum
 from itertools import chain
 
 from .tsc_feature_prefix import quantile_prefix
@@ -9,6 +10,13 @@ from .tsc_feature_prefix import quantile_prefix
 _SHORT_SECONDS = 1.
 _PACK_SECONDS = 2.
 _PACK_LIMIT = 3
+
+
+class CpuPackingPolicy(str, Enum):
+    disabled = 'disabled'
+    prefix_only = 'prefix-only'
+    short_only = 'short-only'
+    combined = 'combined'
 
 
 @dataclass(frozen=True)
@@ -42,18 +50,20 @@ class DispatchCounts:
     short_batches: int
 
 
-def _batches(units, timings, workers):
+def _batches(units, timings, workers, policy):
     prefixes, short = {}, {}
     for unit in units:
         if unit.neural:
             continue
         fold = id(unit.fold)
-        if len(unit.members) == 1:
+        if policy in (CpuPackingPolicy.prefix_only, CpuPackingPolicy.combined) and len(unit.members) == 1:
             member, = unit.members
             prefix = quantile_prefix(member.part, member.job)
             if prefix is not None:
                 prefixes.setdefault((fold, prefix), []).append(unit)
                 continue
+        if policy not in (CpuPackingPolicy.short_only, CpuPackingPolicy.combined):
+            continue
         estimate = None if timings is None or len(units) <= workers else timings.measured_cost(unit)
         if estimate is not None and estimate <= _SHORT_SECONDS:
             short.setdefault(fold, []).append((unit, estimate))
@@ -74,8 +84,12 @@ def _batches(units, timings, workers):
                  (batch for group in short.values() for batch in pack_short(group)))
 
 
-def pack_cpu_work(units, timings, *, workers=1):
-    groups = {unit.task.candidate_id: batch for batch in _batches(units, timings, workers) for unit in batch.units}
+def pack_cpu_work(units, timings, *, workers=1, policy=CpuPackingPolicy.combined):
+    policy = CpuPackingPolicy(policy)
+    if policy is CpuPackingPolicy.disabled:
+        return tuple(units)
+    groups = {unit.task.candidate_id: batch for batch in _batches(units, timings, workers, policy)
+              for unit in batch.units}
     scheduled, handled = [], set()
     for unit in units:
         group = groups.get(unit.task.candidate_id)

@@ -18,7 +18,7 @@ from .runtime import ValidationFold, _evaluation_value, _manifest, fold_groups, 
 from .space import LEARNED_FUSIONS, NEURAL, Branch
 from .staged import PreparedCandidate, _prepare_head, fit_heads
 from .training import LabelCodec
-from .tsc_cpu_packing import CpuBatch, dispatch_counts, pack_cpu_work
+from .tsc_cpu_packing import CpuBatch, CpuPackingPolicy, dispatch_counts, pack_cpu_work
 from .tsc_feature_prefix import fit_prefix, fit_prefix_head, quantile_prefix
 from .tsc_runtime_v3 import TscJob, _dag_prediction, linear_output, validate_job
 from .tsc_space_v3 import _component_key
@@ -287,7 +287,7 @@ def _partition_reuse(units, cache):
 
 def execute_tsc_work(plan, work, *, session, accelerator, on_stage=None, on_attempt=None, on_success=None,
                      mode=None, experimental_cuda_split=False, cache=None, timings=None, on_reuse=None,
-                     optimize_cpu=False, on_dispatch=None):
+                     optimize_cpu=False, on_dispatch=None, packing=None, prioritize_measured=True):
     """Run one generation packet without sharing predictions across distinct TRAIN splits."""
     if tuple(item.task for item in work.candidates) != plan.tasks:
         raise ValueError('Dask tasks do not match the fixed TSC candidates')
@@ -307,13 +307,18 @@ def execute_tsc_work(plan, work, *, session, accelerator, on_stage=None, on_atte
         raise TypeError('Reuse observer must be callable')
     if on_dispatch is not None and not callable(on_dispatch):
         raise TypeError('Dispatch observer must be callable')
+    if type(prioritize_measured) is not bool or (optimize_cpu and packing is not None):
+        raise ValueError('Specify either legacy CPU optimization or an explicit packing policy')
+    if packing is None:
+        packing = CpuPackingPolicy.combined if optimize_cpu else CpuPackingPolicy.disabled
+    packing = CpuPackingPolicy(packing)
     started = monotonic()
     units, cached, results, reuse = _partition_reuse(work.work, cache)
     if on_reuse is not None:
         on_reuse(reuse)
-    if timings is not None:
+    if timings is not None and prioritize_measured:
         units = timings.order(units)
-    scheduled = pack_cpu_work(units, timings, workers=plan.max_workers) if optimize_cpu else units
+    scheduled = pack_cpu_work(units, timings, workers=plan.max_workers, policy=packing)
     if on_dispatch is not None:
         on_dispatch(dispatch_counts(units, scheduled))
     payloads = tuple((item.task, item) for item in scheduled)

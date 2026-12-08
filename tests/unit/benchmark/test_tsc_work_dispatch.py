@@ -20,7 +20,7 @@ from benchmark.industrial.experiments.supervised_pilot.tsc_work_dispatch import 
 )
 from benchmark.industrial.experiments.supervised_pilot.tsc_work_cache import ReuseCounts, TscWorkCache, fold_key
 from benchmark.industrial.experiments.supervised_pilot.tsc_work_timings import TscWorkTimings
-from benchmark.industrial.experiments.supervised_pilot.tsc_cpu_packing import CpuBatch, pack_cpu_work
+from benchmark.industrial.experiments.supervised_pilot.tsc_cpu_packing import CpuBatch, CpuPackingPolicy, pack_cpu_work
 from fedot_ind.core.optimizer.evaluation.contracts import (
     EvaluationTask, ExecutionError, ExecutionResult, ExecutionStatus,
 )
@@ -332,6 +332,14 @@ def test_prefix_groups_respect_parameters_and_fold_identity(monkeypatch, packet)
     packed = pack_cpu_work(work.work, None)
     assert len(packed) == 2 and all(batch.shared_prefix for batch in packed)
     assert all(batch.units[0].fold is batch.units[1].fold for batch in packed)
+    assert pack_cpu_work(work.work, None, policy=CpuPackingPolicy.short_only) == work.work
+    timings = TscWorkTimings()
+    for unit in work.work:
+        timings.observe(unit, .5)
+    prefix_only = pack_cpu_work(work.work, timings, policy=CpuPackingPolicy.prefix_only)
+    short_only = pack_cpu_work(work.work, timings, policy=CpuPackingPolicy.short_only)
+    assert prefix_only == packed
+    assert len(short_only) == len(packed) and all(not batch.shared_prefix for batch in short_only)
 
 
 def test_measured_short_batch_isolates_failed_logical_task(monkeypatch, packet):
@@ -346,6 +354,7 @@ def test_measured_short_batch_isolates_failed_logical_task(monkeypatch, packet):
         timings.observe(unit, .5)
     packed, = pack_cpu_work(work.work, timings)
     assert isinstance(packed, CpuBatch) and not packed.shared_prefix
+    assert pack_cpu_work(work.work, timings, policy=CpuPackingPolicy.prefix_only) == work.work
     assert pack_cpu_work(work.work, timings, workers=2) == work.work
     failure = packed.units[0].task.candidate_id
     counts, published = [], []
