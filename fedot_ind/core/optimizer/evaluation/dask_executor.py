@@ -164,10 +164,15 @@ class DaskEvaluationSession:
                     raise TimeoutError("Dask worker startup deadline reached")
                 try:
                     self.client.wait_for_workers(self.max_workers, timeout=min(.2, remaining))
-                    break
                 except (TimeoutError, WorkerStartTimeoutError):
                     continue
-            self.available_workers(())
+                workers = self.available_workers(())
+                remaining = self.startup_timeout - (monotonic() - started)
+                if remaining <= 0:
+                    raise TimeoutError("Dask worker startup deadline reached")
+                if len(workers) >= self.max_workers:
+                    break
+                sleep(min(self.config.poll_interval_seconds, remaining))
             self.startup_seconds = monotonic() - startup_started
             return self
         except BaseException:
@@ -186,6 +191,11 @@ class DaskEvaluationSession:
             for address, resource in resources.items():
                 if isinstance(resource, Exception):
                     # A newly discovered worker may disappear before its probe.
+                    continue
+                if resource.get("bootstrap_error") is not None:
+                    raise ValueError(f'Worker bootstrap failed: {resource["bootstrap_error"]}')
+                # The scheduler can list a worker before its bootstrap has finished.
+                if resource["digest"] is None:
                     continue
                 if (resource["digest"] != self.digest or resource["threads"] != 1
                         or resource["memory_limit"] <= 0 or not info[address].get("nanny")):

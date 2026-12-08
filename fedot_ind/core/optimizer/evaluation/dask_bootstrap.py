@@ -26,15 +26,20 @@ class IndustrialWorkerBootstrap(WorkerPlugin):
         self.catalog_json = catalog_json
 
     def setup(self, worker):
-        expected = parse_industrial_extension_catalog(json.loads(self.catalog_json))
-        installed = load_industrial_extension_catalog()
-        if installed.digest != expected.digest:
-            raise ValueError("Worker Industrial catalog differs from the delivered manifest")
-        if worker.state.nthreads != 1:
-            raise ValueError("Industrial evaluation requires one task thread per worker")
-        if worker.memory_manager.memory_limit <= 0:
-            raise ValueError("Industrial evaluation requires a positive worker memory budget")
-        worker._industrial_evaluation_runtime = prepare_worker_runtime()
+        worker._industrial_evaluation_bootstrap_error = None
+        try:
+            expected = parse_industrial_extension_catalog(json.loads(self.catalog_json))
+            installed = load_industrial_extension_catalog()
+            if installed.digest != expected.digest:
+                raise ValueError("Worker Industrial catalog differs from the delivered manifest")
+            if worker.state.nthreads != 1:
+                raise ValueError("Industrial evaluation requires one task thread per worker")
+            if worker.memory_manager.memory_limit <= 0:
+                raise ValueError("Industrial evaluation requires a positive worker memory budget")
+            worker._industrial_evaluation_runtime = prepare_worker_runtime()
+        except Exception as error:
+            worker._industrial_evaluation_bootstrap_error = f"{type(error).__name__}: {error}"
+            raise
         worker._industrial_evaluation_manifest = expected.digest
 
 
@@ -43,6 +48,7 @@ def worker_resources(dask_worker=None):
     return {"digest": getattr(worker, "_industrial_evaluation_manifest", None),
             "pid": os.getpid(), "create_time": psutil.Process().create_time(), "threads": worker.state.nthreads,
             "memory_limit": worker.memory_manager.memory_limit,
+            "bootstrap_error": getattr(worker, "_industrial_evaluation_bootstrap_error", None),
             "runtime": getattr(worker, '_industrial_evaluation_runtime', None)}
 
 
