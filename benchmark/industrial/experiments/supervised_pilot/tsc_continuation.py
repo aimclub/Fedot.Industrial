@@ -288,6 +288,8 @@ def main(argv=None):
     if args.action == 'plan':
         print(canonical_bytes(plan).decode())
         return
+    from benchmark.industrial.experiments.supervised_pilot.tsc_work_dispatch import TscDaskMode
+
     request = checked_payload(plan, args.plan_sha256)
     config = GpuAdmission(**prefix.profile['accelerator'])
     if not _same(asdict(config), prefix.profile['accelerator']):
@@ -295,7 +297,7 @@ def main(argv=None):
     initialize_continuation(args.output, prefix, plan)
     # The archived binding uses candidate execution; a different evaluator needs a separate transition.
     receipt = run_on_development(args.development, args.development_sha256, args.output, config,
-                                 prefix.profile['seed'], request['through_generation'])
+                                 prefix.profile['seed'], request['through_generation'], dask_mode=TscDaskMode.CANDIDATE)
     return 0 if receipt['status'] == 'complete' else 1
 
 
