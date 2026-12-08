@@ -1,5 +1,7 @@
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import replace
+from multiprocessing import get_context
+import os
 from pathlib import Path
 from time import sleep
 from types import SimpleNamespace
@@ -49,6 +51,37 @@ def test_cache_does_not_publish_a_failure(tmp_path):
     prediction, reused = cache.prediction('b' * 64, lambda: [1., 2.], np.asarray)
     np.testing.assert_array_equal(prediction, [1., 2.])
     assert not reused
+
+
+def _crash_at_cache_publish(root, *, published):
+    original = Path.replace
+
+    def exit_at_replace(path, destination):
+        if published:
+            original(path, destination)
+        os._exit(17)
+
+    Path.replace = exit_at_replace
+    BranchCache(root, 'a' * 64).prediction('b' * 64, lambda: [3., 7.], np.asarray)
+
+
+@pytest.mark.parametrize('published', (False, True))
+def test_cache_recovers_after_dying_on_either_side_of_atomic_publish(tmp_path, published):
+    worker = get_context('spawn').Process(target=_crash_at_cache_publish, args=(tmp_path,),
+                                          kwargs={'published': published})
+    worker.start()
+    worker.join(timeout=45)
+    if worker.is_alive():
+        worker.kill()
+        worker.join()
+        pytest.fail('The test worker did not reach cache publication')
+    assert worker.exitcode == 17
+    assert bool(list(tmp_path.rglob('*.npz'))) is published
+    cache = BranchCache(tmp_path, 'a' * 64)
+    prediction, reused = cache.prediction('b' * 64, lambda: [5., 11.], np.asarray)
+    assert reused is published
+    np.testing.assert_array_equal(prediction, [3., 7.] if published else [5., 11.])
+    assert not list(tmp_path.rglob('*.partial'))
 
 
 def test_cache_partitions_by_revision_seed_order_and_class_map(tmp_path):
@@ -121,8 +154,10 @@ def test_resume_mid_generation_replays_identical_winner_without_refitting(tmp_pa
     seen.clear()
     resumed = execution.search(session, 'unused', output, budget, 42, 'receipt', recipe, journal=journal)
     assert not set(persisted) & set(seen)
+    remaining = tuple(seen)
     seen.clear()
     continuous = execution.search(session, 'unused', baseline, budget, 42, 'receipt', recipe)
+    assert tuple(seen) == persisted + remaining
     assert resumed['status'] == continuous['status'] == 'complete'
     assert resumed['generations'] == continuous['generations']
     assert resumed['winner'] == continuous['winner']
