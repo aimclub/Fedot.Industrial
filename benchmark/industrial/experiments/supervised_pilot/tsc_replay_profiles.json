@@ -1,7 +1,7 @@
 {
   "legacy_commit": "12ee56d8abfdcbba48814132fcd2250cbf8b0f3a",
   "candidate_trees": {
-    "finalization": "116285f12376fd434145bc6d37c22ddf081ee350776b7bedbcc9c8e1d2a0ebbd",
-    "shared-work-candidate": "ee950f3524d1d897b602c8482dcea72252ae492c1688c4155ccf04feeca9edd1"
+    "finalization": "48f9c9787998a7d5785857be44bcb367dd4a74001d724801316c931792a0e3f6",
+    "shared-work-candidate": "eb294b7a923f15fcc55a978b094d92e870db4d0c058465a06322278bd1022e7a"
   }
 }
