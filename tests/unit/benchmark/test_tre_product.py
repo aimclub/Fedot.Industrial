@@ -1,3 +1,5 @@
+from math import log
+
 import numpy as np
 import pytest
 import torch
@@ -36,6 +38,22 @@ def test_affine_invariant_distance_matches_generalized_eigenvalue_reference():
         squares.append(row)
     np.testing.assert_array_equal(own_index.numpy(), np.argmin(squares, axis=1))
     np.testing.assert_allclose(own_value.numpy(), np.sqrt(np.min(squares, axis=1)), atol=1e-12)
+
+
+def test_airm_has_no_asymmetric_floor_for_small_relative_eigenvalues():
+    def bank(*values):
+        mat = torch.tensor(values, dtype=torch.float64).reshape(-1, 1, 1)
+        return WeightedBlocks((mat,), (1.,), (BlockKey('covariance', 0),))
+
+    small, large = bank(1e-8), bank(1e3)
+    expected = abs(log(1e-8 / 1e3))
+    for left, right in ((small, large), (large, small)):
+        _, distance = nearest_blocks(left, right, metric='airm_product')
+        assert distance.item() == pytest.approx(expected, rel=1e-12)
+    for chunk in (1, 2):
+        index, distance = nearest_blocks(bank(1e4, 1e3), small, metric='airm_product', chunk=chunk)
+        assert index.tolist() == [1]
+        assert distance.item() == pytest.approx(expected, rel=1e-12)
 
 
 def test_duplicate_references_keep_original_order_across_chunks():
@@ -116,10 +134,20 @@ def test_aligning_the_hybrid_does_not_crop_the_lag_history_as_a_side_effect():
     values = np.random.default_rng(42).standard_normal((4, 2, 32))
     case = compare_cases()[-1]
     both = aligned_block_panel(values, case)
-    lag = block_panel(values, (case.views[0],))
-    spectral = block_panel(values[..., 1:], (case.views[1],))
+    lag = block_panel(values[..., :29], (case.views[0],))
+    spectral = block_panel(values[..., 1:29], (case.views[1],))
     for actual, expected in zip(both.matrices, lag.matrices + spectral.matrices, strict=True):
         torch.testing.assert_close(actual, expected)
+
+
+def test_bank_keys_cannot_match_different_time_intervals_of_the_same_block_shape():
+    values = np.random.default_rng(42).standard_normal((4, 2, 33))
+    case = compare_cases()[-1]
+    shorter = aligned_block_panel(values[..., :32], case)
+    longer = aligned_block_panel(values, case)
+    assert tuple(x.shape for x in shorter.matrices) == tuple(x.shape for x in longer.matrices)
+    with pytest.raises(ValueError, match='ordered SPD block identities'):
+        nearest_blocks(shorter, longer, metric='log_product')
 
 
 @pytest.mark.parametrize('dtype', [np.complex128, np.bool_])

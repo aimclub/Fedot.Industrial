@@ -1,5 +1,6 @@
 """Synthetic end-to-end parameter resolution in FEDOT's experimental extension scope."""
 
+import json
 from dataclasses import replace
 from datetime import timedelta
 
@@ -8,9 +9,12 @@ import pytest
 import torch
 from fedot.core.data.tensor_data.tensor_data import TensorData
 from fedot.core.pipelines.adapters import PipelineAdapter
+from fedot.core.pipelines.pipeline import Pipeline
 from fedot.core.pipelines.pipeline_builder import PipelineBuilder
 from fedot.core.pipelines.tuning.search_space import PipelineSearchSpace
+from fedot.core.pipelines.tuning.tuner_builder import TunerBuilder
 from fedot.core.repository.dataset_types import DataTypesEnum
+from fedot.core.repository.metrics_repository import ClassificationMetricsEnum
 from fedot.core.repository.tasks import Task, TaskTypesEnum
 from fedot.extensions import extension_scope, get_registered_extensions
 from golem.core.optimisers.fitness import SingleObjFitness
@@ -25,8 +29,8 @@ from benchmark.industrial.experiments.tre_product_tuning import ProductBank, Pro
 from fedot_ind.integration.fedot.extensions.manifest import build_industrial_extension_manifest
 
 
-_CLASSIFIER = 'tre_spd_product_classification'
-_REGRESSOR = 'tre_spd_product_regression'
+_CLASSIFICATION = TaskTypesEnum.classification
+_REGRESSION = TaskTypesEnum.regression
 
 
 def _data(task):
@@ -40,21 +44,21 @@ def _data(task):
 
 def test_experimental_methods_are_absent_from_the_standard_catalog_and_search():
     default = build_industrial_extension_manifest()
-    assert not {_CLASSIFIER, _REGRESSOR} & {spec.name for spec in (*default.models, *default.transforms)}
-    assert not PipelineSearchSpace().get_parameters_for_operation(_CLASSIFIER)
-    assert not PipelineSearchSpace().get_parameters_for_operation(_REGRESSOR)
+    names = {ProductSearchProfile(bank).operation_name(task)
+             for bank in ProductBank for task in (_CLASSIFICATION, _REGRESSION)}
+    assert len(names) == 4
+    assert not names & {spec.name for spec in (*default.models, *default.transforms)}
+    assert not any(PipelineSearchSpace().get_parameters_for_operation(name) for name in names)
     spec = next(spec for spec in default.transforms if spec.name == 'riemann_torch_tangent_mdm')
     assert spec.hyperparams_schema.defaults['tangent_metric'] == 'riemann'
     assert spec.hyperparams_schema.defaults['mdm_metric'] == 'riemann'
     assert 'weight_profile' not in spec.hyperparams_schema.optional
 
 
-@pytest.mark.parametrize(('operation', 'task'), [
-    (_CLASSIFIER, TaskTypesEnum.classification),
-    (_REGRESSOR, TaskTypesEnum.regression),
-])
-def test_tuner_assignment_survives_fedot_graph_restoration_and_reaches_distance(operation, task, monkeypatch):
+@pytest.mark.parametrize('task', (_CLASSIFICATION, _REGRESSION))
+def test_tuner_assignment_survives_fedot_graph_restoration_and_reaches_distance(task, monkeypatch):
     profile = ProductSearchProfile()
+    operation = profile.operation_name(task)
     baseline = get_registered_extensions()
     observations = []
     real_distance = experimental.nearest_blocks
@@ -98,7 +102,7 @@ def test_bounded_mutation_can_choose_both_parameters_but_only_on_the_opt_in_mode
     profile = ProductSearchProfile()
     mutation = profile.mutation()
     with extension_scope(profile.manifest()):
-        graph = PipelineBuilder().add_node(_CLASSIFIER).build()
+        graph = PipelineBuilder().add_node(profile.operation_name(_CLASSIFICATION)).build()
         for parameter, choice in (('metric', 'airm_tangent'), ('weight_profile', 'spectral_heavy')):
             monkeypatch.setattr('random.choice', lambda candidates: next(
                 item for item in candidates if item[1:] == (parameter, choice)))
@@ -117,6 +121,47 @@ def test_covariance_only_does_not_offer_or_accept_ineffective_relative_weights()
         ProductNearest(bank=profile.bank, task=TaskTypesEnum.regression, metric='invalid')
 
 
+def test_saved_pipeline_does_not_rebind_to_a_different_spd_bank():
+    original = ProductSearchProfile(ProductBank.covariance)
+    other = ProductSearchProfile(ProductBank.delay_cospectra)
+    operation = original.operation_name(_CLASSIFICATION)
+    data, test = _data(_CLASSIFICATION)
+    with extension_scope(original.manifest()):
+        model = PipelineBuilder().add_node(operation, params={'metric': 'log_product'}).build()
+        payload, _ = model.save()
+        model.fit(data)
+        expected = model.predict(test, output_mode='labels').predict
+        restored = Pipeline().load(json.loads(payload))
+        restored.fit(data)
+        np.testing.assert_array_equal(restored.predict(test, output_mode='labels').predict, expected)
+
+    with extension_scope(other.manifest()):
+        with pytest.raises(ValueError):
+            Pipeline().load(json.loads(payload)).fit(data)
+
+
+def test_documented_tuner_scores_all_three_classes_instead_of_falling_back():
+    profile = ProductSearchProfile()
+    labels = torch.arange(36) % 3
+    t = torch.arange(24, dtype=torch.float64)
+    features = ((labels + 1.)[:, None, None] * t[None, None, :])
+    data = TensorData(features=features, target=labels, idx=np.arange(len(labels)), task=Task(_CLASSIFICATION),
+                      data_type=DataTypesEnum.ts)
+    with extension_scope(profile.manifest()):
+        model = PipelineBuilder().add_node(profile.operation_name(data.task.task_type)).build()
+        tuner = (TunerBuilder(data.task)
+                 .with_tuner(SimultaneousTuner)
+                 .with_metric(ClassificationMetricsEnum.accuracy)
+                 .with_search_space(profile.search_space())
+                 .with_n_jobs(1)
+                 .with_iterations(3)
+                 .build(data))
+        tuner.tune(model, show_progress=False)
+    assert tuner.was_tuned
+    assert abs(tuner.init_metric) == pytest.approx(1.)
+    assert abs(tuner.obtained_metric) == pytest.approx(1.)
+
+
 def test_real_tuner_evaluates_valid_product_candidates_on_a_synthetic_inner_split():
     profile = ProductSearchProfile()
     fit, validation = _data(TaskTypesEnum.classification)
@@ -130,7 +175,7 @@ def test_real_tuner_evaluates_valid_product_candidates_on_a_synthetic_inner_spli
         return SingleObjFitness(1. + np.mean(np.asarray(prediction).reshape(-1) != np.array([0, 1, 0, 1])))
 
     with extension_scope(profile.manifest()):
-        model = PipelineBuilder().add_node(_CLASSIFIER).build()
+        model = PipelineBuilder().add_node(profile.operation_name(_CLASSIFICATION)).build()
         tuner = SimultaneousTuner(objective, search_space=profile.search_space(), adapter=PipelineAdapter(),
                                   iterations=4, timeout=timedelta(seconds=30), n_jobs=1)
         tuner.tune(model, show_progress=False)

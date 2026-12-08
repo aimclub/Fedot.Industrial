@@ -17,10 +17,7 @@ from .tre_product import aligned_block_panel, nearest_blocks
 from .tre_temporal import TemporalCase, compare_cases
 
 
-_MODEL_NAMES = {
-    TaskTypesEnum.classification: 'tre_spd_product_classification',
-    TaskTypesEnum.regression: 'tre_spd_product_regression',
-}
+_TASKS = (TaskTypesEnum.classification, TaskTypesEnum.regression)
 
 
 class ProductBank(str, Enum):
@@ -60,6 +57,12 @@ class ProductSearchProfile:
     def __post_init__(self):
         object.__setattr__(self, 'bank', ProductBank(self.bank))
 
+    def operation_name(self, task: TaskTypesEnum) -> str:
+        if task not in _TASKS:
+            raise ValueError('The SPD product supports classification and regression only')
+        # FEDOT persists the operation name, not the factory that captured the bank.
+        return f'tre_spd_product_{task.value}_{self.bank.value}'
+
     @property
     def choices(self):
         params = {'metric': tuple(m.value for m in ProductMetric)}
@@ -70,26 +73,26 @@ class ProductSearchProfile:
     def manifest(self):
         models = tuple(
             ExternalModelSpec(
-                name,
+                self.operation_name(task),
                 partial(_make_product, bank=self.bank, task=task),
                 ModelCapabilities((task,), (DataTypesEnum.ts,), tags=('experimental', 'manifold'),
                                   output_data_type=DataTypesEnum.tabular),
                 ModelHyperparamsSchema(optional=tuple(self.choices),
                                        defaults={k: values[0] for k, values in self.choices.items()}),
             )
-            for task, name in _MODEL_NAMES.items()
+            for task in _TASKS
         )
         return ExtensionManifest(f'industrial_tre_product_{self.bank.value}', '1.0.0', models=models, module=__name__)
 
     def search_space(self):
         params = {name: {'hyperopt-dist': hp.choice, 'sampling-scope': [list(values)], 'type': 'categorical'}
                   for name, values in self.choices.items()}
-        return PipelineSearchSpace({operation: params for operation in _MODEL_NAMES.values()},
+        return PipelineSearchSpace({self.operation_name(task): params for task in _TASKS},
                                    replace_default_search_space=True)
 
     def mutation(self):
         return BoundedParameterMutation(tuple(
-            ParameterGrid(operation, parameter, values) for operation in _MODEL_NAMES.values()
+            ParameterGrid(self.operation_name(task), parameter, values) for task in _TASKS
             for parameter, values in self.choices.items()
         ))
 

@@ -14,13 +14,13 @@ from sklearn.metrics import accuracy_score, balanced_accuracy_score
 
 from fedot_ind.core.operation.transformation.representation.manifold.multi_view import _blocks, _views_from_config
 from fedot_ind.core.operation.transformation.representation.manifold.torch_tangent_space import (
-    log_map_riemann, matrix_invsqrt, matrix_log, mean_logeuclid, symmetrize, upper,
+    log_map_riemann, matrix_log, mean_logeuclid, symmetrize, upper,
 )
 
 from .supervised_pilot.data import read_development
 from .supervised_pilot.execution import _folds, write_record
 from .supervised_pilot.regression import score_regression
-from .tre_temporal import TemporalCase, aligned_views, compare_cases
+from .tre_temporal import TemporalCase, aligned_views, compare_cases, target_interval
 
 
 _FLOOR = 1e-10
@@ -68,7 +68,8 @@ def block_panel(features, views):
 
 def aligned_block_panel(features, case: TemporalCase):
     views, inputs = zip(*aligned_views(features, case))
-    return _build_panel(views, inputs, alignment=(case.target_start, case.repeat_channels))
+    alignment = (*target_interval(features.shape[-1], case), case.repeat_channels)
+    return _build_panel(views, inputs, alignment=alignment)
 
 
 def _build_panel(views, inputs, *, alignment=None):
@@ -119,6 +120,17 @@ def _difference_squares(left, right):
     return (left[:, None] - right[None, :]).flatten(start_dim=2).square().sum(dim=-1)
 
 
+def _airm_squares(reference_factors, score_factors):
+    ratio = torch.linalg.solve_triangular(reference_factors[None, :], score_factors[:, None], upper=False)
+    if not bool(torch.isfinite(ratio).all()):
+        raise ValueError('Non-finite relative Cholesky factors in the AIRM distance')
+    # The generalized eigenvalues are squared singular values of this ratio.
+    singular = torch.linalg.svdvals(ratio)
+    if not bool((torch.isfinite(singular) & (singular > 0)).all()):
+        raise ValueError('Could not resolve a positive relative spectrum in the AIRM distance')
+    return (2. * singular.log()).square().sum(dim=-1)
+
+
 def nearest_blocks(training, testing, *, metric, chunk=32):
     _validate_pair(training, testing, chunk)
     train, test = training.matrices, testing.matrices
@@ -135,7 +147,7 @@ def nearest_blocks(training, testing, *, metric, chunk=32):
             right.append(sqrt(w) * upper(project(y)))
         train, test = (torch.cat(left, dim=1),), (torch.cat(right, dim=1),)
     elif metric == 'airm_product':
-        train = tuple(matrix_invsqrt(value, **floor) for value in train)
+        train, test = (tuple(torch.linalg.cholesky(value) for value in bank) for bank in (train, test))
     else:
         raise ValueError('Unknown comparison metric')
 
@@ -145,10 +157,7 @@ def nearest_blocks(training, testing, *, metric, chunk=32):
         parts = []
         for weight, x, y in zip(training.weights, train, test, strict=True):
             if metric == 'airm_product':
-                inv = x[b][None, :]
-                white = symmetrize(inv @ y[a][:, None] @ inv)
-                # The Frobenius norm of the matrix logarithm needs only eigenvalues.
-                value = torch.linalg.eigvalsh(white).clamp_min(_FLOOR).log().square().sum(dim=-1)
+                value = _airm_squares(x[b], y[a])
             else:
                 value = _difference_squares(y[a], x[b])
             parts.append(weight * value)
@@ -175,10 +184,11 @@ def compare_fold(fold, classes, case: TemporalCase):
                    else score_regression(fold.score, fold.score.rows, prediction))
         variants[metric] = dict(metrics=metrics, seconds=duration, neighbor_keys=fold.fit.rows[neighbors].tolist(),
                                 distances=distances.tolist())
+    start, stop = target_interval(fold.fit.features.shape[-1], case)
+    blocks = [dict(view=key.view, index=key.index, definition=key.definition, dimension=mat.shape[-1])
+              for key, mat in zip(fit.keys, fit.matrices, strict=True)]
     return dict(preparation_seconds=preparation, weights=fit.weights, keys=fold.score.rows.tolist(),
-                target_start=case.target_start, blocks=[dict(view=key.view, index=key.index,
-                                                             definition=key.definition, dimension=mat.shape[-1])
-                                                        for key, mat in zip(fit.keys, fit.matrices)], **variants)
+                target_start=start, target_stop=stop, blocks=blocks, **variants)
 
 
 def main(argv=None):
@@ -195,7 +205,7 @@ def main(argv=None):
     classes = tuple(receipt['classes'])
     results = {name: compare_fold(fold, classes, cases[name]) for name in ('matched_covariance', 'delay_cospectra')}
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    write_record(args.output, dict(protocol='tre_product@2', dataset=panel.dataset, official_test_used=False,
+    write_record(args.output, dict(protocol='tre_product@3', dataset=panel.dataset, official_test_used=False,
                                    classes=classes,
                                    development_sha256=args.receipt_sha256, results=results))
     return 0
