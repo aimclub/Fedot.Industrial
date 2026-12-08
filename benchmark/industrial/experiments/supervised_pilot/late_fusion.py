@@ -94,11 +94,14 @@ def _class_targets(panel, classes):
         raise ValueError('A label is absent from the frozen class order') from error
 
 
-def combine_predictions(method, score, *, classes=(), train=None, target=None):
+def combine_predictions(method, score, *, classes=(), train=None, target=None, measure=None):
+    def predict(function):
+        return function() if measure is None else measure(function)
+
     if method == 'mean':
-        return score.mean(axis=1), {}
+        return predict(lambda: score.mean(axis=1)), {}
     if method == 'log_pool' and classes:
-        return softmax(np.log(np.maximum(score, 1e-12)).mean(axis=1), axis=1), dict(probability_floor=1e-12)
+        return predict(lambda: softmax(np.log(np.maximum(score, 1e-12)).mean(axis=1), axis=1)), dict(probability_floor=1e-12)
     if train is None or target is None:
         raise ValueError('A learned fusion requires out-of-fold predictions')
     if method == 'weighted_mean':
@@ -108,22 +111,24 @@ def combine_predictions(method, score, *, classes=(), train=None, target=None):
                     else _rmse(target, prediction))
 
         weights = min(_weights(train.shape[1]), key=lambda w: (loss(w), np.linalg.norm(w - 1 / train.shape[1])))
-        return np.einsum('nb...,b->n...', score, weights), dict(weights=weights.tolist())
+        return predict(lambda: np.einsum('nb...,b->n...', score, weights)), dict(weights=weights.tolist())
     if (method == 'logistic' and classes) or (method == 'ridge' and not classes):
         model = LogisticRegression(C=1., max_iter=500) if classes else Ridge(alpha=1.)
         model.fit(train.reshape(len(train), -1), target)
         x = score.reshape(len(score), -1)
-        return (model.predict_proba(x), dict(C=1.)) if classes else (model.predict(x), dict(alpha=1.))
+        return (predict(lambda: model.predict_proba(x)), dict(C=1.)) if classes else (
+            predict(lambda: model.predict(x)), dict(alpha=1.))
     raise ValueError('Unknown fusion for the selected task')
 
 
-def combine_out_of_fold(method, folds, assessment, *, development, holdout):
+def combine_out_of_fold(method, folds, assessment, *, development, holdout, measure=None):
     classes, keys, train, score = _stack(folds, assessment, development=development, holdout=holdout)
     if classes and set(keys) != set(development.rows):
         raise ValueError('Learned classification fusion requires out-of-fold predictions for every fit object')
     fit = development.take(keys)
     target = _class_targets(fit, classes) if classes else fit.target.astype(float)
-    prediction, params = combine_predictions(method, score, classes=classes, train=train, target=target)
+    prediction, params = combine_predictions(method, score, classes=classes,
+                                             train=train, target=target, measure=measure)
     return prediction, dict(tuning_keys=keys, selected_params=params)
 
 

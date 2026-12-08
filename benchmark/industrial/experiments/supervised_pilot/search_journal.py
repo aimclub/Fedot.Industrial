@@ -15,7 +15,7 @@ from .branch_cache import _is_digest
 from .data import canonical_bytes, digest
 
 
-def runtime_revision():
+def runtime_revision(*, source_commit=None):
     root = Path(__file__).resolve().parents[4]
 
     def git(*args):
@@ -24,12 +24,16 @@ def runtime_revision():
     if git('status', '--porcelain', '--untracked-files=normal', '--',
            'benchmark', 'fedot_ind', 'packages', 'pyproject.toml'):
         raise ValueError('Checkpoint recovery requires a committed runtime')
+    if source_commit is not None and git('rev-parse', '--verify', '--end-of-options',
+                                         source_commit + '^{commit}') != source_commit:
+        raise ValueError('Cannot attest the specified historical runtime commit')
     dependencies = {}
     for package in ('fedot', 'thegolem', 'distributed', 'numpy', 'scipy', 'scikit-learn', 'torch', 'filelock'):
         metadata = distribution(package)
         dependencies[package] = (metadata.version, metadata.read_text('direct_url.json'))
     return digest(canonical_bytes(dict(
-        git=git('rev-parse', 'HEAD'), python=platform.python_version(), host=platform.node(),
+        git=git('rev-parse', 'HEAD') if source_commit is None else source_commit,
+        python=platform.python_version(), host=platform.node(),
         platform=platform.platform(), dependencies=dependencies)))
 
 

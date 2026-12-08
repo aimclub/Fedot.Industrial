@@ -32,17 +32,19 @@ class DagEvaluation:
     visits: tuple[tuple[str, str, float], ...]
 
 
-def _head(node, seed):
+def _head(node, seed, settings=None):
+    settings = settings or {}
     parameter = (1., .1, 10., 100.)[node.parameter]
     if node.operation == 'logreg':
-        return _logreg_factory(dict(C=parameter))
+        return _logreg_factory(dict(C=settings.get('C', parameter)))
     if node.operation == 'pilot_ridge':
         return _ridge_factory(dict(alpha=parameter))
     factory = _forest_factory if node.operation == 'pilot_rf' else _regression_forest
-    return factory(dict(n_estimators=(100, 32, 64, 128)[node.parameter], random_state=seed))
+    count = settings.get('n_estimators', (100, 32, 64, 128)[node.parameter])
+    return factory(dict(n_estimators=count, random_state=seed))
 
 
-def evaluate_dag(graph: SupervisedDag, fold, classes, seed):
+def evaluate_dag(graph: SupervisedDag, fold, classes, seed, *, settings=None, measure=None):
     if graph.regression != (not classes):
         raise ValueError('Graph task does not match the data task')
     if not set(fold.fit.rows).isdisjoint(fold.score.rows):
@@ -51,12 +53,13 @@ def evaluate_dag(graph: SupervisedDag, fold, classes, seed):
     target = np.asarray(fold.fit.target).reshape(-1) if codec is None else codec.encode(fold.fit.target)
     states, visits = {}, []
     order = graph.topological()
+    settings = settings or {}
 
     def execute(panel, fitting):
         values = {}
         rows = tuple(map(int, panel.rows))
         phase = 'fit' if fitting else 'score'
-        for node in order:
+        for index, node in enumerate(order):
             started = perf_counter()
             name = node.operation
             merge = name in ('pilot_probability_mean', 'pilot_prediction_mean', 'pilot_probability_log_pool')
@@ -93,7 +96,7 @@ def evaluate_dag(graph: SupervisedDag, fold, classes, seed):
                 data = np.mean(tuple(parent.data for parent in parents), axis=0)
             else:
                 if fitting:
-                    states[node.key] = _head(node, seed).fit(parents[0].data, target)
+                    states[node.key] = _head(node, seed, settings.get(index)).fit(parents[0].data, target)
                     visits.append((node.key, phase, perf_counter() - started))
                     continue
                 model = states[node.key]
@@ -108,5 +111,9 @@ def evaluate_dag(graph: SupervisedDag, fold, classes, seed):
         return values
 
     execute(fold.fit, True)
-    prediction = execute(fold.score, False)[graph.root]
+
+    def predict():
+        return execute(fold.score, False)[graph.root]
+
+    prediction = predict() if measure is None else measure(predict)
     return DagEvaluation(prediction, tuple(visits))

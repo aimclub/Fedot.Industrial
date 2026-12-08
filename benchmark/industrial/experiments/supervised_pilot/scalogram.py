@@ -88,13 +88,25 @@ def default_cwt():
     return ScalogramSpec(tuple(np.geomspace(.025, .25, num=12).tolist()))
 
 
-def cwt_inputs(fold, spec):
-    fit, score = scalograms(fold.fit, spec), scalograms(fold.score, spec)
-    if fit.rows != tuple(fold.fit.rows) or score.rows != tuple(fold.score.rows):
+def cwt_inference_inputs(fold, spec):
+    fit = scalograms(fold.fit, spec)
+    if fit.rows != tuple(fold.fit.rows):
         raise ValueError('The scalogram cannot change object order')
     validation = set(fold.epoch_validation)
     normalizer = ScalogramNormalization.fit(fit, tuple(row for row in fit.rows if row not in validation))
-    return normalizer.transform(fit), normalizer.transform(score), fit.values.shape[1:]
+
+    def prepare_score():
+        score = scalograms(fold.score, spec)
+        if score.rows != tuple(fold.score.rows):
+            raise ValueError('The scalogram cannot change object order')
+        return normalizer.transform(score)
+
+    return normalizer.transform(fit), prepare_score, fit.values.shape[1:]
+
+
+def cwt_inputs(fold, spec):
+    fit, prepare_score, shape = cwt_inference_inputs(fold, spec)
+    return fit, prepare_score(), shape
 
 
 class ScalogramClassifier(NeuralClassifier):
