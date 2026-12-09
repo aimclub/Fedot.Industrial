@@ -34,6 +34,13 @@ class AcceleratorBudget:
 
 @dataclass(frozen=True)
 class DaskStages:
+    """Project initial worker inputs and optionally assemble results in the coordinator.
+
+    Finalizers run serially off the scheduling loop. They must only assemble a
+    value from read-only inputs, not publish anything or use session resources.
+    A running finalizer cannot be killed; execution waits for it on teardown.
+    """
+
     chains: tuple[tuple[EvaluationStage, ...], ...]
     accelerator: AcceleratorBudget | None = None
     finalize: Callable[[object, object], object] | None = None
