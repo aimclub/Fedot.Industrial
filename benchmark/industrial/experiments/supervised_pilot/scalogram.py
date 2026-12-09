@@ -4,7 +4,6 @@ from dataclasses import dataclass
 
 import numpy as np
 import pywt
-from industrial_forecasting.neural.wavelet_attention import WaveletAttentionSpec, cwt_view
 
 
 @dataclass(frozen=True)
@@ -39,19 +38,25 @@ def scalograms(panel, spec):
             or not np.isfinite(features).all()):
         raise ValueError('CWT requires finite (objects, channels, time) with unique object keys and at least two points')
     objects, channels, length = features.shape
-    frequencies = np.asarray(spec.frequencies)
+    frequencies = np.asarray(spec.frequencies, dtype=float)
     images = np.empty((objects, channels * len(spec.wavelets), len(frequencies), length), dtype=np.float32)
     for index, name in enumerate(spec.wavelets):
-        scales = tuple(pywt.frequency2scale(name, frequencies[::-1]))
-        if not np.allclose(pywt.scale2frequency(name, scales)[::-1], frequencies, atol=1e-10, rtol=1e-8):
-            raise ValueError('Wavelet does not resolve the declared frequency grid')
-        recipe = WaveletAttentionSpec(window=length, scales=scales, wavelet=name, branch='cnn')
+        scales = pywt.frequency2scale(name, frequencies[::-1])
+        if not np.isfinite(scales).all():
+            raise ValueError(f'Wavelet {name!r} cannot resolve the declared frequency grid with finite scales')
         for start in range(0, objects, spec.batch_objects):
             block = features[start:start + spec.batch_objects]
-            _, maps = cwt_view(block.reshape(-1, length), recipe)
-            power = np.square(maps.numpy()).sum(axis=1)[:, ::-1, :]
+            coefficients, returned = pywt.cwt(block.reshape(-1, length), scales, name, axis=-1)
+            actual = returned[::-1]
+            if actual.shape != frequencies.shape or not np.allclose(actual, frequencies, atol=1e-10, rtol=1e-8):
+                raise ValueError(f'Wavelet {name!r} did not resolve the declared frequency grid: '
+                                 f'expected {frequencies}, got {actual}')
+            power = np.square(coefficients.real, dtype=np.float64)
+            if np.iscomplexobj(coefficients):
+                power += np.square(coefficients.imag, dtype=np.float64)
+            np.log1p(power, out=power)
             images[start:start + len(block), index * channels:(index + 1) * channels] = (
-                np.log1p(power).reshape(len(block), channels, len(frequencies), length))
+                power[::-1].transpose(1, 0, 2).reshape(len(block), channels, len(frequencies), length))
     if not np.isfinite(images).all():
         raise ValueError('CWT produced non-finite powers')
     planes = tuple((name, channel) for name in spec.wavelets for channel in range(channels))
