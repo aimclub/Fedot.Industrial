@@ -101,7 +101,7 @@ def test_staged_worker_submission_excludes_targets_and_preserves_receipt(device,
     stages = []
 
     result, = staged.execute_pilot_stages(plan, ((task, job),), session=session,
-                                         accelerator=accelerator, on_stage=stages.append)
+                                          accelerator=accelerator, on_stage=stages.append)
 
     assert result.status is ExecutionStatus.SUCCEEDED, result.error
     worker_fold, = submitted[0][1].folds

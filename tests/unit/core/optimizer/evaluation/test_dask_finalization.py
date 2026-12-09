@@ -122,7 +122,7 @@ def test_slow_finalizer_does_not_block_independent_candidate_deadlines(clock, mo
 
     assert [r.candidate_id for r in results] == list(ids)
     assert [r.status for r in results] == [ExecutionStatus.TIMED_OUT, ExecutionStatus.TIMED_OUT,
-                                          ExecutionStatus.SUCCEEDED], [r.error for r in results]
+                                           ExecutionStatus.SUCCEEDED], [r.error for r in results]
     assert [r.value for r in results] == [None, None, 'GOOD']
     assert [r.duration_seconds for r in results[:2]] == [1., 1.]
     assert [(a.candidate_id, a.status) for a in attempts] == [(r.candidate_id, r.status) for r in results]
@@ -132,7 +132,7 @@ def test_slow_finalizer_does_not_block_independent_candidate_deadlines(clock, mo
 
 
 @pytest.mark.parametrize(('borrowed', 'status'), [(True, ExecutionStatus.CANCELLED),
-                                                 (False, ExecutionStatus.TIMED_OUT)])
+                                                  (False, ExecutionStatus.TIMED_OUT)])
 def test_stop_discards_queued_finalization_and_stops_workers_before_join(clock, monkeypatch, caplog, borrowed, status):
     session = _ControlledSession(2, {'queued', 'running'})
     token = executors.CancellationToken()
