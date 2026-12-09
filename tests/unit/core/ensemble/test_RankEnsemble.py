@@ -1,9 +1,10 @@
 import os
 
+import numpy as np
 import pytest
 
 from fedot_ind.core.architecture.postprocessing.results_picker import ResultsPicker
-from fedot_ind.core.ensemble.rank_ensembler import RankEnsemble
+from fedot_ind.core.ensemble.rank_ensembler import DataLoader, RankEnsemble
 from fedot_ind.tools.serialisation.path_lib import PROJECT_PATH
 
 
@@ -16,16 +17,24 @@ def get_proba_metric_dict():
     return proba_dict, metric_dict
 
 
-def test_rank_ensemble_umd(get_proba_metric_dict):
-    proba_dict, metric_dict = get_proba_metric_dict
+def test_rank_ensemble_improves_on_best_model(monkeypatch):
+    def load_data(loader):
+        assert loader.dataset_name == 'tiny'
+        return (None, None), (None, np.array([0, 0, 1, 2]))
 
-    ensembler_umd = RankEnsemble(dataset_name='UMD',
-                                 proba_dict=proba_dict,
-                                 metric_dict=metric_dict)
-    result = ensembler_umd.ensemble()
+    monkeypatch.setattr(DataLoader, 'load_data', load_data)
+    proba_dict = {'tiny': {
+        'first': np.array([[0.4, 0.5, 0.1], [0.8, 0.1, 0.1], [0.1, 0.8, 0.1], [0.01, 0.01, 0.98]]),
+        'second': np.array([[0.9, 0.05, 0.05], [0.8, 0.1, 0.1], [0.1, 0.8, 0.1], [0.52, 0.01, 0.47]]),
+    }}
+    metric_dict = {'tiny': {'second': {'f1': 0.6}, 'first': {'f1': 0.778}}}
+    result = RankEnsemble(dataset_name='tiny', proba_dict=proba_dict, metric_dict=metric_dict).ensemble()
 
-    assert result['Base_metric'] == 0.993
-    assert result['Base_model'] == 'fedot_preset'
+    assert result['Base_metric'] == 0.778
+    assert result['Base_model'] == 'first'
+    assert result['Ensemble_models'] == ['first', 'second']
+    assert result['Ensemble_method'] == 'MeanEnsemble'
+    assert result['Best_ensemble_metric'] == pytest.approx(1.0)
 
 
 def test__create_models_rank_dict(get_proba_metric_dict):
