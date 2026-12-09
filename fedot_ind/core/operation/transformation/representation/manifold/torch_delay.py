@@ -1,5 +1,7 @@
 """Causal delay coordinates for structured covariance features."""
 
+from math import ceil, log2
+
 import torch
 
 from .torch_spd import BaseTorchSPDBuilder, DenseSPDBatch, TorchCovariances, _as_real_signal_tensor
@@ -39,4 +41,21 @@ class TorchDelayCovariances(BaseTorchSPDBuilder):
         return self
 
     def transform_spd(self, X) -> DenseSPDBatch:
-        return self.estimator.transform_spd(delay_coordinates(X, self.lags))
+        matrices = self.estimator.transform(delay_coordinates(X, self.lags))
+        if not bool(torch.isfinite(matrices).all()):
+            raise ValueError('Delay covariance must be finite before regularization')
+        size = matrices.shape[-1]
+        info = torch.finfo(matrices.dtype)
+        scale = matrices.abs().amax(dim=(-2, -1))
+        floor = (scale * (size * info.eps)).clamp_min(info.tiny * info.eps)
+        # A zero covariance needs an absolute floor. A power of four whitens it exactly.
+        zero_floor = 4. ** ceil(log2(info.eps) / 2)
+        floor = torch.where(scale == 0, zero_floor, floor)
+        spectrum_input = matrices if matrices.dtype in (torch.float32, torch.float64) else matrices.float()
+        smallest = torch.linalg.eigvalsh(spectrum_input)[:, 0]
+        ridge = (floor - smallest).clamp_min(0).to(matrices.dtype)
+        identity = torch.eye(size, dtype=matrices.dtype, device=matrices.device)
+        regularized = matrices + ridge[:, None, None] * identity
+        if not bool(torch.isfinite(regularized).all()):
+            raise ValueError('Delay covariance regularization produced non-finite matrices')
+        return DenseSPDBatch(regularized)

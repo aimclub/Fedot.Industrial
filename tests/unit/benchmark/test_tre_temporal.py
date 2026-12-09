@@ -5,10 +5,11 @@ import torch
 from benchmark.industrial.experiments.supervised_pilot.data import Panel
 from benchmark.industrial.experiments.supervised_pilot.runtime import ValidationFold
 from benchmark.industrial.experiments.tre_temporal import aligned_views, compare_cases, evaluate_case, target_interval
+from fedot_ind.core.operation.transformation.representation.manifold.multi_view import MultiViewRiemannFeatures
 from fedot_ind.core.operation.transformation.representation.manifold.torch_delay import (
     TorchDelayCovariances, delay_coordinates,
 )
-from fedot_ind.core.operation.transformation.representation.manifold.torch_spd import TorchCoSpectra
+from fedot_ind.core.operation.transformation.representation.manifold.torch_spd import TorchCoSpectra, TorchCovariances
 
 
 def test_toy_distinguishes_temporal_order_without_changing_raw_variance():
@@ -31,6 +32,55 @@ def test_delay_coordinates_preserve_the_multivariate_order():
     y = delay_coordinates(x, (0, 1, 3))
     for i, lag in enumerate((0, 1, 3)):
         assert torch.equal(y[:, i * 2:(i + 1) * 2, :], x[..., 3 - lag:6 - lag])
+
+
+@pytest.mark.parametrize('torch_dtype', ('float32', 'float64'))
+@pytest.mark.parametrize('shrinkage', (0., .1))
+@pytest.mark.filterwarnings('error:Riemannian mean did not converge')
+def test_constant_delay_covariance_has_zero_tangent_at_its_riemann_reference(torch_dtype, shrinkage):
+    dtype = getattr(torch, torch_dtype)
+    x = torch.ones((2, 1, 3), dtype=dtype, device='cpu')
+    batch = TorchDelayCovariances().transform_spd(x).matrices
+    assert batch.dtype == dtype and batch.device == x.device
+    assert (torch.linalg.eigvalsh(batch) > 0).all()
+
+    estimator = MultiViewRiemannFeatures({
+        'views': [{'name': 'delay', 'builder': 'delay_covariance', 'shrinkage': shrinkage}],
+        'torch_dtype': torch_dtype, 'torch_device': 'cpu',
+    })
+    atol = 8 * torch.finfo(dtype).eps
+    expected = x.new_zeros((2, 3))
+    torch.testing.assert_close(estimator.fit_transform(x), expected, atol=atol, rtol=0.)
+    torch.testing.assert_close(estimator.transform(x * 2), expected, atol=atol, rtol=0.)
+
+
+def test_delay_regularization_is_per_object_and_keeps_full_rank_covariance():
+    x = torch.tensor([[[0., 0., 0., 1., 1., 1.]], [[0., 1., 2., 3., 4., 5.]]], dtype=torch.float64)
+    builder = TorchDelayCovariances()
+    sample = TorchCovariances('cov').transform(delay_coordinates(x, (0, 1)))
+    assert torch.linalg.eigvalsh(sample[1]).min() == 0.
+    actual = builder.transform_spd(x).matrices
+    torch.testing.assert_close(actual[0], sample[0], atol=0., rtol=0.)
+    torch.testing.assert_close(actual[1:], builder.transform_spd(x[1:]).matrices, atol=0., rtol=0.)
+    assert (torch.linalg.eigvalsh(actual) > 0).all()
+
+
+@pytest.mark.parametrize('dtype', (torch.float32, torch.float64))
+def test_delay_regularization_preserves_well_conditioned_covariance_in_small_units(dtype):
+    x = 1e-12 * torch.tensor([[[0., 0., 0., 1., 1., 1.]]], dtype=dtype)
+    expected = TorchCovariances('cov').transform(delay_coordinates(x, (0, 1)))
+    eigenvalues = torch.linalg.eigvalsh(expected)[0]
+    assert 0 < eigenvalues[0] < eigenvalues[-1] < torch.finfo(dtype).eps
+    actual = TorchDelayCovariances().transform_spd(x).matrices
+    torch.testing.assert_close(actual, expected, atol=0., rtol=0.)
+
+
+def test_delay_view_rejects_unavailable_cuda_index_without_using_gpu(monkeypatch):
+    monkeypatch.setattr(torch.cuda, 'is_available', lambda: True)
+    monkeypatch.setattr(torch.cuda, 'device_count', lambda: 1)
+    with pytest.raises(ValueError, match='CUDA device cuda:1 is unavailable'):
+        MultiViewRiemannFeatures({'views': [{'name': 'delay', 'builder': 'delay_covariance'}],
+                                  'torch_device': 'cuda:1'})
 
 
 @pytest.mark.parametrize(('length', 'stop'), ((17, 17), (29, 29), (32, 29), (33, 33)))
