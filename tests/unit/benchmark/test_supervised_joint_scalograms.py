@@ -120,6 +120,25 @@ def test_joint_rejects_leaked_and_duplicate_roles_before_training(panel, fold, f
     assert not calls
 
 
+def test_single_comparison_rejects_cached_fit_without_writing_training_times(
+        panel, fold, tmp_path, fake_branches, monkeypatch):
+    _, run = fake_branches
+    output = tmp_path / 'single.json'
+    monkeypatch.setattr(comparison, 'read_development', lambda *_: (panel, dict(classes=CLASSES)))
+    monkeypatch.setattr(comparison, '_folds', lambda *_: (fold,))
+
+    def cached(*args, **kwargs):
+        row = run(*args, **kwargs)
+        row['training'].update(route='exact', optimizer_steps=0)
+        return row
+
+    monkeypatch.setattr(comparison, '_predict_branch', cached)
+    with pytest.raises(ValueError, match='Single comparison requires a fresh fit'):
+        comparison.main(['--development', str(tmp_path), '--receipt-sha256', 'mock',
+                         '--device', 'cpu', '--output', str(output)])
+    assert not output.exists()
+
+
 @pytest.mark.parametrize(('field', 'value', 'error'), [
     ('keys', [9, 10, 8, 11], 'object order'),
     ('classes', CLASSES[::-1], 'class order'),

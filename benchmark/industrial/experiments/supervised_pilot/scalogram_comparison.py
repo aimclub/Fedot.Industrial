@@ -96,11 +96,19 @@ def _metrics(labels, probabilities):
                 log_loss=float(log_loss(labels, probabilities, labels=np.arange(probabilities.shape[1]))))
 
 
+def _require_fresh_fit(trace, fold, device, comparison):
+    if (trace['device'] != device or trace['route'] != 'refit' or trace['optimizer_steps'] < 1
+            or tuple(trace['fit_rows']) != tuple(fold.fit.rows)
+            or tuple(trace['epoch_validation']) != fold.epoch_validation):
+        raise ValueError(f'{comparison} comparison requires a fresh fit on the declared device and TRAIN rows')
+
+
 def _evaluate(fold, classes, spec, device, seed, learning_rate, batch_size):
     codec = LabelCodec(classes)
     score = ImageInput(fold.score.rows, fold.score.features)
     result = _predict_branch(fold.fit, score, fold.epoch_validation, codec, spec, device=device, seed=seed,
                              learning_rate=learning_rate, batch_size=batch_size)
+    _require_fresh_fit(result['training'], fold, device, 'Single')
     # Keep the original three-way report and metric arithmetic.
     probabilities = np.asarray(result['probabilities'], dtype=np.float32)
     return {**result, **_metrics(codec.encode(fold.score.target), probabilities)}
@@ -134,11 +142,7 @@ def compare_joint(fold, classes, spec, *, device, seed, learning_rate, batch_siz
             torch.cuda.empty_cache()
         row = _predict_branch(fold.fit, score, fold.epoch_validation, codec, branch_spec, device=device,
                               seed=branch_seed, learning_rate=learning_rate, batch_size=batch_size)
-        trace = row['training']
-        if (trace['device'] != device or trace['route'] != 'refit' or trace['optimizer_steps'] < 1
-                or tuple(trace['fit_rows']) != tuple(fold.fit.rows)
-                or tuple(trace['epoch_validation']) != fold.epoch_validation):
-            raise ValueError('Joint comparison requires a fresh fit on the declared device and TRAIN rows')
+        _require_fresh_fit(row['training'], fold, device, 'Joint')
         predictions[name] = _probabilities(row, tuple(score.rows), codec.classes)
         branches[name] = row
     capacity = {row['trainable_parameters'] for row in branches.values()}
