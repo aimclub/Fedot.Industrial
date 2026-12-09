@@ -358,9 +358,11 @@ def _run_loop(session, plan, payloads, evaluate, token, deadline, config, on_att
 
     chains = stages.chains if stages is not None else ((EvaluationStage('evaluate', evaluate),),) * len(plan.tasks)
     budget = stages.accelerator if stages is not None else None
+    project = stages.worker_payload if stages is not None else None
+    worker_payloads = payloads if project is None else map(project, payloads)
     queued_at = monotonic()
     pending = deque(PendingStage(task, payload, chain, queued_at)
-                    for task, payload, chain in zip(plan.tasks, payloads, chains))
+                    for task, payload, chain in zip(plan.tasks, worker_payloads, chains))
     sources = {task.candidate_id: payload for task, payload in zip(plan.tasks, payloads, strict=True)}
     active, results, first_started = {}, {}, {}
     run_id = uuid4().hex

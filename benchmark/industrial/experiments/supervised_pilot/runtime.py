@@ -3,6 +3,7 @@
 from collections import Counter, OrderedDict
 from dataclasses import dataclass, replace
 from functools import partial
+from typing import Generic, TypeVar
 
 import numpy as np
 from sklearn.metrics import accuracy_score, balanced_accuracy_score, f1_score
@@ -146,10 +147,13 @@ class ValidationFold:
     epoch_validation: tuple[int, ...]
 
 
+_Fold = TypeVar('_Fold', covariant=True)
+
+
 @dataclass(frozen=True)
-class Job:
+class Job(Generic[_Fold]):
     graph: Graph | Branch
-    folds: tuple[ValidationFold, ...]
+    folds: tuple[_Fold, ...]
     classes: tuple[str, ...]
     recipes: dict[str, TrainingHyperparameters]
     device: str
@@ -290,7 +294,7 @@ def _evaluation_value(scores, regression):
     return dict(loss=loss.item(), folds=scores)
 
 
-def evaluate(task, job: Job):
+def evaluate(task, job: Job[ValidationFold]):
     from fedot.extensions import extension_scope
     from fedot_ind.integration.fedot.extensions import industrial_extension_scope
 

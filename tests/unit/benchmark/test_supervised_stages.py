@@ -1,16 +1,20 @@
+from collections import OrderedDict
 from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import Mock
 
+import cloudpickle
 import numpy as np
 import pytest
 
-from benchmark.industrial.experiments.supervised_pilot import training
+from benchmark.industrial.experiments.supervised_pilot import runtime, staged, training
 from benchmark.industrial.experiments.supervised_pilot.data import Panel
 from benchmark.industrial.experiments.supervised_pilot.runtime import Job, ValidationFold, evaluate
 from benchmark.industrial.experiments.supervised_pilot.space import Branch, Graph
 from benchmark.industrial.experiments.supervised_pilot.staged import finish_candidate, fit_heads, prepare_candidate
 from fedot_ind.core.optimizer.evaluation.contracts import EvaluationTask, ExecutionStatus
-from fedot_ind.core.optimizer.evaluation.dask_config import DaskEvaluationPlan
-from fedot_ind.core.optimizer.evaluation.dask_executor import execute_dask_plan
+from fedot_ind.core.optimizer.evaluation.dask_config import DaskEvaluationPlan, DaskExecutionConfig
+from fedot_ind.core.optimizer.evaluation.dask_executor import DaskEvaluationSession, execute_dask_plan
 from fedot_ind.core.optimizer.evaluation.dask_stages import (
     AcceleratorBudget, DaskStages, EvaluationStage, PendingStage, next_ready,
 )
@@ -34,7 +38,7 @@ def test_staged_recurrence_predictions_match_fedot_without_score_targets(head, r
     try:
         legacy = evaluate(task, job)
         training._TRAINED.clear()
-        prepared = prepare_candidate((task, job))
+        prepared = prepare_candidate(staged._worker_payload((task, job)))
         receipt = fit_heads(prepared)
         actual = finish_candidate(job, receipt)
     finally:
@@ -44,6 +48,87 @@ def test_staged_recurrence_predictions_match_fedot_without_score_targets(head, r
     key = 'predictions' if regression else 'probabilities'
     np.testing.assert_allclose(actual['folds'][0][key], legacy['folds'][0][key], atol=1e-7)
     assert actual['loss'] == pytest.approx(legacy['loss'], abs=1e-7)
+
+
+class _CoordinatorTargets(np.ndarray):
+    def __reduce_ex__(self, protocol):
+        raise AssertionError('Evaluation targets must not be serialized')
+
+
+@pytest.mark.parametrize(('device', 'mixed'), [('cpu', True), ('cuda:0', True), ('cpu', False)])
+def test_staged_worker_submission_excludes_targets_and_preserves_receipt(device, mixed, monkeypatch):
+    pytest.importorskip('distributed')
+    from fedot_ind.core.optimizer.evaluation import dask_bootstrap
+
+    task = EvaluationTask('candidate', 42)
+    keys = [51, 7, 32]
+    features = np.array([3., 1., 2.]).reshape(3, 1, 1)
+    fit = Panel('Synthetic', np.array([4, 8, 2]), features, np.array([6., 2., 4.]))
+    score = Panel('Synthetic', np.array(keys), features, np.array([4., 1., 1.]).view(_CoordinatorTargets))
+    classical, neural = Branch(('recurrence_rqa', 'pilot_ridge')), Branch(('tser_inception',))
+    graph = Graph.of((classical, neural) if mixed else (classical,))
+    job = Job(graph, (ValidationFold(fit, score, (8,)),), (),
+              {neural.head: training.TrainingHyperparameters(0.001, 8)}, device, 'test receipt')
+    monkeypatch.setattr(runtime, '_CLASSICAL_PREDICTIONS', OrderedDict())
+    monkeypatch.setattr(runtime, '_branch_predictions',
+                        lambda branch, fold, *args: (fold.score.features[:, 0, 0].copy(), None))
+    peak = 42. if device != 'cpu' else None
+    trace = {'device': device, 'optimizer_steps': 1, 'route': 'fresh'}
+
+    def simulated_neural(prepared, *, reservation_mib):
+        assert reservation_mib == (0 if device == 'cpu' else 64)
+        return staged.StagedReceipt(tuple(
+            tuple((item.score[:, 0, 0], trace, False) if isinstance(item, staged.PreparedHead) else item
+                  for item in fold) for fold in prepared.folds), peak)
+
+    monkeypatch.setattr(staged, 'fit_heads', simulated_neural)
+    monkeypatch.setattr(dask_bootstrap, 'get_worker', lambda: SimpleNamespace(_industrial_evaluation_manifest='test'))
+    submitted = []
+
+    def submit(function, *args, **kwargs):
+        task_arg, payload, evaluator, digest, path = cloudpickle.loads(cloudpickle.dumps(args))
+        submitted.append(payload)
+        function(task_arg, payload, evaluator, digest, path)
+        return Mock(status='finished')
+
+    session = DaskEvaluationSession(1, DaskExecutionConfig())
+    session.digest = 'test'
+    session.client = SimpleNamespace(submit=submit)
+    session.worker_addresses = {'worker'}
+    monkeypatch.setattr(session, 'available_workers', lambda busy: [] if busy else ['worker'])
+    accelerator = staged.PilotAccelerator(AcceleratorBudget(1, 128), 64)
+    plan = DaskEvaluationPlan((task,))
+    stages = []
+
+    result, = staged.execute_pilot_stages(plan, ((task, job),), session=session,
+                                         accelerator=accelerator, on_stage=stages.append)
+
+    assert result.status is ExecutionStatus.SUCCEEDED, result.error
+    worker_fold, = submitted[0][1].folds
+    assert not hasattr(worker_fold.score, 'target')
+    assert worker_fold.score.rows.tolist() == keys
+    assert worker_fold.fit.target.tolist() == [6., 2., 4.]
+    assert worker_fold.epoch_validation == (8,)
+    value = result.value
+    assert value['folds'][0]['keys'] == keys
+    assert value['folds'][0]['predictions'] == [3., 1., 2.]
+    assert value['loss'] == pytest.approx(np.sqrt(2 / 3))
+    assert value['minirocket_reuse'] == {} and value['classical_prediction_reuse'] == 0
+    assert value['folds'][0]['training'] == ([trace] if mixed else [])
+    if mixed:
+        prepared = submitted[1]
+        head, = (item for item in prepared.folds[0] if isinstance(item, staged.PreparedHead))
+        assert head.target.tolist() == [6., 2., 4.]
+        assert head.params['fit_rows'] == [4, 8, 2] and head.params['epoch_validation'] == [8]
+        assert head.params['device'] == device
+        assert value['peak_reserved_mib'] == peak
+        assert [(s.stage, s.accelerator_mib) for s in stages] == [
+            ('prepare', 0), ('neural', 0 if device == 'cpu' else 64)]
+    else:
+        assert len(submitted) == 1
+        assert 'peak_reserved_mib' not in value
+        assert [(s.stage, s.accelerator_mib) for s in stages] == [('classical', 0)]
+        assert evaluate(task, job) == {**value, 'classical_prediction_reuse': 1}
 
 
 def _plus_two(value):

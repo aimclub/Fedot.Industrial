@@ -37,6 +37,7 @@ class DaskStages:
     chains: tuple[tuple[EvaluationStage, ...], ...]
     accelerator: AcceleratorBudget | None = None
     finalize: Callable[[object, object], object] | None = None
+    worker_payload: Callable[[object], object] | None = None
 
     def __post_init__(self):
         if not isinstance(self.chains, tuple) or any(
@@ -47,6 +48,8 @@ class DaskStages:
             raise ValueError('Invalid accelerator budget')
         if self.finalize is not None and not callable(self.finalize):
             raise ValueError('Invalid coordinator finalizer')
+        if self.worker_payload is not None and not callable(self.worker_payload):
+            raise ValueError('Invalid initial worker payload projection')
         if any(stage.accelerator_mib and (self.accelerator is None
                                           or stage.accelerator_mib > self.accelerator.memory_mib)
                for chain in self.chains for stage in chain):
