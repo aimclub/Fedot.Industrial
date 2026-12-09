@@ -10,6 +10,7 @@ import numpy as np
 
 from fedot_ind.core.optimizer.evaluation.contracts import EvaluationTask
 
+from ...protocols.schema import ProtocolError
 from .data import canonical_bytes, digest, read_assessment, read_development
 from .execution import _folds, read_record, write_record
 from .late_fusion import BranchView, evaluate_fusion
@@ -64,6 +65,8 @@ def compare(bundle, dataset, output, *, graph=None, recipes=None, seed=42, devic
     dataset_row, = (record for record in seal['datasets'] if record['dataset'] == dataset)
     origin = bundle / dataset
     development, description = read_development(origin / 'development', dataset_row['development'])
+    if development.dataset != dataset:
+        raise ProtocolError(f'Development receipt names {development.dataset!r}, expected {dataset!r}')
     classes = tuple(description['classes'])
     graph = initial(regression=regression)[-1] if graph is None else graph
     if len(graph.branches) < 2 or graph.regression != regression:

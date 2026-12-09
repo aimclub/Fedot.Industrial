@@ -4,16 +4,17 @@ import pytest
 from benchmark.industrial.experiments.supervised_pilot import fusion_comparison as comparison
 from benchmark.industrial.experiments.supervised_pilot.data import Panel, _write_role, canonical_bytes, digest
 from benchmark.industrial.experiments.supervised_pilot.protocol import TSC_VERSION, TSER_VERSION
+from benchmark.industrial.protocols.schema import ProtocolError
 
 
 @pytest.fixture
 def sealed_case(tmp_path, monkeypatch):
-    def prepare(regression):
+    def prepare(regression, *, receipt_dataset='Synthetic'):
         rows = np.arange(12)
         targets = rows.astype(float) if regression else np.array(['b', 'a'] * 6)
-        panel = Panel('Synthetic', rows, rows[:, None, None], targets)
+        panel = Panel(receipt_dataset, rows, rows[:, None, None], targets)
         bundle = tmp_path / 'bundle'
-        origin = bundle / panel.dataset
+        origin = bundle / 'Synthetic'
         origin.mkdir(parents=True)
         protocol = TSER_VERSION if regression else TSC_VERSION
         development, assessment = tuple(range(8)), (11, 8, 10, 9)
@@ -29,7 +30,7 @@ def sealed_case(tmp_path, monkeypatch):
                                        final_epoch_validation=(2, 3)))
         score_receipt = _write_role(origin / 'assessment', panel.take(assessment),
                                     dict(reference, role='assessment', assessment=assessment))
-        hashes = dict(dataset=panel.dataset, development=digest(canonical_bytes(dev_receipt)),
+        hashes = dict(dataset='Synthetic', development=digest(canonical_bytes(dev_receipt)),
                       assessment=digest(canonical_bytes(score_receipt)))
         comparison.write_record(bundle / 'seal.json', dict(protocol=protocol, official_test_used=False,
                                                            datasets=[hashes]))
@@ -52,6 +53,19 @@ def sealed_case(tmp_path, monkeypatch):
         return bundle, calls, assessment
 
     return prepare
+
+
+@pytest.mark.parametrize('reuse', [False, True])
+def test_rejects_receipts_for_another_dataset_before_evaluating_or_replaying(reuse, sealed_case, tmp_path):
+    bundle, calls, _ = sealed_case(False, receipt_dataset='Other')
+    output = tmp_path / 'rejected.json'
+    saved = tmp_path / 'unused.json' if reuse else None
+
+    with pytest.raises(ProtocolError, match="Development receipt names 'Other', expected 'Synthetic'"):
+        comparison.compare(bundle, 'Synthetic', output, reuse_predictions=saved)
+
+    assert not calls
+    assert not output.exists()
 
 
 @pytest.mark.parametrize('regression', [False, True])
