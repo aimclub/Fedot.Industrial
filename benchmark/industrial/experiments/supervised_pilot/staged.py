@@ -1,6 +1,6 @@
 """Split pilot evaluation without changing the branch models or score."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 
 import numpy as np
@@ -74,7 +74,7 @@ def _worker_payload(payload):
     task, job = payload
     folds = tuple(_PredictionFold(fold.fit, _ScoreInputs(fold.score.rows, fold.score.features), fold.epoch_validation)
                   for fold in job.folds)
-    return task, Job(job.graph, folds, job.classes, job.recipes, job.device, job.reuse_scope)
+    return task, replace(job, folds=folds)
 
 
 def _codec(job):
@@ -102,7 +102,7 @@ def prepare_candidate(payload: tuple[EvaluationTask, Job[_PredictionFold]]):
 
     task, job = payload
     codec = _codec(job)
-    scope = job.reuse_scope if codec is None else None
+    scope = job.reuse_scope if codec is None or job.branch_cache is not None else None
     classical = tuple(branch for branch in job.branches if branch.head not in NEURAL)
     folds = []
     with industrial_extension_scope(), extension_scope(_manifest(regression=codec is None)):
@@ -164,7 +164,7 @@ def finish_candidate(job: Job[ValidationFold], receipt: StagedReceipt):
         rows.append(_score_fold(job, fold, codec, outputs))
     value = _evaluation_value(rows, codec is None)
     has_neural = any(branch.head in NEURAL for branch in job.branches)
-    if job.reuse_scope is not None and (codec is None or has_neural):
+    if job.reuse_scope is not None and (codec is None or has_neural or job.branch_cache is not None):
         value['minirocket_reuse'] = {}
         value['classical_prediction_reuse'] = hits
     if has_neural:
@@ -181,7 +181,7 @@ def _finalize(payload, value):
     return finish_candidate(job, value)
 
 
-def execute_pilot_stages(plan, payloads, *, session, accelerator, on_attempt=None, on_stage=None):
+def execute_pilot_stages(plan, payloads, *, session, accelerator, on_attempt=None, on_stage=None, on_success=None):
     chains = []
     for _, job in payloads:
         if any('minirocket' in name.lower() for branch in job.branches for name in branch.operations):
@@ -195,4 +195,4 @@ def execute_pilot_stages(plan, payloads, *, session, accelerator, on_attempt=Non
                            EvaluationStage('neural', partial(fit_heads, reservation_mib=reserve), reserve, cleanup)))
     return execute_dask_plan(plan, payloads, _evaluate, session=session, on_attempt=on_attempt,
                              stages=DaskStages(tuple(chains), accelerator.budget, _finalize, _worker_payload),
-                             on_stage=on_stage)
+                             on_stage=on_stage, on_success=on_success)

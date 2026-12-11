@@ -435,15 +435,15 @@ class _CoordinatorFinalizer:
 
 
 def _run(session, plan, payloads, evaluate, token, deadline, config, on_attempt, directory, *,
-         interrupt_active=False, stages=None, on_stage=None, finalizer=None):
+         interrupt_active=False, stages=None, on_stage=None, finalizer=None, on_success=None):
     with _WorkerInterruptions(session, plan.max_workers) as interruptions:
         return _run_loop(session, plan, payloads, evaluate, token, deadline, config, on_attempt, directory,
                          interruptions, interrupt_active=interrupt_active, stages=stages, on_stage=on_stage,
-                         finalizer=finalizer)
+                         finalizer=finalizer, on_success=on_success)
 
 
 def _run_loop(session, plan, payloads, evaluate, token, deadline, config, on_attempt, directory,
-              interruptions, *, interrupt_active, stages, on_stage, finalizer):
+              interruptions, *, interrupt_active, stages, on_stage, finalizer, on_success):
     from fedot_ind.core.optimizer.evaluation.dask_bootstrap import evaluate_on_worker
 
     chains = stages.chains if stages is not None else ((EvaluationStage('evaluate', evaluate),),) * len(plan.tasks)
@@ -489,9 +489,14 @@ def _run_loop(session, plan, payloads, evaluate, token, deadline, config, on_att
             return (ExecutionStatus.TIMED_OUT, 'EvaluationTimeout', 'Dask candidate deadline reached in finalization')
         return reason
 
+    def publish_success(result):
+        if on_success is not None and result.status is ExecutionStatus.SUCCEEDED:
+            on_success(result)
+
     def record_finalization(uid, result):
         item = finalizing.pop(uid)
         flight = item.flight
+        publish_success(result)
         results[uid] = result
         if on_attempt is not None:
             on_attempt(DaskAttempt(uid, flight.work.attempt + 1, flight.worker, result.status))
@@ -623,6 +628,7 @@ def _run_loop(session, plan, payloads, evaluate, token, deadline, config, on_att
                 elif result.status is ExecutionStatus.SUCCEEDED and finalizer is not None:
                     finalizing[uid] = _Finalization(flight, result)
                 else:
+                    publish_success(result)
                     if on_attempt is not None:
                         on_attempt(DaskAttempt(uid, work.attempt + 1, flight.worker, result.status))
                     if retry:
@@ -695,7 +701,7 @@ def _run_loop(session, plan, payloads, evaluate, token, deadline, config, on_att
 
 
 def execute_dask_plan(plan, payloads, evaluate, *, config=None, cancellation=None, on_attempt=None,
-                      session=None, on_session=None, stages=None, on_stage=None):
+                      session=None, on_session=None, stages=None, on_stage=None, on_success=None):
     """Run an explicit private cluster; return one terminal result per task.
 
     Infrastructure retries are bounded and opt-in. Model exceptions are never
@@ -720,6 +726,8 @@ def execute_dask_plan(plan, payloads, evaluate, *, config=None, cancellation=Non
         raise ValueError('Session and evaluation Dask settings must match')
     if on_session is not None and not callable(on_session):
         raise TypeError('Session observer must be a context-manager factory')
+    if on_success is not None and not callable(on_success):
+        raise TypeError('Success observer must be callable')
     payloads = tuple(payloads)
     if len(payloads) != len(plan.tasks):
         raise ValueError("Each planned task requires exactly one payload")
@@ -747,7 +755,7 @@ def execute_dask_plan(plan, payloads, evaluate, *, config=None, cancellation=Non
                 with observation:
                     return _run(active_session, plan, payloads, evaluate, token, deadline, config,
                                 on_attempt, directory, interrupt_active=session is not None,
-                                stages=stages, on_stage=on_stage, finalizer=finalizer)
+                                stages=stages, on_stage=on_stage, finalizer=finalizer, on_success=on_success)
     except DaskCleanupError:
         raise
     except Exception as error:

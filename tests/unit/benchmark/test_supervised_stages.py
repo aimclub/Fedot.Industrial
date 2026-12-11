@@ -253,13 +253,14 @@ def test_staged_executor_reports_one_result_and_releases_capacity_after_failure(
     gpu = EvaluationStage('neural', _double, 800)
     failed = EvaluationStage('neural', _raise_failure, 800)
     stages = DaskStages(((cpu, gpu), (cpu, failed), (cpu, gpu), (cpu, gpu)), AcceleratorBudget(1, 800), _assemble)
-    attempts, receipts = [], []
+    attempts, receipts, successes = [], [], []
     results = execute_dask_plan(plan, (1, 2, 3, 4), _double, stages=stages,
-                                on_attempt=attempts.append, on_stage=receipts.append)
+                                on_attempt=attempts.append, on_stage=receipts.append, on_success=successes.append)
     assert [r.candidate_id for r in results] == [t.candidate_id for t in tasks]
     assert [r.status for r in results] == [ExecutionStatus.SUCCEEDED, ExecutionStatus.FAILED,
                                            ExecutionStatus.SUCCEEDED, ExecutionStatus.FAILED], [r.error for r in results]
     assert [r.value for r in results] == [6, None, 10, None]
     assert len(attempts) == 4 and len(receipts) == 8
+    assert {item.candidate_id: item.value for item in successes} == {'good': 6, 'next': 10}
     assert next(item for item in attempts if item.candidate_id == 'bad-output').status is ExecutionStatus.FAILED
     assert all(r.accelerator_mib == (0 if r.stage == 'prepare' else 800) for r in receipts)
