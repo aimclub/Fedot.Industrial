@@ -230,10 +230,14 @@ function finalists() {
 }
 function comparison(run, chosen) {
   const previous=run.generations[state.generation-1];
-  $('no-prior').hidden=Boolean(previous);
-  $('comparison-content').hidden=!previous;
-  if(!previous) return;
-  const choices=sortCandidates(previous.active,run);
+  const choices=previous ? sortCandidates(previous.active,run) : [];
+  $('no-prior').hidden=choices.length>0;
+  $('comparison-content').hidden=!choices.length;
+  if(!choices.length) {
+    $('no-prior').textContent=previous ? 'В предыдущем поколении нет активных графов.' :
+      'Для первого поколения предыдущих графов нет.';
+    return;
+  }
   const distance=id=>{
     const result=differences(run.candidates[id].graph,chosen.graph);
     return result.nodes.distance+result.edges.distance;
