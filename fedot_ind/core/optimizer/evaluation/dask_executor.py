@@ -6,9 +6,10 @@ this coordinator may request a bounded infrastructure retry.
 """
 
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
+from functools import partial
 import json
 import logging
 from pathlib import Path
@@ -19,11 +20,13 @@ from uuid import uuid4
 import cloudpickle
 import psutil
 
-from .dask_transitions import FlightAction, flight_action
-from .dask_stages import DaskStages, EvaluationStage, PendingStage, StageAttempt, next_ready
-from .contracts import ExecutionError, ExecutionResult, ExecutionStatus
-from .dask_config import DaskEvaluationPlan, DaskExecutionConfig
-from .executors import CancellationToken, _stop_reason
+from fedot_ind.core.optimizer.evaluation.contracts import ExecutionError, ExecutionResult, ExecutionStatus
+from fedot_ind.core.optimizer.evaluation.dask_config import DaskEvaluationPlan, DaskExecutionConfig
+from fedot_ind.core.optimizer.evaluation.dask_stages import (
+    DaskStages, EvaluationStage, LocalStageInput, PendingStage, StageAttempt, StageCleanupError, next_ready,
+)
+from fedot_ind.core.optimizer.evaluation.dask_transitions import FlightAction, flight_action
+from fedot_ind.core.optimizer.evaluation.executors import CancellationToken, _stop_reason
 
 
 @dataclass(frozen=True)
@@ -46,6 +49,12 @@ class _Flight:
     @property
     def task(self):
         return self.work.task
+
+
+@dataclass(frozen=True)
+class _Finalization:
+    flight: _Flight
+    receipt: ExecutionResult
 
 
 @dataclass(frozen=True)
@@ -164,10 +173,15 @@ class DaskEvaluationSession:
                     raise TimeoutError("Dask worker startup deadline reached")
                 try:
                     self.client.wait_for_workers(self.max_workers, timeout=min(.2, remaining))
-                    break
                 except (TimeoutError, WorkerStartTimeoutError):
                     continue
-            self.available_workers(())
+                workers = self.available_workers(())
+                remaining = self.startup_timeout - (monotonic() - started)
+                if remaining <= 0:
+                    raise TimeoutError("Dask worker startup deadline reached")
+                if len(workers) >= self.max_workers:
+                    break
+                sleep(min(self.config.poll_interval_seconds, remaining))
             self.startup_seconds = monotonic() - startup_started
             return self
         except BaseException:
@@ -186,6 +200,11 @@ class DaskEvaluationSession:
             for address, resource in resources.items():
                 if isinstance(resource, Exception):
                     # A newly discovered worker may disappear before its probe.
+                    continue
+                if resource.get("bootstrap_error") is not None:
+                    raise ValueError(f'Worker bootstrap failed: {resource["bootstrap_error"]}')
+                # The scheduler can list a worker before its bootstrap has finished.
+                if resource["digest"] is None:
                     continue
                 if (resource["digest"] != self.digest or resource["threads"] != 1
                         or resource["memory_limit"] <= 0 or not info[address].get("nanny")):
@@ -284,6 +303,10 @@ def _receive(flight):
             result = cloudpickle.loads(flight.result_path.read_bytes())
             if not isinstance(result, ExecutionResult) or result.candidate_id != flight.task.candidate_id:
                 raise ValueError("Dask worker returned a mismatched execution result")
+            if (not flight.work.final and result.status is ExecutionStatus.SUCCEEDED
+                    and (not isinstance(result.value, LocalStageInput)
+                         or result.value != LocalStageInput(int(flight.result_path.stem)))):
+                raise ValueError("Dask worker returned a mismatched local stage reference")
             return replace(result, duration_seconds=monotonic() - flight.started)
         if status == "finished":
             return _failed(flight.task, ExecutionStatus.WORKER_FAILED, flight.started,
@@ -301,6 +324,27 @@ def _receive(flight):
         return _failed(flight.task, ExecutionStatus.WORKER_FAILED, flight.started, type(error).__name__, str(error))
 
 
+def _discard_stage_input(payload, directory):
+    if isinstance(payload, LocalStageInput):
+        try:
+            payload.path(directory).unlink(missing_ok=True)
+        except OSError as error:
+            raise DaskCleanupError('Cannot remove a local Dask stage input') from error
+
+
+def _discard_stage_files(flight, *, keep_input, keep_output):
+    directory = flight.result_path.parent
+    if not keep_input:
+        _discard_stage_input(flight.work.payload, directory)
+    if not flight.work.final and not keep_output:
+        output = LocalStageInput(int(flight.result_path.stem))
+        _discard_stage_input(output, directory)
+        try:
+            output.path(directory).with_suffix('.stage.partial').unlink(missing_ok=True)
+        except OSError as error:
+            raise DaskCleanupError('Cannot remove a partial Dask stage input') from error
+
+
 class _WorkerInterruptions:
     """Bounded owned restart threads; polling other candidates must not wait for a nanny."""
 
@@ -309,22 +353,37 @@ class _WorkerInterruptions:
         self.pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix='industrial-dask-restart')
         self.pending = {}
         self.reservations = {}
+        self.after = {}
 
     def __enter__(self):
         return self
 
-    def submit(self, flight):
+    def submit(self, flight, *, discard=None):
         if flight.worker in self.pending:
             raise DaskCleanupError('An owned worker is already being interrupted')
-        self.pending[flight.worker] = self.pool.submit(self.session.interrupt_worker, flight.worker, flight.future)
+
+        def interrupt():
+            self.session.interrupt_worker(flight.worker, flight.future)
+            if discard is not None:
+                discard()
+
+        self.pending[flight.worker] = self.pool.submit(interrupt)
         work = getattr(flight, 'work', None)
         self.reservations[flight.worker] = work.stage.accelerator_mib if work is not None else 0
+
+    def after_worker_stops(self, worker, callback):
+        if worker in self.pending:
+            self.after.setdefault(worker, []).append(callback)
+        else:
+            callback()
 
     def poll(self):
         for address, future in tuple(self.pending.items()):
             if future.done():
                 try:
                     future.result()
+                    for callback in self.after.pop(address, ()):
+                        callback()
                 except Exception as error:
                     raise DaskCleanupError('Cannot confirm asynchronous Dask interruption') from error
                 del self.pending[address]
@@ -335,25 +394,70 @@ class _WorkerInterruptions:
         self.poll()
 
 
+def _log_discarded_finalization(uid, future):
+    if not future.cancelled() and (error := future.exception()) is not None:
+        logging.getLogger(__name__).error('Discarded finalizer for candidate %s failed', uid, exc_info=error)
+
+
+class _CoordinatorFinalizer:
+    """Own one invocation at a time; the coordinator holds the admission queue."""
+
+    def __init__(self, finalize):
+        self.finalize = finalize
+        self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='industrial-dask-finalize')
+        self.running: tuple[str, Future] | None = None
+
+    def __enter__(self):
+        return self
+
+    def start(self, uid, source, value, stop):
+        def assemble():
+            if not stop():
+                return self.finalize(source, value)
+
+        self.running = uid, self.pool.submit(assemble)
+
+    def take_ready(self):
+        if self.running is not None and self.running[1].done():
+            ready, self.running = self.running, None
+            return ready
+        return None
+
+    def cancel_if_not_started(self):
+        if self.running is not None:
+            self.running[1].cancel()
+
+    def __exit__(self, *args):
+        self.pool.shutdown(wait=True, cancel_futures=True)
+        ready = self.take_ready()
+        if ready is not None:
+            _log_discarded_finalization(*ready)
+
+
 def _run(session, plan, payloads, evaluate, token, deadline, config, on_attempt, directory, *,
-         interrupt_active=False, stages=None, on_stage=None, on_success=None):
+         interrupt_active=False, stages=None, on_stage=None, finalizer=None, on_success=None):
     with _WorkerInterruptions(session, plan.max_workers) as interruptions:
         return _run_loop(session, plan, payloads, evaluate, token, deadline, config, on_attempt, directory,
                          interruptions, interrupt_active=interrupt_active, stages=stages, on_stage=on_stage,
-                         on_success=on_success)
+                         finalizer=finalizer, on_success=on_success)
 
 
 def _run_loop(session, plan, payloads, evaluate, token, deadline, config, on_attempt, directory,
-              interruptions, *, interrupt_active, stages, on_stage, on_success):
-    from .dask_bootstrap import evaluate_on_worker
+              interruptions, *, interrupt_active, stages, on_stage, finalizer, on_success):
+    from fedot_ind.core.optimizer.evaluation.dask_bootstrap import evaluate_on_worker
 
     chains = stages.chains if stages is not None else ((EvaluationStage('evaluate', evaluate),),) * len(plan.tasks)
     budget = stages.accelerator if stages is not None else None
+    gpu_tasks = {task.candidate_id for task, chain in zip(plan.tasks, chains, strict=True)
+                 if any(stage.accelerator_mib for stage in chain)}
+    project = stages.worker_payload if stages is not None else None
+    worker_payloads = payloads if project is None else map(project, payloads)
     queued_at = monotonic()
     pending = deque(PendingStage(task, payload, chain, queued_at)
-                    for task, payload, chain in zip(plan.tasks, payloads, chains))
+                    for task, payload, chain in zip(plan.tasks, worker_payloads, chains))
     sources = {task.candidate_id: payload for task, payload in zip(plan.tasks, payloads, strict=True)}
-    active, results, first_started = {}, {}, {}
+    active, finalizing, results, first_started = {}, {}, {}, {}
+    last_worker = {}
     run_id = uuid4().hex
     ordinal = 0
     no_workers_since = None
@@ -365,23 +469,104 @@ def _run_loop(session, plan, payloads, evaluate, token, deadline, config, on_att
                                   flight.worker, status, flight.submitted - work.ready,
                                   monotonic() - flight.submitted, work.stage.accelerator_mib))
 
+    def candidate_expired(started):
+        return (plan.candidate_timeout_seconds is not None
+                and monotonic() - started >= plan.candidate_timeout_seconds)
+
+    def stop_pending(work, reason):
+        uid = work.task.candidate_id
+        started = first_started.get(uid, monotonic())
+        results[uid] = _failed(work.task, reason[0], started, *reason[1:])
+        worker = last_worker.get(uid)
+        if isinstance(work.payload, LocalStageInput):
+            interruptions.after_worker_stops(worker, partial(_discard_stage_input, work.payload, directory))
+        if on_attempt is not None and worker is not None:
+            on_attempt(DaskAttempt(uid, work.attempt + 1, worker, reason[0]))
+
+    def finalization_stop(started):
+        reason = _stop_reason(token, deadline)
+        if reason is None and candidate_expired(started):
+            return (ExecutionStatus.TIMED_OUT, 'EvaluationTimeout', 'Dask candidate deadline reached in finalization')
+        return reason
+
+    def publish_success(result):
+        if on_success is not None and result.status is ExecutionStatus.SUCCEEDED:
+            on_success(result)
+
+    def record_finalization(uid, result):
+        item = finalizing.pop(uid)
+        flight = item.flight
+        publish_success(result)
+        results[uid] = result
+        if on_attempt is not None:
+            on_attempt(DaskAttempt(uid, flight.work.attempt + 1, flight.worker, result.status))
+
+    def poll_finalizer():
+        ready = finalizer.take_ready()
+        if ready is not None:
+            uid, future = ready
+            item = finalizing.get(uid)
+            if item is None:
+                _log_discarded_finalization(uid, future)
+            else:
+                flight = item.flight
+                reason = finalization_stop(flight.started)
+                if reason is None:
+                    try:
+                        value = future.result()
+                        result = replace(item.receipt, value=value, duration_seconds=monotonic() - flight.started)
+                    except Exception as error:
+                        result = _failed(flight.task, ExecutionStatus.FAILED, flight.started,
+                                         type(error).__name__, str(error))
+                    reason = finalization_stop(flight.started)
+                if reason is not None:
+                    _log_discarded_finalization(uid, future)
+                    result = _failed(flight.task, reason[0], flight.started, *reason[1:])
+                record_finalization(uid, result)
+        for uid, item in tuple(finalizing.items()):
+            flight = item.flight
+            reason = finalization_stop(flight.started)
+            if reason is not None:
+                record_finalization(uid, _failed(flight.task, reason[0], flight.started, *reason[1:]))
+        if finalizing and finalizer.running is None:
+            uid, item = next(iter(finalizing.items()))
+            finalizer.start(uid, sources[uid], item.receipt.value, partial(finalization_stop, item.flight.started))
+
     try:
-        while pending or active:
+        while pending or active or finalizing:
             interruptions.poll()
+            if finalizer is not None:
+                poll_finalizer()
             reason = _stop_reason(token, deadline)
             if reason:
                 for work in pending:
-                    started = first_started.get(work.task.candidate_id, monotonic())
-                    results[work.task.candidate_id] = _failed(work.task, reason[0], started, *reason[1:])
+                    stop_pending(work, reason)
                 for uid, flight in active.items():
                     results[uid] = _failed(flight.task, reason[0], flight.started, *reason[1:])
                     record_stage(flight, reason[0])
                     if on_attempt is not None:
                         on_attempt(DaskAttempt(uid, flight.work.attempt + 1, flight.worker, reason[0]))
+                for uid, item in tuple(finalizing.items()):
+                    flight = item.flight
+                    record_finalization(uid, _failed(flight.task, reason[0], flight.started, *reason[1:]))
                 break
+            if stages is not None and plan.candidate_timeout_seconds is not None:
+                for _ in range(len(pending)):
+                    work = pending.popleft()
+                    uid = work.task.candidate_id
+                    if uid in first_started and candidate_expired(first_started[uid]):
+                        stop_pending(work, (ExecutionStatus.TIMED_OUT, 'EvaluationTimeout',
+                                            'Dask candidate deadline reached before the next stage'))
+                    else:
+                        pending.append(work)
+            if not pending and not active:
+                if finalizing:
+                    sleep(config.poll_interval_seconds)
+                continue
             busy = [flight.worker for flight in active.values()] + list(interruptions.pending)
             session.available_workers(busy)
             for uid, flight in tuple(active.items()):
+                cleanup_failed = False
                 now = monotonic()
                 expired = (plan.candidate_timeout_seconds is not None
                            and now - flight.started >= plan.candidate_timeout_seconds)
@@ -392,8 +577,6 @@ def _run_loop(session, plan, payloads, evaluate, token, deadline, config, on_att
                 if action is FlightAction.TIMEOUT:
                     result = _failed(flight.task, ExecutionStatus.TIMED_OUT, flight.started,
                                      "EvaluationTimeout", "Dask candidate deadline reached")
-                    results[uid] = result
-                    interruptions.submit(flight)
                 elif action is FlightAction.RECEIVE:
                     result = _receive(flight)
                     if result is None:
@@ -403,14 +586,8 @@ def _run_loop(session, plan, payloads, evaluate, token, deadline, config, on_att
                         result = _failed(flight.task, ExecutionStatus.WORKER_FAILED, flight.started,
                                          "WorkerLost", "Computed Dask receipt was lost before delivery")
                     stage_status = result.status
-                    if (stage_status is ExecutionStatus.SUCCEEDED and flight.work.final and stages is not None
-                            and stages.finalize is not None and not _stop_reason(token, deadline)):
-                        try:
-                            value = stages.finalize(sources[uid], result.value)
-                            result = replace(result, value=value, duration_seconds=monotonic() - flight.started)
-                        except Exception as error:
-                            result = _failed(flight.task, ExecutionStatus.FAILED, flight.started,
-                                             type(error).__name__, str(error))
+                    cleanup_failed = (result.error is not None
+                                      and result.error.error_type == StageCleanupError.__name__)
                     reason = _stop_reason(token, deadline)
                     if reason:
                         result = _failed(flight.task, reason[0], flight.started, *reason[1:])
@@ -427,25 +604,34 @@ def _run_loop(session, plan, payloads, evaluate, token, deadline, config, on_att
                 else:
                     continue
                 work = flight.work
-                if (result.status is ExecutionStatus.WORKER_FAILED and work.stage.accelerator_mib
-                        and flight.worker not in session.worker_addresses):
+                interrupt = action is FlightAction.TIMEOUT or (work.stage.accelerator_mib and cleanup_failed)
+                if (not interrupt and result.status is ExecutionStatus.WORKER_FAILED
+                        and flight.worker not in session.worker_addresses
+                        and (work.stage.accelerator_mib or isinstance(work.payload, LocalStageInput) or not work.final)):
                     identity = session.worker_processes.get(flight.worker)
-                    if identity is not None and _worker_process_alive(identity):
-                        interruptions.submit(flight)
+                    interrupt = identity is not None and _worker_process_alive(identity)
+                advance = result.status is ExecutionStatus.SUCCEEDED and not work.final
+                retry = retry_worker_failure(result, work.attempt, config.retries)
                 record_stage(flight, stage_status if action is FlightAction.RECEIVE else result.status)
+                discard = partial(_discard_stage_files, flight, keep_input=retry, keep_output=advance)
+                if interrupt:
+                    interruptions.submit(flight, discard=discard)
                 del active[uid]
                 try:
                     flight.future.release()
                 except Exception as error:
                     raise DaskCleanupError('Cannot release a completed Dask evaluation') from error
-                if result.status is ExecutionStatus.SUCCEEDED and not work.final:
+                if not interrupt:
+                    discard()
+                if advance:
                     pending.append(work.advance(result.value, monotonic()))
+                elif result.status is ExecutionStatus.SUCCEEDED and finalizer is not None:
+                    finalizing[uid] = _Finalization(flight, result)
                 else:
-                    if on_success is not None and result.status is ExecutionStatus.SUCCEEDED:
-                        on_success(result)
+                    publish_success(result)
                     if on_attempt is not None:
                         on_attempt(DaskAttempt(uid, work.attempt + 1, flight.worker, result.status))
-                    if retry_worker_failure(result, work.attempt, config.retries):
+                    if retry:
                         pending.appendleft(work.retry(monotonic()))
                     else:
                         results[uid] = result
@@ -461,7 +647,8 @@ def _run_loop(session, plan, payloads, evaluate, token, deadline, config, on_att
                 started_ids = first_started.keys() - results.keys()
                 reservations = [flight.work.stage.accelerator_mib for flight in active.values()]
                 reservations.extend(interruptions.reservations.values())
-                index = next_ready(pending, reservations, budget, started_ids, 2 * plan.max_workers)
+                index = next_ready(pending, reservations, budget, started_ids,
+                                   2 * plan.max_workers, gpu_tasks=gpu_tasks)
                 if index is None:
                     break
                 work = pending[index]
@@ -471,28 +658,32 @@ def _run_loop(session, plan, payloads, evaluate, token, deadline, config, on_att
                 started = first_started.setdefault(task.candidate_id, submitted)
                 if (plan.candidate_timeout_seconds is not None
                         and submitted - started >= plan.candidate_timeout_seconds):
-                    results[task.candidate_id] = _failed(
-                        task, ExecutionStatus.TIMED_OUT, started,
-                        "EvaluationTimeout", "Dask candidate deadline reached before the next stage")
+                    stop_pending(work, (ExecutionStatus.TIMED_OUT, 'EvaluationTimeout',
+                                        'Dask candidate deadline reached before the next stage'))
                     continue
                 worker = workers.pop(0)
                 result_path = directory / f"{ordinal}.result"
+                worker_options = {} if work.final else {'defer_output': True}
+                if work.stage.cleanup is not None:
+                    worker_options['cleanup'] = work.stage.cleanup
                 try:
                     future = session.client.submit(
                         evaluate_on_worker, task, work.payload, work.stage.evaluate, session.digest, str(result_path),
                         key=f"industrial-evaluation-{run_id}-{ordinal}", pure=False, retries=0,
-                        workers=[worker], allow_other_workers=False)
+                        workers=[worker], allow_other_workers=False, **worker_options)
                 except Exception as error:
                     results[task.candidate_id] = _failed(
                         task, ExecutionStatus.FAILED, started, type(error).__name__, str(error))
+                    _discard_stage_input(work.payload, directory)
                     if on_attempt is not None:
                         on_attempt(DaskAttempt(task.candidate_id, work.attempt + 1, worker, ExecutionStatus.FAILED))
                     workers.append(worker)
                     ordinal += 1
                     continue
                 ordinal += 1
+                last_worker[task.candidate_id] = worker
                 active[task.candidate_id] = _Flight(work, future, worker, started, submitted, result_path)
-            if pending or active:
+            if pending or active or finalizing:
                 sleep(config.poll_interval_seconds)
     except DaskCleanupError:
         raise
@@ -503,6 +694,8 @@ def _run_loop(session, plan, payloads, evaluate, token, deadline, config, on_att
                     task, ExecutionStatus.WORKER_FAILED, first_started.get(task.candidate_id, monotonic()),
                     type(error).__name__, str(error))
     finally:
+        if finalizer is not None:
+            finalizer.cancel_if_not_started()
         _cleanup_flights(session, active.values(), interrupt_active=interrupt_active)
     return tuple(results[task.candidate_id] for task in plan.tasks)
 
@@ -515,6 +708,9 @@ def execute_dask_plan(plan, payloads, evaluate, *, config=None, cancellation=Non
     retried. Startup counts against the total budget; candidate budgets start at
     first submission and never reset between attempts. All payloads are trusted
     local Python objects, not untrusted network requests.
+
+    Deadlines bound result acceptance, not teardown. Workers are cleaned up
+    before joining any still-running coordinator finalizer.
     """
     if not isinstance(plan, DaskEvaluationPlan):
         raise TypeError("Dask execution requires DaskEvaluationPlan")
@@ -552,12 +748,14 @@ def execute_dask_plan(plan, payloads, evaluate, *, config=None, cancellation=Non
         with _result_directory() as directory:
             scope = (DaskEvaluationSession(plan.max_workers, config, startup_timeout=startup, cancellation=token)
                      if session is None else nullcontext(session))
-            with scope as active_session:
+            finalizers = (_CoordinatorFinalizer(stages.finalize)
+                          if stages is not None and stages.finalize is not None else nullcontext())
+            with finalizers as finalizer, scope as active_session:
                 observation = nullcontext() if on_session is None else on_session(active_session)
                 with observation:
                     return _run(active_session, plan, payloads, evaluate, token, deadline, config,
                                 on_attempt, directory, interrupt_active=session is not None,
-                                stages=stages, on_stage=on_stage, on_success=on_success)
+                                stages=stages, on_stage=on_stage, finalizer=finalizer, on_success=on_success)
     except DaskCleanupError:
         raise
     except Exception as error:

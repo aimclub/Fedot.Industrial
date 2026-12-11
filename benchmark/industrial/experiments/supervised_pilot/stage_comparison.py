@@ -6,26 +6,24 @@ from pathlib import Path
 from time import monotonic
 
 import numpy as np
+import torch
 
+from benchmark.industrial.experiments.supervised_pilot.data import Panel, canonical_bytes, digest, read_development
+from benchmark.industrial.experiments.supervised_pilot.execution import _folds, write_record
+from benchmark.industrial.experiments.supervised_pilot.runtime import Job, ValidationFold, evaluate
+from benchmark.industrial.experiments.supervised_pilot.space import NEURAL, Branch, Graph
+from benchmark.industrial.experiments.supervised_pilot.staged import PilotAccelerator, execute_pilot_stages
+from benchmark.industrial.experiments.supervised_pilot.training import TrainingHyperparameters, training_policy
 from fedot_ind.core.optimizer.evaluation.contracts import EvaluationTask, ExecutionStatus
 from fedot_ind.core.optimizer.evaluation.dask_config import DaskEvaluationPlan, DaskExecutionConfig
 from fedot_ind.core.optimizer.evaluation.dask_executor import DaskEvaluationSession, execute_dask_plan
 from fedot_ind.core.optimizer.evaluation.dask_stages import AcceleratorBudget
-
-from .data import Panel, canonical_bytes, digest, read_development
-from .execution import _folds, write_record
-from .runtime import Job, ValidationFold, evaluate
-from .space import NEURAL, Branch, Graph
-from .staged import PilotAccelerator, execute_pilot_stages
-from .training import TrainingHyperparameters, training_policy
 
 
 def _whole(payload):
     task, job = payload
     if job.device == 'cpu' or not job.graph.requires_cuda:
         return evaluate(task, job)
-    import torch
-
     with torch.cuda.device(job.device):
         torch.cuda.reset_peak_memory_stats()
         try:
@@ -88,6 +86,7 @@ def _compare(reference, staged, *, regression, device):
         expected_heads = sum(branch['operations'][-1] in NEURAL for branch in right['graph']['branches'])
         flags.append(left['candidate_id'] == right['candidate_id'] and len(left_folds) == len(right_folds) and all(
             old['keys'] == new['keys'] and np.allclose(old[field], new[field], atol=1e-6, rtol=1e-5)
+            and (regression or old['labels'] == new['labels'])
             and len(old['training']) == len(new['training']) == expected_heads
             and all(row['device'] == device for row in new['training'])
             and all(row['device'] == device for row in old['training'])
@@ -119,23 +118,29 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.output.exists() or bool(args.development) != bool(args.receipt_sha256):
         parser.error('Use a new output file and provide a receipt only for the sealed development input')
+    slots, memory, stage_mib = args.budget
+    if slots != args.workers:
+        parser.error(f'Accelerator slots ({slots}) must equal the worker count ({args.workers}) for this comparison')
+    try:
+        accelerator = PilotAccelerator(AcceleratorBudget(slots, memory), stage_mib)
+    except ValueError as error:
+        parser.error(str(error))
+    if slots * stage_mib > memory:
+        parser.error(f'{slots} slots x {stage_mib} MiB per stage exceeds the {memory} MiB accelerator budget')
     if args.synthetic:
         folds, classes = _synthetic()
     else:
         panel, description = read_development(args.development, args.receipt_sha256)
         folds, classes = _folds(panel, description)[:1], tuple(description['classes'])
-    slots, memory, stage_mib = args.budget
-    if slots != args.workers:
-        parser.error('Use the same worker and accelerator slot count for this paired comparison')
     payloads = _payloads(folds, classes, args.device, args.seed)
     reference = _run(payloads, args.workers, args.timeout)
-    staged = _run(payloads, args.workers, args.timeout, PilotAccelerator(AcceleratorBudget(slots, memory), stage_mib))
+    staged = _run(payloads, args.workers, args.timeout, accelerator)
     comparison = _compare(reference, staged, regression=not classes, device=args.device)
+    config = dict(timeout=args.timeout, budget=args.budget, workers=args.workers)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     write_record(args.output, dict(official_test_used=False, seed=args.seed, device=args.device,
                                    source=args.receipt_sha256 or 'synthetic', policy=asdict(training_policy()),
-                                   config_sha256=digest(canonical_bytes(dict(timeout=args.timeout, budget=args.budget,
-                                                                             workers=args.workers))),
+                                   config=config, config_sha256=digest(canonical_bytes(config)),
                                    reference=reference, staged=staged, **comparison))
     return 0 if comparison['equivalent'] else 2
 
