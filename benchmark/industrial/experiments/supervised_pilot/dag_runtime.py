@@ -4,6 +4,8 @@ from dataclasses import dataclass
 from time import perf_counter
 
 import numpy as np
+from scipy.special import softmax
+from sklearn.preprocessing import StandardScaler
 
 from .dag import Kind, SupervisedDag
 from .recurrence import RecurrenceTransform, _logreg_factory
@@ -56,7 +58,7 @@ def evaluate_dag(graph: SupervisedDag, fold, classes, seed):
         for node in order:
             started = perf_counter()
             name = node.operation
-            merge = name in ('pilot_probability_mean', 'pilot_prediction_mean')
+            merge = name in ('pilot_probability_mean', 'pilot_prediction_mean', 'pilot_probability_log_pool')
             if fitting and merge:
                 continue
             parents = tuple(values[key] for key in node.parents)
@@ -68,6 +70,17 @@ def evaluate_dag(graph: SupervisedDag, fold, classes, seed):
                 if fitting:
                     states[node.key] = RecurrenceTransform()
                 data = states[node.key].transform(parents[0].data)
+            elif name == 'feature_scale':
+                if fitting:
+                    states[node.key] = StandardScaler().fit(parents[0].data)
+                data = states[node.key].transform(parents[0].data)
+            elif name == 'feature_join':
+                if any(parent.data.ndim != 2 for parent in parents):
+                    raise ValueError('Feature joins require one table per parent')
+                data = np.concatenate(tuple(parent.data for parent in parents), axis=1)
+            elif name == 'pilot_probability_log_pool':
+                logs = np.log(np.maximum(np.stack(tuple(parent.data for parent in parents)), 1e-12))
+                data = softmax(logs.mean(axis=0), axis=1)
             elif merge:
                 data = np.mean(tuple(parent.data for parent in parents), axis=0)
             else:
