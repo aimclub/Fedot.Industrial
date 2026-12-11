@@ -2,6 +2,7 @@
 
 import json
 import os
+from dataclasses import replace
 from importlib import import_module
 from pathlib import Path
 from time import monotonic
@@ -11,6 +12,9 @@ import psutil
 
 from distributed import WorkerPlugin, get_worker
 
+from fedot_ind.core.optimizer.evaluation.contracts import ExecutionStatus
+from fedot_ind.core.optimizer.evaluation.dask_stages import LocalStageInput, StageCleanupError
+from fedot_ind.core.optimizer.evaluation.executors import _invoke
 from fedot_ind.integration.fedot.extensions.catalog import (
     load_industrial_extension_catalog, parse_industrial_extension_catalog,
 )
@@ -85,17 +89,31 @@ def prepare_worker_runtime():
                 model_fit_calls=0, torch_flags_preserved=True)
 
 
-def evaluate_on_worker(task, payload, evaluate, digest, result_path):
-    from .executors import _invoke
+def _persist(value, path):
+    temporary = path.with_suffix(path.suffix + '.partial')
+    temporary.write_bytes(cloudpickle.dumps(value))
+    temporary.replace(path)
 
+
+def evaluate_on_worker(task, payload, evaluate, digest, result_path, *, defer_output=False, cleanup=None):
     if getattr(get_worker(), "_industrial_evaluation_manifest", None) != digest:
         raise ValueError("Worker did not verify the Industrial evaluation manifest")
     path = Path(result_path)
     # Dask can recompute lost receipts even with failure retries disabled. An
     # already persisted evaluation is returned without invoking the model again.
     if not path.exists():
+        if isinstance(payload, LocalStageInput):
+            payload = cloudpickle.loads(payload.path(path.parent).read_bytes())
         result = _invoke(task, payload, evaluate)
-        temporary = path.with_suffix(".partial")
-        temporary.write_bytes(cloudpickle.dumps(result))
-        temporary.replace(path)
+        if cleanup is not None:
+            # _invoke has converted exceptions to data; its traceback no longer owns tensors.
+            try:
+                cleanup()
+            except Exception as error:
+                raise StageCleanupError(f'Cannot release worker accelerator memory: {error}') from None
+        if defer_output and result.status is ExecutionStatus.SUCCEEDED:
+            reference = LocalStageInput(int(path.stem))
+            _persist(result.value, reference.path(path.parent))
+            result = replace(result, value=reference)
+        _persist(result, path)
     return str(path)

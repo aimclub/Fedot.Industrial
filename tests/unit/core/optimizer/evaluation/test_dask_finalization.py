@@ -180,7 +180,7 @@ def test_stop_discards_queued_finalization_and_stops_workers_before_join(clock, 
     assert [(r.candidate_id, r.status, r.value) for r in results] == [(uid, status, None) for uid in ids]
     assert [s.candidate_id for s in stage_receipts if s.status is ExecutionStatus.SUCCEEDED] == ['first', 'queued']
     if not borrowed:
-        assert stage_receipts[0].execution_seconds == 2.
+        assert stage_receipts[0].execution_seconds == 0.
     assert invoked == ['first'] and not threads[0].is_alive()
     assert 'Discarded finalizer for candidate first failed' in caplog.text
     assert 'ValueError: late finalization error' in caplog.text

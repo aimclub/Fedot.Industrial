@@ -407,7 +407,7 @@ def test_receive_never_gathers_a_lost_computed_value(tmp_path):
     future = MagicMock(status="pending")
     future.result.side_effect = AssertionError("Would block waiting for lost Dask data")
     result = _receive(SimpleNamespace(task=EvaluationTask("a"), future=future,
-                                      result_path=path, started=monotonic()))
+                                      result_path=path, started=monotonic(), work=SimpleNamespace(final=True)))
     assert result.value == 13
     future.result.assert_not_called()
     future.exception.assert_not_called()

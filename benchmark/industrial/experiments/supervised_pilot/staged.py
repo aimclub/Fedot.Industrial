@@ -4,19 +4,21 @@ from dataclasses import dataclass
 from functools import partial
 
 import numpy as np
+import torch
 
 from fedot_ind.core.optimizer.evaluation.contracts import EvaluationTask
 from fedot_ind.core.optimizer.evaluation.dask_executor import execute_dask_plan
 from fedot_ind.core.optimizer.evaluation.dask_stages import AcceleratorBudget, DaskStages, EvaluationStage
 
-from .data import Panel
-from .recurrence import RecurrenceTransform
-from .runtime import (
+from benchmark.industrial.experiments.supervised_pilot.data import Panel
+from benchmark.industrial.experiments.supervised_pilot.recurrence import RecurrenceTransform
+from benchmark.industrial.experiments.supervised_pilot.regression import neural_regressor
+from benchmark.industrial.experiments.supervised_pilot.runtime import (
     Job, ValidationFold, _evaluate_branches, _evaluation_value, _manifest, _neural_params, _score_fold,
     _validate_prediction, evaluate,
 )
-from .space import NEURAL
-from .training import LabelCodec, NeuralClassifier
+from benchmark.industrial.experiments.supervised_pilot.space import NEURAL
+from benchmark.industrial.experiments.supervised_pilot.training import LabelCodec, NeuralClassifier
 
 
 @dataclass(frozen=True)
@@ -26,8 +28,11 @@ class PilotAccelerator:
 
     def __post_init__(self):
         EvaluationStage('neural', fit_heads, self.stage_mib)
-        if not isinstance(self.budget, AcceleratorBudget) or not 1 <= self.stage_mib <= self.budget.memory_mib:
-            raise ValueError('The reservation for one neural stage must fit the device budget')
+        if not isinstance(self.budget, AcceleratorBudget):
+            raise ValueError(f'Pilot accelerator budget {self.budget!r} must be an AcceleratorBudget')
+        if not 1 <= self.stage_mib <= self.budget.memory_mib:
+            raise ValueError(f'Neural stage reservation {self.stage_mib} MiB must be between 1 and '
+                             f'{self.budget.memory_mib} MiB')
 
 
 @dataclass(frozen=True)
@@ -82,7 +87,9 @@ def _prepare_head(branch, fold, codec, job, seed):
         fit, score = fold.fit.features, fold.score.features
     elif branch.operations == ('recurrence_image', branch.head):
         transform = RecurrenceTransform(True, params['channels'], params['length'])
-        fit, score = transform.transform(fold.fit.features), transform.transform(fold.score.features)
+        # FEDOT's numeric source representation is float32 before any transform.
+        fit, score = (transform.transform(np.asarray(panel.features, dtype=np.float32))
+                      for panel in (fold.fit, fold.score))
     else:
         raise ValueError('The neural feature prefix has no split execution contract')
     return PreparedHead(branch.head, params, fit,
@@ -111,8 +118,6 @@ def _predict_classical(payload):
 
 
 def _fit_head(head, regression):
-    from .regression import neural_regressor
-
     model_class = neural_regressor if regression else NeuralClassifier
     model = model_class(head.name, head.params)
     model.fit(head.params['fit_rows'], head.fit, head.target, head.params)
@@ -125,8 +130,6 @@ def _fit_head(head, regression):
 
 
 def fit_heads(prepared, *, reservation_mib=0):
-    import torch
-
     def run():
         return tuple(tuple(_fit_head(item, prepared.regression) if isinstance(item, PreparedHead) else item
                            for item in fold) for fold in prepared.folds)
@@ -135,15 +138,17 @@ def fit_heads(prepared, *, reservation_mib=0):
         return StagedReceipt(run(), None)
     with torch.cuda.device(prepared.device):
         torch.cuda.reset_peak_memory_stats()
-        try:
-            folds = run()
-            torch.cuda.synchronize()
-            peak = torch.cuda.max_memory_reserved() / 1024**2
-            if reservation_mib and peak > reservation_mib:
-                raise MemoryError(f'Observed GPU peak {peak:.1f} MiB exceeds stage reservation {reservation_mib}')
-            return StagedReceipt(folds, peak)
-        finally:
-            torch.cuda.empty_cache()
+        folds = run()
+        torch.cuda.synchronize()
+        peak = torch.cuda.max_memory_reserved() / 1024**2
+        if reservation_mib and peak > reservation_mib:
+            raise MemoryError(f'Observed GPU peak {peak:.1f} MiB exceeds stage reservation {reservation_mib}')
+        return StagedReceipt(folds, peak)
+
+
+def _release_cuda_cache(device):
+    with torch.cuda.device(device):
+        torch.cuda.empty_cache()
 
 
 def finish_candidate(job: Job[ValidationFold], receipt: StagedReceipt):
@@ -185,8 +190,9 @@ def execute_pilot_stages(plan, payloads, *, session, accelerator, on_attempt=Non
             chains.append((EvaluationStage('classical', _predict_classical),))
         else:
             reserve = 0 if job.device == 'cpu' else accelerator.stage_mib
+            cleanup = partial(_release_cuda_cache, job.device) if reserve else None
             chains.append((EvaluationStage('prepare', prepare_candidate),
-                           EvaluationStage('neural', partial(fit_heads, reservation_mib=reserve), reserve)))
+                           EvaluationStage('neural', partial(fit_heads, reservation_mib=reserve), reserve, cleanup)))
     return execute_dask_plan(plan, payloads, _evaluate, session=session, on_attempt=on_attempt,
                              stages=DaskStages(tuple(chains), accelerator.budget, _finalize, _worker_payload),
                              on_stage=on_stage)
