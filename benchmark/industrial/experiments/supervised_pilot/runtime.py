@@ -3,10 +3,12 @@
 from collections import Counter, OrderedDict
 from dataclasses import dataclass, replace
 from functools import partial
+from typing import Generic, TypeVar
 
 import numpy as np
 from sklearn.metrics import accuracy_score, balanced_accuracy_score, f1_score
 
+from .branch_cache import BranchCache
 from .data import Panel, canonical_bytes, digest
 from benchmark.industrial.experiments.supervised_pilot.recurrence import build_pilot_pipeline, recurrence_manifest
 from .space import NEURAL, Branch, Graph
@@ -146,14 +148,18 @@ class ValidationFold:
     epoch_validation: tuple[int, ...]
 
 
+_Fold = TypeVar('_Fold', covariant=True)
+
+
 @dataclass(frozen=True)
-class Job:
+class Job(Generic[_Fold]):
     graph: Graph | Branch
-    folds: tuple[ValidationFold, ...]
+    folds: tuple[_Fold, ...]
     classes: tuple[str, ...]
     recipes: dict[str, TrainingHyperparameters]
     device: str
     reuse_scope: str | None = None
+    branch_cache: BranchCache | None = None
 
     @property
     def branches(self) -> tuple[Branch, ...]:
@@ -162,6 +168,8 @@ class Job:
 
 def _array_identity(value):
     array = np.ascontiguousarray(value)
+    if array.dtype.hasobject:
+        raise ValueError('Prediction caching requires an explicit data dtype')
     return array.dtype.str, array.shape, digest(memoryview(array))
 
 
@@ -170,9 +178,25 @@ def _fold_identity(fold):
     return tuple(map(_array_identity, inputs))
 
 
-def _evaluate_branches(task, job, fold, codec, scope):
+def _evaluate_branches(task, job, fold, codec, scope, branches=None):
     identity = None
-    for branch in job.branches:
+    for branch in job.branches if branches is None else branches:
+        if job.branch_cache is not None and branch.head not in NEURAL:
+            if scope is None or 'minirocket_extractor' in branch.operations:
+                raise ValueError('Shared caching requires TRAIN provenance and excludes MiniRocket')
+            if identity is None:
+                identity = _fold_identity(fold)
+            address = job.branch_cache.key(development=scope, fold=identity, classes=job.classes, branch=branch,
+                                           seed=task.seed, device=job.device)
+
+            def compute(branch=branch):
+                prediction, _ = _branch_predictions(branch, fold, codec, job.recipes, task.seed, job.device, scope)
+                return prediction
+
+            prediction, reused = job.branch_cache.prediction(
+                address, compute, lambda output: _validate_prediction(output, len(fold.score.rows), codec))
+            yield prediction, None, reused
+            continue
         key = None
         if scope is not None and branch.operations in _REUSABLE_REGRESSION_BRANCHES:
             if identity is None:
@@ -189,6 +213,19 @@ def _evaluate_branches(task, job, fold, codec, scope):
             if len(_CLASSICAL_PREDICTIONS) > _CLASSICAL_PREDICTION_LIMIT:
                 _CLASSICAL_PREDICTIONS.popitem(last=False)
         yield prediction, trace, False
+
+
+def _neural_params(branch, fold, codec, recipe, seed, device):
+    channels, length = fold.fit.features.shape[1:]
+    params = dict(learning_rate=recipe.learning_rate, batch_size=recipe.batch_size,
+                  channels=channels, length=length, device=device,
+                  fit_rows=fold.fit.rows.tolist(), epoch_validation=list(fold.epoch_validation), seed=seed,
+                  partition_sha256=digest(canonical_bytes(
+                      [fold.fit.dataset, 'regression' if codec is None else codec.classes])),
+                  representation_sha256=digest(canonical_bytes(branch.operations)))
+    if codec is not None:
+        params['class_count'] = len(codec.classes)
+    return params
 
 
 def _branch_predictions(branch, fold, codec, recipes, seed, device, rocket_scope=None):
@@ -223,31 +260,16 @@ def _branch_predictions(branch, fold, codec, recipes, seed, device, rocket_scope
         elif operation == 'pilot_ridge':
             params = {'alpha': (1., .1, 10., 100.)[branch.parameter]}
         elif operation in NEURAL:
-            recipe = recipes[operation]
-            params = dict(learning_rate=recipe.learning_rate, batch_size=recipe.batch_size,
-                          channels=channels, length=length, device=device,
-                          fit_rows=fold.fit.rows.tolist(), epoch_validation=list(fold.epoch_validation), seed=seed,
-                          partition_sha256=digest(canonical_bytes(
-                              [fold.fit.dataset, 'regression' if regression else codec.classes])),
-                          representation_sha256=digest(canonical_bytes(branch.operations)))
-            if not regression:
-                params['class_count'] = len(codec.classes)
+            params = _neural_params(branch, fold, codec, recipes[operation], seed, device)
         builder.add_node(operation, params=params)
     pipeline = build_pilot_pipeline(builder, regression=regression)
     try:
         pipeline.fit(training)
         output = pipeline.predict(evaluation, output_mode='default' if regression else 'full_probs')
         predictions = np.asarray(output.predict)
-        n = len(fold.score.rows)
         if not np.array_equal(np.asarray(output.idx).reshape(-1), fold.score.rows) or not np.isfinite(predictions).all():
             raise ValueError('Predictions did not preserve finite values and the evaluation object keys')
-        if regression:
-            if predictions.shape not in ((n,), (n, 1)):
-                raise ValueError('Expected one scalar prediction per object')
-            predictions = predictions.reshape(-1)
-        elif (predictions.shape != (n, len(codec.classes)) or np.any(predictions < 0)
-              or not np.allclose(predictions.sum(axis=1), 1, atol=1e-6)):
-            raise ValueError('Class probabilities or evaluation object keys changed in the pipeline')
+        predictions = _validate_prediction(predictions, len(fold.score.rows), codec)
         trace = None
         if branch.head in NEURAL:
             trace = pipeline.root_node.fitted_operation.trace
@@ -258,12 +280,46 @@ def _branch_predictions(branch, fold, codec, recipes, seed, device, rocket_scope
         pipeline.unfit()
 
 
-def evaluate(task, job: Job):
+def _validate_prediction(predictions, n, codec):
+    if not np.isfinite(predictions).all():
+        raise ValueError('Predictions must be finite')
+    if codec is None:
+        if predictions.shape not in ((n,), (n, 1)):
+            raise ValueError('Expected one scalar prediction per object')
+        return predictions.reshape(-1)
+    if (predictions.shape != (n, len(codec.classes)) or np.any(predictions < 0)
+            or not np.allclose(predictions.sum(axis=1), 1, atol=1e-6)):
+        raise ValueError('Class probabilities or evaluation object keys changed in the pipeline')
+    return predictions
+
+
+def _score_fold(job, fold, codec, outputs):
+    probs = np.mean([prediction for prediction, _, _ in outputs], axis=0)
+    training = [trace for _, trace, _ in outputs if trace is not None]
+    if codec is None:
+        from .regression import score_regression
+        return dict(**score_regression(fold.score, fold.score.rows, probs),
+                    keys=fold.score.rows.tolist(), predictions=probs.tolist(), training=training)
+    actual, predicted = codec.encode(fold.score.target), probs.argmax(axis=1)
+    return dict(balanced_accuracy=float(balanced_accuracy_score(actual, predicted)),
+                accuracy=float(accuracy_score(actual, predicted)),
+                f1_macro=float(f1_score(actual, predicted, average='macro')),
+                keys=fold.score.rows.tolist(), probabilities=probs.tolist(),
+                labels=np.asarray(job.classes)[predicted].tolist(), training=training)
+
+
+def _evaluation_value(scores, regression):
+    loss = (np.mean([row['rmse'] for row in scores]) if regression
+            else 1 - np.mean([row['balanced_accuracy'] for row in scores]))
+    return dict(loss=loss.item(), folds=scores)
+
+
+def evaluate(task, job: Job[ValidationFold]):
     from fedot.extensions import extension_scope
     from fedot_ind.integration.fedot.extensions import industrial_extension_scope
 
     regression = job.branches[0].regression
-    scope = job.reuse_scope if regression else None
+    scope = job.reuse_scope if regression or job.branch_cache is not None else None
     rocket_hits_before = _ROCKET_HITS.copy() if scope is not None else None
     classical_hits = 0
     codec = None if regression else LabelCodec(job.classes)
@@ -272,23 +328,8 @@ def evaluate(task, job: Job):
         for fold in job.folds:
             outputs = tuple(_evaluate_branches(task, job, fold, codec, scope))
             classical_hits += sum(reused for _, _, reused in outputs)
-            probs = np.mean([prediction for prediction, _, _ in outputs], axis=0)
-            if regression:
-                from .regression import score_regression
-                scores.append(dict(**score_regression(fold.score, fold.score.rows, probs),
-                                   keys=fold.score.rows.tolist(), predictions=probs.tolist(),
-                                   training=[trace for _, trace, _ in outputs if trace is not None]))
-                continue
-            actual, predicted = codec.encode(fold.score.target), probs.argmax(axis=1)
-            scores.append(dict(
-                balanced_accuracy=float(balanced_accuracy_score(actual, predicted)),
-                accuracy=float(accuracy_score(actual, predicted)), f1_macro=float(f1_score(actual, predicted, average='macro')),
-                keys=fold.score.rows.tolist(), probabilities=probs.tolist(), labels=np.asarray(job.classes)[predicted].tolist(),
-                training=[trace for _, trace, _ in outputs if trace is not None],
-            ))
-    loss = (np.mean([row['rmse'] for row in scores]) if regression
-            else 1 - np.mean([row['balanced_accuracy'] for row in scores]))
-    result = dict(loss=loss.item(), folds=scores)
+            scores.append(_score_fold(job, fold, codec, outputs))
+    result = _evaluation_value(scores, regression)
     if rocket_hits_before is not None:
         result['minirocket_reuse'] = dict(_ROCKET_HITS - rocket_hits_before)
         result['classical_prediction_reuse'] = classical_hits
