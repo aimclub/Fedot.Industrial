@@ -1,0 +1,198 @@
+"""Split pilot evaluation without changing the branch models or score."""
+
+from dataclasses import dataclass
+from functools import partial
+
+import numpy as np
+import torch
+
+from fedot_ind.core.optimizer.evaluation.contracts import EvaluationTask
+from fedot_ind.core.optimizer.evaluation.dask_executor import execute_dask_plan
+from fedot_ind.core.optimizer.evaluation.dask_stages import AcceleratorBudget, DaskStages, EvaluationStage
+
+from benchmark.industrial.experiments.supervised_pilot.data import Panel
+from benchmark.industrial.experiments.supervised_pilot.recurrence import RecurrenceTransform
+from benchmark.industrial.experiments.supervised_pilot.regression import neural_regressor
+from benchmark.industrial.experiments.supervised_pilot.runtime import (
+    Job, ValidationFold, _evaluate_branches, _evaluation_value, _manifest, _neural_params, _score_fold,
+    _validate_prediction, evaluate,
+)
+from benchmark.industrial.experiments.supervised_pilot.space import NEURAL
+from benchmark.industrial.experiments.supervised_pilot.training import LabelCodec, NeuralClassifier
+
+
+@dataclass(frozen=True)
+class PilotAccelerator:
+    budget: AcceleratorBudget
+    stage_mib: int
+
+    def __post_init__(self):
+        EvaluationStage('neural', fit_heads, self.stage_mib)
+        if not isinstance(self.budget, AcceleratorBudget):
+            raise ValueError(f'Pilot accelerator budget {self.budget!r} must be an AcceleratorBudget')
+        if not 1 <= self.stage_mib <= self.budget.memory_mib:
+            raise ValueError(f'Neural stage reservation {self.stage_mib} MiB must be between 1 and '
+                             f'{self.budget.memory_mib} MiB')
+
+
+@dataclass(frozen=True)
+class PreparedHead:
+    name: str
+    params: dict
+    fit: np.ndarray
+    target: np.ndarray
+    score: np.ndarray
+
+
+@dataclass(frozen=True)
+class PreparedCandidate:
+    regression: bool
+    folds: tuple
+    device: str
+
+
+@dataclass(frozen=True)
+class StagedReceipt:
+    folds: tuple
+    peak_reserved_mib: float | None
+
+
+@dataclass(frozen=True)
+class _ScoreInputs:
+    rows: np.ndarray
+    features: np.ndarray
+
+
+@dataclass(frozen=True)
+class _PredictionFold:
+    fit: Panel
+    score: _ScoreInputs
+    epoch_validation: tuple[int, ...]
+
+
+def _worker_payload(payload):
+    task, job = payload
+    folds = tuple(_PredictionFold(fold.fit, _ScoreInputs(fold.score.rows, fold.score.features), fold.epoch_validation)
+                  for fold in job.folds)
+    return task, Job(job.graph, folds, job.classes, job.recipes, job.device, job.reuse_scope)
+
+
+def _codec(job):
+    return None if job.branches[0].regression else LabelCodec(job.classes)
+
+
+def _prepare_head(branch, fold, codec, job, seed):
+    params = _neural_params(branch, fold, codec, job.recipes[branch.head], seed, job.device)
+    if branch.operations == (branch.head,):
+        fit, score = fold.fit.features, fold.score.features
+    elif branch.operations == ('recurrence_image', branch.head):
+        transform = RecurrenceTransform(True, params['channels'], params['length'])
+        # FEDOT's numeric source representation is float32 before any transform.
+        fit, score = (transform.transform(np.asarray(panel.features, dtype=np.float32))
+                      for panel in (fold.fit, fold.score))
+    else:
+        raise ValueError('The neural feature prefix has no split execution contract')
+    return PreparedHead(branch.head, params, fit,
+                        fold.fit.target if codec is None else codec.encode(fold.fit.target), score)
+
+
+def prepare_candidate(payload: tuple[EvaluationTask, Job[_PredictionFold]]):
+    from fedot.extensions import extension_scope
+    from fedot_ind.integration.fedot.extensions import industrial_extension_scope
+
+    task, job = payload
+    codec = _codec(job)
+    scope = job.reuse_scope if codec is None else None
+    classical = tuple(branch for branch in job.branches if branch.head not in NEURAL)
+    folds = []
+    with industrial_extension_scope(), extension_scope(_manifest(regression=codec is None)):
+        for fold in job.folds:
+            predictions = iter(_evaluate_branches(task, job, fold, codec, scope, classical))
+            folds.append(tuple(_prepare_head(branch, fold, codec, job, task.seed) if branch.head in NEURAL
+                               else next(predictions) for branch in job.branches))
+    return PreparedCandidate(codec is None, tuple(folds), job.device)
+
+
+def _predict_classical(payload):
+    return StagedReceipt(prepare_candidate(payload).folds, None)
+
+
+def _fit_head(head, regression):
+    model_class = neural_regressor if regression else NeuralClassifier
+    model = model_class(head.name, head.params)
+    model.fit(head.params['fit_rows'], head.fit, head.target, head.params)
+    result = model.predict(head.score) if regression else model.predict_proba(head.score)
+    trace = model.trace
+    if (trace['device'] != head.params['device']
+            or (trace['optimizer_steps'] == 0 and trace['route'] != 'exact')):
+        raise RuntimeError('No evidence of training or exact reuse on the requested device')
+    return result, trace, False
+
+
+def fit_heads(prepared, *, reservation_mib=0):
+    def run():
+        return tuple(tuple(_fit_head(item, prepared.regression) if isinstance(item, PreparedHead) else item
+                           for item in fold) for fold in prepared.folds)
+
+    if prepared.device == 'cpu':
+        return StagedReceipt(run(), None)
+    with torch.cuda.device(prepared.device):
+        torch.cuda.reset_peak_memory_stats()
+        folds = run()
+        torch.cuda.synchronize()
+        peak = torch.cuda.max_memory_reserved() / 1024**2
+        if reservation_mib and peak > reservation_mib:
+            raise MemoryError(f'Observed GPU peak {peak:.1f} MiB exceeds stage reservation {reservation_mib}')
+        return StagedReceipt(folds, peak)
+
+
+def _release_cuda_cache(device):
+    with torch.cuda.device(device):
+        torch.cuda.empty_cache()
+
+
+def finish_candidate(job: Job[ValidationFold], receipt: StagedReceipt):
+    codec = _codec(job)
+    rows = []
+    hits = 0
+    for fold, predictions in zip(job.folds, receipt.folds, strict=True):
+        if len(predictions) != len(job.branches):
+            raise ValueError('Incomplete branch output in staged candidate')
+        outputs = tuple((_validate_prediction(values, len(fold.score.rows), codec), trace, reused)
+                        for values, trace, reused in predictions)
+        hits += sum(reused for _, _, reused in outputs)
+        rows.append(_score_fold(job, fold, codec, outputs))
+    value = _evaluation_value(rows, codec is None)
+    has_neural = any(branch.head in NEURAL for branch in job.branches)
+    if job.reuse_scope is not None and (codec is None or has_neural):
+        value['minirocket_reuse'] = {}
+        value['classical_prediction_reuse'] = hits
+    if has_neural:
+        value['peak_reserved_mib'] = receipt.peak_reserved_mib
+    return value
+
+
+def _evaluate(payload):
+    return evaluate(*payload)
+
+
+def _finalize(payload, value):
+    _, job = payload
+    return finish_candidate(job, value)
+
+
+def execute_pilot_stages(plan, payloads, *, session, accelerator, on_attempt=None, on_stage=None):
+    chains = []
+    for _, job in payloads:
+        if any('minirocket' in name.lower() for branch in job.branches for name in branch.operations):
+            raise ValueError('MiniRocket is excluded from new staged evaluations')
+        if not any(branch.head in NEURAL for branch in job.branches):
+            chains.append((EvaluationStage('classical', _predict_classical),))
+        else:
+            reserve = 0 if job.device == 'cpu' else accelerator.stage_mib
+            cleanup = partial(_release_cuda_cache, job.device) if reserve else None
+            chains.append((EvaluationStage('prepare', prepare_candidate),
+                           EvaluationStage('neural', partial(fit_heads, reservation_mib=reserve), reserve, cleanup)))
+    return execute_dask_plan(plan, payloads, _evaluate, session=session, on_attempt=on_attempt,
+                             stages=DaskStages(tuple(chains), accelerator.budget, _finalize, _worker_payload),
+                             on_stage=on_stage)

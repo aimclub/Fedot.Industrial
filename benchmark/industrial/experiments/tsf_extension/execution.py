@@ -1,7 +1,6 @@
 """Launch the extension with separate per-stage processes and frozen B receipts."""
 
 from dataclasses import dataclass
-from io import BytesIO
 from pathlib import Path
 from subprocess import TimeoutExpired
 
