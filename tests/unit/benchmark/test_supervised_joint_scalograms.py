@@ -12,6 +12,7 @@ from benchmark.industrial.experiments.supervised_pilot.protocol import TSC_VERSI
 from benchmark.industrial.experiments.supervised_pilot.recurrence import RecurrenceTransform
 from benchmark.industrial.experiments.supervised_pilot.runtime import ValidationFold
 from benchmark.industrial.experiments.supervised_pilot.scalogram import ScalogramSpec
+from benchmark.industrial.protocols.assets import AssetCorrupt
 
 
 CLASSES = ('a', 'b')
@@ -134,7 +135,7 @@ def test_comparison_refuses_other_seals_before_opening_development(panel, tmp_pa
 
 def test_comparison_uses_development_digest_from_the_seal(panel, tmp_path):
     _seal(tmp_path, panel, [], checksum='0' * 64)
-    with pytest.raises(ValueError, match='checksum'):
+    with pytest.raises(AssetCorrupt, match='SHA-256'):
         comparison._sealed_development(tmp_path, panel.dataset)
 
 
