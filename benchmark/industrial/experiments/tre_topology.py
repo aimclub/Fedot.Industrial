@@ -49,9 +49,13 @@ def _topology(model, panel):
 
 def _statistics(panel, width):
     x = _signals(panel)
-    per_channel = (width + x.shape[1] - 1) // x.shape[1]
-    values = np.quantile(x, np.linspace(0, 1, per_channel + 2)[1:-1], axis=-1).transpose(1, 2, 0)
-    return FeatureTable(tuple(map(int, panel.rows)), values.reshape(len(x), -1)[:, :width])
+    base, extra = divmod(width, x.shape[1])
+    columns = []
+    for channel in range(min(width, x.shape[1])):
+        count = base + (channel < extra)
+        levels = np.linspace(0, 1, count + 2)[1:-1]
+        columns.append(np.quantile(x[:, channel], levels, axis=-1).T)
+    return FeatureTable(tuple(map(int, panel.rows)), np.concatenate(columns, axis=1))
 
 
 def compare_topology(fold, classes):
@@ -72,8 +76,10 @@ def compare_topology(fold, classes):
     spd_seconds = perf_counter() - timing
     fit_panel = replace(fold.fit, features=fold.fit.features[..., start:stop])
     score_panel = replace(fold.score, features=fold.score.features[..., start:stop])
+    # score_table fits the scaler on TRAIN. Diagram normalization would also
+    # rescale each held-out row by the maximum over its evaluation batch.
     topology = TopologicalExtractor(dict(multivariate_strategy='joint', max_homology_dimension=1,
-                                         window_size_as_share=.125, backend='gtda', normalize=True))
+                                         window_size_as_share=.125, backend='gtda', normalize=False))
     timing = perf_counter()
     x_tda, fit_names, dropped_fit = _topology(topology, fit_panel)
     z_tda, score_names, dropped_score = _topology(topology, score_panel)
@@ -115,7 +121,7 @@ def main(argv=None):
         parser.error('Choose an existing TRAIN fold by its zero-based index')
     result = compare_topology(folds[args.fold], tuple(receipt['classes']))
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    write_record(args.output, dict(protocol='tre_topology@2', dataset=panel.dataset, official_test_used=False,
+    write_record(args.output, dict(protocol='tre_topology@3', dataset=panel.dataset, official_test_used=False,
                                    fold=args.fold,
                                    development_sha256=args.receipt_sha256, **result))
     return 0
