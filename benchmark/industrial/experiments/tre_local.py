@@ -1,7 +1,6 @@
 """Separate tangent-chart distortion from the effect of clustering and ensembling."""
 
 import argparse
-from itertools import combinations
 from math import sqrt
 from pathlib import Path
 from time import perf_counter
@@ -15,29 +14,26 @@ from sklearn.metrics import accuracy_score, balanced_accuracy_score, log_loss
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
-from fedot_ind.core.operation.transformation.representation.manifold.torch_tangent_space import (
-    log_map_riemann, matrix_invsqrt, matrix_log, mean_logeuclid, symmetrize, upper,
-)
+from fedot_ind.core.operation.transformation.representation.manifold.torch_tangent_space import matrix_exp, upper
 
 from .supervised_pilot.data import read_development
 from .supervised_pilot.execution import _folds, write_record
 from .supervised_pilot.regression import score_regression
 from .supervised_pilot.training import LabelCodec
-from .tre_product import _FLOOR, aligned_block_panel
+from .tre_product import _airm_coordinates, _airm_distance, _spd_log, aligned_block_panel
 from .tre_temporal import compare_cases, target_interval
 
 
-def _coordinates(bank, refs=None):
+def _coordinates(bank, inverse_roots=None):
     features = []
     for i, (matrix, weight) in enumerate(zip(bank.matrices, bank.weights, strict=True)):
-        log = (matrix_log(matrix, eigenvalue_floor=_FLOOR) if refs is None else
-               log_map_riemann(matrix, refs[i], eigenvalue_floor=_FLOOR))
-        features.append(sqrt(weight) * upper(log))
+        coords = upper(_spd_log(matrix)) if inverse_roots is None else _airm_coordinates(matrix, inverse_roots[i])
+        features.append(sqrt(weight) * coords)
     return torch.cat(features, dim=1).numpy()
 
 
-def _references(bank, mask):
-    return tuple(mean_logeuclid(block[mask], eigenvalue_floor=_FLOOR) for block in bank.matrices)
+def _inverse_roots(bank, mask):
+    return tuple(matrix_exp(-.5 * _spd_log(block[mask]).mean(dim=0)) for block in bank.matrices)
 
 
 def _gate(train, score, *, k, seed):
@@ -70,28 +66,34 @@ def _metrics(fold, classes, data):
                 log_loss=float(log_loss(y, data, labels=np.arange(len(classes)))))
 
 
+def _errors(exact, global_distance, local_distance):
+    denominator = float(exact.sum())
+    return dict(pairs=int(np.count_nonzero(exact)), total_pairs=len(exact), zero_denominator=denominator == 0.,
+                distance_sum=denominator,
+                global_error=float(np.abs(global_distance - exact).sum() / denominator) if denominator else None,
+                local_error=float(np.abs(local_distance - exact).sum() / denominator) if denominator else None)
+
+
 def _distortion(bank, global_coords, local_coords, mode_distances):
-    pairs = tuple(combinations(range(min(16, len(global_coords))), 2))
-    if not pairs:
-        return dict(pairs=0, global_error=None, local_error=None)
-    left, right = np.array(pairs).T
-    exact_sq = np.zeros(len(pairs))
+    count = min(16, len(global_coords))
+    left, right = np.triu_indices(count, k=1)
+    exact = np.zeros(len(left))
     for weight, matrix in zip(bank.weights, bank.matrices, strict=True):
-        inv = matrix_invsqrt(matrix[left], eigenvalue_floor=_FLOOR)
-        whitened = symmetrize(inv @ matrix[right] @ inv)
-        eigenvalues = torch.linalg.eigvalsh(whitened).clamp_min(_FLOOR)
-        exact_sq += weight * eigenvalues.log().square().sum(dim=-1).numpy()
-    exact = np.sqrt(exact_sq)
+        factors = torch.linalg.cholesky(matrix[:count])
+        a, b = factors[left], factors[right]
+        # Average reciprocal evaluations so swapping the pair cannot affect rounding.
+        distance = .5 * (_airm_distance(a, b) + _airm_distance(b, a))
+        distance[(matrix[left] == matrix[right]).all(dim=(-2, -1))] = 0.
+        exact = np.hypot(exact, sqrt(weight) * distance.numpy())
     global_distance = np.linalg.norm(global_coords[left] - global_coords[right], axis=1)
     selected = (mode_distances[left] + mode_distances[right]).argmin(axis=1)
     coords = np.stack(local_coords)
     local_distance = np.linalg.norm(coords[selected, left] - coords[selected, right], axis=1)
-    positive = exact > 1e-9
-    if not positive.any():
-        return dict(pairs=0, global_error=None, local_error=None)
-    return dict(pairs=int(positive.sum()),
-                global_error=float(np.mean(np.abs(global_distance[positive] / exact[positive] - 1))),
-                local_error=float(np.mean(np.abs(local_distance[positive] / exact[positive] - 1))))
+    modes = mode_distances.argmin(axis=1)
+    same = modes[left] == modes[right]
+    return dict(**_errors(exact, global_distance, local_distance),
+                within=_errors(exact[same], global_distance[same], local_distance[same]),
+                between=_errors(exact[~same], global_distance[~same], local_distance[~same]))
 
 
 def compare_charts(fold, classes, *, seed=42):
@@ -102,18 +104,24 @@ def compare_charts(fold, classes, *, seed=42):
     score = aligned_block_panel(fold.score.features, case)
     y = LabelCodec(classes).encode(fold.fit.target) if classes else fold.fit.target
     prefix = np.ones(len(y), dtype=bool)
-    global_ref = _references(fit, prefix)
+    global_ref = _inverse_roots(fit, prefix)
     x, z = _coordinates(fit, global_ref), _coordinates(score, global_ref)
     global_model = _model(x, y, bool(classes))
     base = _predict(global_model, z, bool(classes))
     variants = {'global': base}
     widths = dict.fromkeys(('global', 'global_ensemble', 'local_ensemble'), x.shape[1])
     if classes:
-        class_refs = tuple(_references(fit, y == index) for index in range(len(classes)))
-        cx = np.concatenate(tuple(_coordinates(fit, ref) for ref in class_refs), axis=1)
-        cz = np.concatenate(tuple(_coordinates(score, ref) for ref in class_refs), axis=1)
-        variants['class_charts'] = _predict(_model(cx, y, True), cz, True)
-        widths['class_charts'] = cx.shape[1]
+        class_refs = tuple(_inverse_roots(fit, y == index) for index in range(len(classes)))
+        cx = np.stack([_coordinates(fit, ref) for ref in class_refs], axis=1)
+        cz = np.stack([_coordinates(score, ref) for ref in class_refs], axis=1)
+        # Each chart norm is the weighted AIRM distance to that TRAIN class centre.
+        for name, train, test in (
+            ('class_charts', cx.reshape(len(x), -1), cz.reshape(len(z), -1)),
+            ('global_centroid_distances', np.column_stack((x, np.linalg.norm(cx, axis=2))),
+             np.column_stack((z, np.linalg.norm(cz, axis=2)))),
+        ):
+            variants[name] = _predict(_model(train, y, True), test, True)
+            widths[name] = train.shape[1]
 
     labels, weights, distances = _gate(_coordinates(fit), _coordinates(score), k=2, seed=seed)
     global_routes, local_routes, projections, counts = [], [], [], []
@@ -127,7 +135,7 @@ def compare_charts(fold, classes, *, seed=42):
             projections.append(z)
             continue
         global_routes.append(_predict(_model(x[mask], y[mask], bool(classes)), z, bool(classes)))
-        ref = _references(fit, mask)
+        ref = _inverse_roots(fit, mask)
         local_x, local_z = _coordinates(fit, ref)[mask], _coordinates(score, ref)
         local_routes.append(_predict(_model(local_x, y[mask], bool(classes)), local_z, bool(classes)))
         projections.append(local_z)
@@ -157,7 +165,7 @@ def main(argv=None):
         parser.error('Choose an existing TRAIN fold by its zero-based index')
     result = compare_charts(folds[args.fold], tuple(receipt['classes']))
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    write_record(args.output, dict(protocol='tre_local@2', dataset=panel.dataset, official_test_used=False,
+    write_record(args.output, dict(protocol='tre_local@3', dataset=panel.dataset, official_test_used=False,
                                    fold=args.fold, seed=42,
                                    development_sha256=args.receipt_sha256, seconds=perf_counter() - started, **result))
     return 0
