@@ -156,10 +156,20 @@ def test_comparison_cli_reports_identity_mismatch_and_keeps_existing_result(tmp_
     record = json.loads(written)
     assert record['dataset'] == 'Synthetic' and record['development_sha256'] == receipt_hash
     assert record['official_test_used'] is False
-    assert record['equivalent'] is not mismatch
-    assert [item['equivalent'] for item in record['repeats']] == [not mismatch] * 2
-    assert record['results']['shared']['keys'] == ([2, 3] if mismatch else [3, 2])
-    assert all(record['summary'][arm]['peak_python_bytes'] > 0 for arm in ('copied', 'shared'))
+    assert record['complete'] is not mismatch
+    expected = None if mismatch else True
+    assert record['equivalent'] is expected
+    assert [item['equivalent'] for item in record['repeats']] == [expected] * 2
+    assert record['results']['copied']['keys'] == [3, 2]
+    assert record['summary']['copied']['peak_python_bytes'] > 0
+    if mismatch:
+        assert all(pair['results']['shared']['status'] == 'failed' for pair in record['repeats'])
+        assert 'score object order' in record['results']['shared']['message']
+        assert record['summary']['shared']['failed_repeats'] == 2
+        assert record['summary']['shared']['peak_python_bytes'] is None
+    else:
+        assert record['results']['shared']['keys'] == [3, 2]
+        assert record['summary']['shared']['peak_python_bytes'] > 0
     with pytest.raises(FileExistsError):
         dag_comparison.main(args)
     assert output.read_bytes() == written and calls == [False, True, True, False, False, True]
