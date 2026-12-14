@@ -26,10 +26,18 @@ SEEDS = (42, 123)
 FREEZE_VERSION = 'tsc_ucr_winners@3'
 SINGLE_SEED_FREEZE = 'tsc_ucr_winners_single_seed@1'
 ARCHIVE_ALLOWLIST = 'tsc_ucr_seed42_archive_allowlist@1'
+_METRICS = ('accuracy', 'balanced_accuracy', 'f1_macro')
 
 
 def _is_digest(value):
     return isinstance(value, str) and re.fullmatch(r'[0-9a-f]{64}', value) is not None
+
+
+def checked_dataset_method(entry):
+    method = '1nn_euclidean' if entry['dataset'] in FALLBACK else 'evolution'
+    if entry['method'] != method:
+        raise ValueError('Fallback is allowed only for the four fixed datasets')
+    return method
 
 
 def _archive_receipts(record, expected, seal, runtime):
@@ -103,9 +111,7 @@ def freeze_plan(seal, read_search, runtime, *, archive_allowlist=None, allowlist
         if not re.fullmatch(r'[A-Za-z][A-Za-z0-9]*', name) or name in found:
             raise ValueError('Invalid or duplicate UCR dataset name')
         found.add(name)
-        expected_method = '1nn_euclidean' if name in FALLBACK else 'evolution'
-        if entry['method'] != expected_method:
-            raise ValueError('Fallback is allowed only for the four fixed datasets')
+        expected_method = checked_dataset_method(entry)
         if expected_method == '1nn_euclidean':
             decisions.append(dict(**entry, searches=[], choice=None))
         elif archived is None:
@@ -182,7 +188,7 @@ def score_locked(decision, train, metadata, read_test, *, evaluate=evaluate_tsc)
         row, = evaluation['folds']
         if row['keys'] != test.rows.tolist():
             raise ValueError('The prediction keys differ from the official test order')
-        metrics = {key: row[key] for key in ('accuracy', 'balanced_accuracy', 'f1_macro')}
+        metrics = {key: row[key] for key in _METRICS}
         training = row['training']
     return dict(dataset=train.dataset, status='scored', official_test_used=True, test_sha256=test_digest,
                 test_objects=len(test.rows), method=method, graph_id=None if graph is None else graph.key,
@@ -217,29 +223,54 @@ def compare_accuracy(receipts, reference):
     return comparison
 
 
+def _checked_score(row, decision, freeze_hash):
+    if isinstance(row, dict) and row.get('dataset') == decision['dataset'] and row.get('freeze_sha256') == freeze_hash:
+        choice, method = decision['choice'], checked_dataset_method(decision)
+        if method == 'evolution' and choice is None:
+            if (row.get('status') == 'not_evaluated' and row.get('official_test_used') is False
+                    and row.get('reason') == decision.get('reason', 'no_completed_search')
+                    and not {'metrics', 'test_sha256', 'seed', 'graph_id'} & row.keys()):
+                return row
+        elif (row.get('status') == 'scored' and row.get('official_test_used') is True
+              and row.get('method') == method and 'graph_id' in row and 'seed' in row
+              and row['graph_id'] == (None if choice is None else choice['graph_sha256'])
+              and row['seed'] == (None if choice is None else choice['seed'])
+              and (choice is None or type(row['seed']) is int)
+              and _is_digest(row.get('test_sha256')) and type(row.get('test_objects')) is int
+              and row['test_objects'] > 0):
+            metrics = row.get('metrics')
+            if (isinstance(metrics, dict) and set(metrics) == set(_METRICS)
+                    and all(type(value) in (int, float) and isfinite(value) and 0 <= value <= 1
+                            for value in metrics.values())):
+                return row
+    raise ValueError('An existing evaluation differs from the frozen winner')
+
+
 def score_archive(bundle, output, archive_path, record, expected, seal, runtime):
     payload = checked_freeze(record, expected, seal, runtime)
+    test_output = output / 'official_test'
+    results, pending = {}, []
+    for decision in payload['decisions']:
+        name = decision['dataset']
+        path = test_output / f'{name}.json'
+        if path.exists():
+            results[name] = _checked_score(read_record(path), decision, expected)
+        else:
+            pending.append((name, path, decision))
     if hash_archive(archive_path) != payload['archive_sha256']:
         raise ValueError('The archive differs from the sealed UCR release')
-    test_output = output / 'official_test'
-    test_output.mkdir(exist_ok=True)
-    results = []
-    with ZipFile(archive_path) as archive:
-        for decision in payload['decisions']:
-            name = decision['dataset']
-            path = test_output / f'{name}.json'
-            if path.exists():
-                row = read_record(path)
-                if row['dataset'] != name or row['freeze_sha256'] != expected:
-                    raise ValueError('An existing evaluation differs from the frozen winner')
-            else:
+    if pending:
+        test_output.mkdir(exist_ok=True)
+        with ZipFile(archive_path) as archive:
+            for name, path, decision in pending:
                 train, metadata = read_development(bundle / name / 'development', decision['development'])
                 row = score_locked(decision, train, metadata,
                                    lambda: load_test(archive, name, metadata['raw_length'], len(train.rows)))
                 row['freeze_sha256'] = expected
+                _checked_score(row, decision, expected)
                 write_record(path, row)
-            results.append(row)
-    return results
+                results[name] = row
+    return [results[decision['dataset']] for decision in payload['decisions']]
 
 
 def main(argv=None):

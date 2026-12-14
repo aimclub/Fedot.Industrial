@@ -13,7 +13,8 @@ from fedot_ind.core.optimizer.evaluation.dask_config import DaskEvaluationPlan, 
 from fedot_ind.core.optimizer.evaluation.dask_executor import DaskEvaluationSession
 from fedot_ind.core.optimizer.evaluation.dask_stages import AcceleratorBudget
 
-from .dag import SupervisedDag
+from .dag import shared_comparison_graph
+from .dag_mutations import add_feature_path
 from .data import read_development
 from .execution import _folds, write_record
 from .space import CWT_CNN, QUANTILE_LOGREG, RECURRENCE_CNN, Branch
@@ -21,20 +22,17 @@ from .staged import PilotAccelerator, execute_pilot_stages
 from .training import TrainingHyperparameters, training_policy
 from .tsc_riemann import RIEMANN_OPERATIONS, riemann_view
 from .tsc_runtime_v3 import TscJob, evaluate_tsc
-from .tsc_space_v3 import VERSION, TscGraph, TscSpace, feature_component, propose
+from .tsc_space_v3 import VERSION, TscGraph, TscSpace, feature_component
 
 
 def trials(space, seed):
-    tree = next((graph for graph in space.initial() if any(
-        isinstance(part, SupervisedDag) and len(part.nodes) == 6 for part in graph.components)), None)
-    if tree is None:
+    """Build the same controls for every seed; the seed still controls evaluation."""
+    if 'recurrence_rqa' not in space.transforms:
         raise ValueError('This short admission requires a panel long enough for recurrence')
-    edits = propose(space, (tree,), {tree.key}, seed=seed, count=24)
-    shared = next(item.graph for item in edits if item.family == 'share')
-    bypass = next(item.graph for item in edits if item.family == 'skip')
-    yield 'tree', tree
-    yield 'shared', shared
-    yield 'bypass', bypass
+    tree = shared_comparison_graph(shared=False)
+    yield 'tree', TscGraph.of((tree,))
+    yield 'shared', TscGraph.of((shared_comparison_graph(),))
+    yield 'bypass', TscGraph.of((add_feature_path(tree, 'a', bypass=True),))
     for operation in (name for name in space.transforms if name in RIEMANN_OPERATIONS):
         part = feature_component(operation, 'logreg')
         yield operation, TscGraph.of((part,))
