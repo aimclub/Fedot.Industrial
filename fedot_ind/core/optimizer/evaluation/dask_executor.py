@@ -489,17 +489,21 @@ def _run_loop(session, plan, payloads, evaluate, token, deadline, config, on_att
             return (ExecutionStatus.TIMED_OUT, 'EvaluationTimeout', 'Dask candidate deadline reached in finalization')
         return reason
 
-    def publish_success(result):
-        if on_success is not None and result.status is ExecutionStatus.SUCCEEDED:
-            on_success(result)
+    def complete_attempt(flight, result, *, retry=False):
+        work = flight.work
+        uid = work.task.candidate_id
+        if on_attempt is not None:
+            on_attempt(DaskAttempt(uid, work.attempt + 1, flight.worker, result.status))
+        if retry:
+            pending.appendleft(work.retry(monotonic()))
+        else:
+            if on_success is not None and result.status is ExecutionStatus.SUCCEEDED:
+                on_success(result)
+            results[uid] = result
 
     def record_finalization(uid, result):
         item = finalizing.pop(uid)
-        flight = item.flight
-        publish_success(result)
-        results[uid] = result
-        if on_attempt is not None:
-            on_attempt(DaskAttempt(uid, flight.work.attempt + 1, flight.worker, result.status))
+        complete_attempt(item.flight, result)
 
     def poll_finalizer():
         ready = finalizer.take_ready()
@@ -628,13 +632,7 @@ def _run_loop(session, plan, payloads, evaluate, token, deadline, config, on_att
                 elif result.status is ExecutionStatus.SUCCEEDED and finalizer is not None:
                     finalizing[uid] = _Finalization(flight, result)
                 else:
-                    publish_success(result)
-                    if on_attempt is not None:
-                        on_attempt(DaskAttempt(uid, work.attempt + 1, flight.worker, result.status))
-                    if retry:
-                        pending.appendleft(work.retry(monotonic()))
-                    else:
-                        results[uid] = result
+                    complete_attempt(flight, result, retry=retry)
             busy = [flight.worker for flight in active.values()] + list(interruptions.pending)
             workers = session.available_workers(busy)
             if pending and not workers and not active:
