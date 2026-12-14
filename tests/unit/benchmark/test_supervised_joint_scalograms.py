@@ -64,7 +64,7 @@ def _seal(bundle, panel, folds, *, protocol=TSC_VERSION, official=False, checksu
                                                    development=panel.rows.tolist(), inner=folds))
     expected = digest(canonical_bytes(receipt))
     write_record(bundle / 'seal.json', dict(protocol=protocol, official_test_used=official,
-                                           datasets=[dict(dataset=panel.dataset, development=checksum or expected)]))
+                                            datasets=[dict(dataset=panel.dataset, development=checksum or expected)]))
     return expected
 
 
