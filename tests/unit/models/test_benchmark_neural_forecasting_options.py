@@ -60,13 +60,17 @@ def test_neural_adapter_preserves_runtime_defaults_and_reserves_benchmark_fields
     assert heads == [NeuralForecastHeadSpec('patch_tst_model', SERIES.forecast_horizon)]
 
 
-def test_neural_post_fit_rebuild_keeps_base_options_and_applies_overrides(heads, monkeypatch):
-    base = dict(device='cpu', scheduler_patience=3, early_stopping_min_delta=0.002, patch_len=8)
-    tuning_base = dict(base, progress_policy={}, output_attention=False)
-    spec = ModelSpec('patch_tst_model', 'baseline', params=dict(
-        tuning_base, stage_tuning_runtime={'metric_name': 'mae'},
+@pytest.mark.parametrize(('name', 'options', 'best'), [
+    ('patch_tst_model', {'patch_len': 8, 'output_attention': False}, {'scheduler_patience': 5, 'patch_len': 4}),
+    ('tcn_model', {'split_data': True, 'num_filters': 4}, {'num_filters': 8}),
+    ('tcn_model', {'split_data': False}, {'num_filters': 8}),
+    ('tcn_model', {}, {'num_filters': 8}),
+])
+def test_neural_post_fit_rebuild_keeps_base_options_and_applies_overrides(heads, monkeypatch, name, options, best):
+    base = dict(options, device='cpu', scheduler_patience=3, early_stopping_min_delta=0.002)
+    spec = ModelSpec(name, 'baseline', params=dict(
+        base, progress_policy={}, stage_tuning_runtime={'metric_name': 'mae'}, legacy_unknown=True,
     ))
-    best = {'scheduler_patience': 5, 'patch_len': 4}
     report = Mock(metadata={})
     report.to_dict.return_value = {'sequential_result': {'best_parameters': best}}
     tune = Mock(return_value=report)
@@ -85,7 +89,7 @@ def test_neural_post_fit_rebuild_keeps_base_options_and_applies_overrides(heads,
     )
 
     assert 'stage_tuning_comparison' in result, result
-    assert heads == [NeuralForecastHeadSpec('patch_tst_model', 1, options) for options in (base, base | best)]
+    assert heads == [NeuralForecastHeadSpec(name, SERIES.forecast_horizon, params) for params in (base, base | best)]
     # One inline and one post-fit tuning call; the rebuilt adapter must not start another.
-    assert [call.kwargs['base_params'] for call in tune.call_args_list] == [base, tuning_base]
-    assert spec.params['scheduler_patience'] == 3
+    assert [call.kwargs['base_params'] for call in tune.call_args_list] == [base, base]
+    assert all(spec.params[key] == value for key, value in base.items())

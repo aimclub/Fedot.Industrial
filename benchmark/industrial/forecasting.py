@@ -1586,6 +1586,8 @@ class NeuralForecastingHeadModel(ForecastingModelAdapter):
     optional: bool = False
     _: KW_ONLY
     device: str | None = None
+    split_data: bool | None = None
+    output_attention: bool | None = None
     scheduler_patience: int | None = None
     scheduler_factor: float | None = None
     scheduler_min_lr: float | None = None
@@ -2022,15 +2024,16 @@ class ForecastingPostFitTuningCoordinator:
             }
 
         try:
+            if isinstance(model, NeuralForecastingHeadModel):
+                base_params = _neural_head_params(model_spec.params)
+            else:
+                base_params = dict(model_spec.params)
+                base_params.pop('stage_tuning_runtime', None)
             report = run_forecasting_stage_tuning_on_series(
                 model_spec.adapter_name,
                 time_series=np.asarray(series_record.train_values, dtype=float),
                 forecast_horizon=series_record.forecast_horizon,
-                base_params={
-                    key: value
-                    for key, value in dict(model_spec.params).items()
-                    if key != 'stage_tuning_runtime'
-                },
+                base_params=base_params,
                 stage_updates=runtime_config.get('stage_updates'),
                 metric_name=str(runtime_config['metric_name']),
                 split_spec=runtime_config.get('split_spec'),
