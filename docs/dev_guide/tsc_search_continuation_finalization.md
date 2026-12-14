@@ -110,7 +110,7 @@
 Первую команду выполняют **из исходной чистой копии** `12ee56d8`, с её `PYTHONPATH`. Скрипт берут из новой ветки по абсолютному пути: он импортирует реализацию поиска именно из исходной копии. Снимок записывается вне каталога исходного поиска. Он содержит только результаты `TRAIN`, но может быть крупным, поэтому в Git его не добавляют.
 
 ```console
-python <новая-копия>/benchmark/industrial/experiments/supervised_pilot/tsc_continuation.py export --source <dataset/42> --snapshot <prefix.json>
+python <новая-копия>/benchmark/industrial/experiments/supervised_pilot/tsc_continuation.py export --source <dataset/42> --snapshot <prefix.json> --legacy-pywavelets <версия-из-журнала>
 ```
 
 Следующие команды выполняют **из новой чистой копии**. Первая печатает JSON с планом и отпечатком; вторая требует именно этот отпечаток и новый каталог результата. Если процесс остановится, повторяют ту же команду с теми же параметрами и тем же каталогом.
@@ -128,6 +128,13 @@ python <новая-копия>/benchmark/industrial/experiments/supervised_pilot
 нельзя совмещать с переходом на другой режим Dask в рамках того же журнала.
 Отпечаток окружения, SHA-256 исходного TRAIN и проверка кандидатов
 первых поколений сохраняются.
+Ранее сохранённый отпечаток не включал PyWavelets. Новый снимок требует
+версию PyWavelets из исходной записи окружения; нельзя подставлять текущую
+версию вместо отсутствующей исторической. Новый исполнитель сравнивает
+эти сведения при импорте и включает пакет в отпечаток новых запусков.
+После успешного продолжения рядом с итоговой квитанцией появляется
+`continuation-result.json`. Парное сравнение требует этот файл и проверяет,
+что в первых 31 популяции все оценки взяты из исходной истории.
 
 ```console
 python -m benchmark.industrial.experiments.supervised_pilot.tsc_continuation plan --snapshot <prefix.json> --snapshot-sha256 <prefix-sha> --development <sealed-train/dataset/development> --development-sha256 <development-sha> --extra-generations 10

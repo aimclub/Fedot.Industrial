@@ -83,6 +83,8 @@ def freeze_graph(graph, recipe, kind):
 class TrialStore:
     """Persist only metrics. Trial identity includes graph, recipe, TRAIN and runtime."""
 
+    _RETRYABLE = frozenset(('TimeoutError', 'MemoryError', 'CudaOutOfMemory'))
+
     def __init__(self, output, scope):
         self.directory = Path(output)
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -93,11 +95,14 @@ class TrialStore:
         request = dict(scope=self.scope, graph=graph.key, recipe=recipe.key)
         identity = _key(request)
         path = self.directory / f'{identity}.json'
-        if path.exists():
+        row = self.readouts.get(identity)
+        if row is None and path.exists():
             row = read_record(path)
             if row['request'] != request:
                 raise ValueError('A saved trial does not match the requested configuration')
-        else:
+            if row['status'] != 'succeeded' and row.get('reason') in self._RETRYABLE:
+                row = None
+        if row is None:
             row = dict(request=request, **measure(graph, recipe))
             write_record(path, row)
         self.readouts[identity] = row
@@ -111,6 +116,7 @@ def _masked_cuda_peak(device):
         return lambda: None
     import torch
 
+    torch.cuda.init()
     torch.cuda.reset_peak_memory_stats(device)
     return lambda: torch.cuda.max_memory_reserved(device) / 1024**2
 

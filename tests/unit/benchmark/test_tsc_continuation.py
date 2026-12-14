@@ -38,8 +38,13 @@ def execute(output, *, budget, runtime=OLD, fail_call=None):
     return run_search(SPACE, output, journal, seed=42, binding=BINDING, batch=batch, budget=budget), log
 
 
+def export(source, *, runtime=OLD, commit=continuation.LEGACY_COMMIT):
+    return continuation.export_prefix(source, runtime=runtime, commit=commit,
+                                      legacy_pywavelets=continuation._wavelet_runtime()['version'])
+
+
 def source_plan(source, count):
-    snapshot = continuation.export_prefix(source, runtime=OLD, commit=continuation.LEGACY_COMMIT)
+    snapshot = export(source)
     return continuation.plan_continuation(snapshot, snapshot['sha256'], count, NEW, legacy_runtime=OLD,
                                           development_sha256=BINDING['development_sha256'],
                                           train_sha256=BINDING['train_sha256'])
@@ -64,6 +69,10 @@ def test_extension_is_the_same_as_a_fresh_40_generation_search(tmp_path):
     assert calls == reference_calls[250:]
     assert result['status'] == reference['status'] == 'complete'
     assert result['winner'] == reference['winner']
+    proof = continuation.continuation_result(plan['payload'], plan['sha256'], result)['payload']
+    assert proof['plan_sha256'] == plan['sha256'] and proof['reused_evaluations'] == 250
+    with pytest.raises(ValueError, match='did not restore'):
+        continuation.continuation_result(plan['payload'], plan['sha256'], dict(reference, runtime_sha256=NEW))
     for generation in range(41):
         name = f'generation-{generation:02d}.json'
         assert contents_for(target / name) == contents_for(control / name)
@@ -95,10 +104,13 @@ def test_invalid_transition_or_tampered_prefix_is_rejected(tmp_path):
     source = tmp_path / 'old'
     execute(source, budget=1)
     with pytest.raises(ValueError, match='pinned legacy'):
-        continuation.export_prefix(source, runtime=OLD, commit='wrong')
+        export(source, commit='wrong')
     with pytest.raises(ValueError, match='checkpoint binding'):
-        continuation.export_prefix(source, runtime=NEW, commit=continuation.LEGACY_COMMIT)
-    snapshot = continuation.export_prefix(source, runtime=OLD, commit=continuation.LEGACY_COMMIT)
+        export(source, runtime=NEW)
+    with pytest.raises(ValueError, match='Installed PyWavelets'):
+        continuation.export_prefix(source, runtime=OLD, commit=continuation.LEGACY_COMMIT,
+                                   legacy_pywavelets='0.0')
+    snapshot = export(source)
     with pytest.raises(ValueError, match='not the saved search input'):
         continuation.plan_continuation(snapshot, snapshot['sha256'], 1, NEW, legacy_runtime=OLD,
                                        development_sha256=BINDING['development_sha256'], train_sha256='wrong')
@@ -107,6 +119,11 @@ def test_invalid_transition_or_tampered_prefix_is_rejected(tmp_path):
                                        development_sha256=BINDING['development_sha256'],
                                        train_sha256=BINDING['train_sha256'])
     corrupted = deepcopy(snapshot['payload'])
+    with pytest.raises(ValueError, match='PyWavelets provenance'):
+        changed = continuation.seal_record(dict(corrupted, pywavelets={'version': '0.0'}))
+        continuation.plan_continuation(changed, changed['sha256'], 1, NEW, legacy_runtime=OLD,
+                                       development_sha256=BINDING['development_sha256'],
+                                       train_sha256=BINDING['train_sha256'])
     corrupted['generations'][1][0]['parent'] = 'wrong'
     resealed = continuation.seal_record(corrupted)
     with pytest.raises(ValueError, match='graph or parent'):
