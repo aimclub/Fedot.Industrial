@@ -150,7 +150,11 @@ def compare(left, right):
         diffs = [np.max(np.abs(np.asarray(x['predictions']) - np.asarray(y['predictions']))) for x, y in pairs]
         deltas.append(dict(candidate_id=a['candidate_id'], max_absolute_prediction_delta=float(max(diffs)),
                            loss_delta=b['value']['loss'] - a['value']['loss']))
-    return {**parity, 'deltas': deltas}
+    losses_match = len(deltas) == len(left['candidates']) and all(
+        np.isclose(a['value']['loss'], b['value']['loss'], atol=1e-6, rtol=1e-5)
+        for a, b in zip(left['candidates'], right['candidates'], strict=True))
+    return {**parity, 'equivalent': parity['equivalent'] and losses_match, 'losses_match': losses_match,
+            'deltas': deltas}
 
 
 def main(argv=None):

@@ -5,10 +5,12 @@ from math import isfinite
 from statistics import mean
 
 from .dag import OPERATIONS, SupervisedDag
-from .space import Branch, LEARNED_FUSIONS
+from .space import Branch, CWT_CNN, LEARNED_FUSIONS
+from .tsc_riemann import RIEMANN_OPERATIONS
 from .tsc_space_v3 import TscGraph
 
 _UNARY_IDENTITY = frozenset(('feature_join', 'pilot_probability_mean'))
+_FITTED_DAG_OPERATIONS = frozenset(('logreg', 'pilot_rf', 'feature_scale', *RIEMANN_OPERATIONS))
 
 
 @dataclass(frozen=True)
@@ -30,7 +32,7 @@ def complexity(graph):
             size = len(part.operations)
             sizes.append(size)
             edges.append(size - 1)
-            fitted.append(1)
+            fitted.append(2 if part.operations == CWT_CNN else 1)
             depths.append(size)
         else:
             order = part.topological()
@@ -39,7 +41,7 @@ def complexity(graph):
                 level[node.key] = 1 + max((level[parent] for parent in node.parents), default=0)
             sizes.append(len(order))
             edges.append(sum(len(node.parents) for node in order))
-            fitted.append(sum(node.operation in ('logreg', 'pilot_rf') for node in order))
+            fitted.append(sum(node.operation in _FITTED_DAG_OPERATIONS for node in order))
             depths.append(level[part.root])
     fusion = len(sizes) > 1
     return Complexity(sum(sizes) + fusion, sum(fitted) + (fusion and graph.fusion in LEARNED_FUSIONS),

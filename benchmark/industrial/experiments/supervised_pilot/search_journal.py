@@ -27,8 +27,11 @@ def runtime_revision(*, source_commit=None):
     if source_commit is not None and git('rev-parse', '--verify', '--end-of-options',
                                          source_commit + '^{commit}') != source_commit:
         raise ValueError('Cannot attest the specified historical runtime commit')
+    packages = ('fedot', 'thegolem', 'distributed', 'numpy', 'scipy', 'scikit-learn', 'torch', 'filelock')
+    if source_commit is None:
+        packages = (*packages, 'PyWavelets')
     dependencies = {}
-    for package in ('fedot', 'thegolem', 'distributed', 'numpy', 'scipy', 'scikit-learn', 'torch', 'filelock'):
+    for package in packages:
         metadata = distribution(package)
         dependencies[package] = (metadata.version, metadata.read_text('direct_url.json'))
     return digest(canonical_bytes(dict(

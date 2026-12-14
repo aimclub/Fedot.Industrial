@@ -2,6 +2,7 @@
 
 import argparse
 from dataclasses import asdict, dataclass
+from importlib.metadata import distribution
 from math import isfinite
 from pathlib import Path
 import re
@@ -19,8 +20,9 @@ from benchmark.industrial.protocols.json_io import parse_protocol_json
 from fedot_ind.core.optimizer.evaluation.contracts import ExecutionStatus
 
 LEGACY_COMMIT = '12ee56d8abfdcbba48814132fcd2250cbf8b0f3a'
-SNAPSHOT = 'tsc_v3_completed_prefix@1'
+SNAPSHOT = 'tsc_v3_completed_prefix@2'
 PLAN = 'tsc_v3_continue@1'
+COMPLETION = 'tsc_v3_continuation_result@1'
 PROFILE_KEYS = ('dataset', 'development_sha256', 'train_sha256', 'classes', 'recipes', 'accelerator', 'seed',
                 'graph_version', 'space', 'generations', 'population', 'elites')
 ASSESSMENT_KEYS = ('candidate_id', 'status', 'duration_seconds', 'value', 'error')
@@ -151,10 +153,18 @@ def verified_prefix(receipt, generations, history_members):
     return Prefix(profile, tuple(checked), tuple(map(tuple, history_members)))
 
 
-def export_prefix(source, *, runtime, commit):
+def _wavelet_runtime():
+    info = distribution('PyWavelets')
+    return dict(version=info.version, direct_url=info.read_text('direct_url.json'))
+
+
+def export_prefix(source, *, runtime, commit, legacy_pywavelets):
     """Read only the completed legacy run. A bare OptHistory is not an export."""
     if commit != LEGACY_COMMIT:
         raise ValueError('Export must run with the pinned legacy Python implementation')
+    waves = _wavelet_runtime()
+    if not legacy_pywavelets or waves['version'] != legacy_pywavelets:
+        raise ValueError('Installed PyWavelets differs from the version recorded for the legacy search')
     receipt = read_record(source / 'search.json')
     profile = _profile(receipt)
     checkpoint = source / 'checkpoint'
@@ -177,7 +187,8 @@ def export_prefix(source, *, runtime, commit):
             path = folder / (candidate['candidate_id'] + '.json')
             if not _same(read_record(path), candidate):
                 raise ValueError(f'Legacy checkpoint differs: {candidate["candidate_id"]}')
-    return seal_record(dict(version=SNAPSHOT, commit=commit, receipt=receipt, generations=rows, members=members,
+    return seal_record(dict(version=SNAPSHOT, commit=commit, pywavelets=waves, receipt=receipt,
+                            generations=rows, members=members,
                             history_sha256=_sha(history)))
 
 
@@ -189,6 +200,8 @@ def plan_continuation(snapshot, expected, extra_generations, runtime, *, legacy_
         raise ValueError('Unsupported continuation transition or generation budget')
     if source['receipt']['runtime_sha256'] != legacy_runtime:
         raise ValueError('The current host, Python or dependency environment differs from the legacy search')
+    if source.get('pywavelets') != _wavelet_runtime():
+        raise ValueError('PyWavelets provenance is missing or differs from the legacy export')
     prefix = verified_prefix(source['receipt'], source['generations'], source['members'])
     profile = prefix.profile
     if (profile['development_sha256'], profile['train_sha256']) != (development_sha256, train_sha256):
@@ -201,6 +214,21 @@ def plan_continuation(snapshot, expected, extra_generations, runtime, *, legacy_
                             through_generation=boundary + extra_generations, reused=prefix.evaluations,
                             new_evaluations=extra_generations * (POPULATION - ELITES), dataset=profile['dataset']))
     return prefix, plan
+
+
+def continuation_result(plan, plan_sha256, receipt):
+    reused_steps = receipt['steps'][:plan['from_generation'] + 1]
+    if (receipt['status'] != 'complete' or receipt['dataset'] != plan['dataset']
+            or receipt['runtime_sha256'] != plan['runtime']
+            or receipt['generations'] != plan['through_generation'] or receipt['official_test_used'] is not False
+            or len(receipt['steps']) != plan['through_generation'] + 1
+            or len(reused_steps) != plan['from_generation'] + 1
+            or any(step['index'] != index or step['status'] != 'complete'
+                   or step.get('reused') != step['candidates'] for index, step in enumerate(reused_steps))
+            or sum(step['reused'] for step in reused_steps) != plan['reused']):
+        raise ValueError('The completed search did not restore the authorized prefix')
+    return seal_record(dict(version=COMPLETION, plan_sha256=plan_sha256, prefix_sha256=plan['prefix_sha256'],
+                            receipt_sha256=_sha(receipt), reused_evaluations=plan['reused']))
 
 
 def _write_or_check(path, value):
@@ -261,6 +289,8 @@ def main(argv=None):
     export = commands.add_parser('export')
     export.add_argument('--source', required=True, type=Path)
     export.add_argument('--snapshot', required=True, type=Path)
+    export.add_argument('--legacy-pywavelets', required=True,
+                        help='PyWavelets version from the original search environment record')
     for name in ('plan', 'run'):
         command = commands.add_parser(name)
         command.add_argument('--snapshot', required=True, type=Path)
@@ -276,7 +306,8 @@ def main(argv=None):
     if args.action == 'export':
         if args.snapshot.resolve().is_relative_to(args.source.resolve()):
             parser.error('Write the snapshot outside the original search directory')
-        snapshot = export_prefix(args.source, runtime=runtime, commit=_git('rev-parse', 'HEAD'))
+        snapshot = export_prefix(args.source, runtime=runtime, commit=_git('rev-parse', 'HEAD'),
+                                 legacy_pywavelets=args.legacy_pywavelets)
         _write_or_check(args.snapshot, snapshot)
         print(snapshot['sha256'])
         return
@@ -298,7 +329,11 @@ def main(argv=None):
     # The archived binding uses candidate execution; a different evaluator needs a separate transition.
     receipt = run_on_development(args.development, args.development_sha256, args.output, config,
                                  prefix.profile['seed'], request['through_generation'], dask_mode=TscDaskMode.CANDIDATE)
-    return 0 if receipt['status'] == 'complete' else 1
+    if receipt['status'] != 'complete':
+        return 1
+    result = continuation_result(request, args.plan_sha256, receipt)
+    _write_or_check(args.output / 'continuation-result.json', result)
+    return 0
 
 
 if __name__ == '__main__':

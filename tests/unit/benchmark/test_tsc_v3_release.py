@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 from benchmark.industrial.experiments.supervised_pilot.data import Panel, _write_role, canonical_bytes, digest
+from benchmark.industrial.experiments.supervised_pilot.execution import write_record
 from benchmark.industrial.experiments.supervised_pilot.search_journal import SearchJournal
 from benchmark.industrial.experiments.supervised_pilot.tsc_v3_campaign import campaign_plan
 from benchmark.industrial.experiments.supervised_pilot.tsc_space_v3 import (
@@ -229,3 +230,11 @@ def test_verified_archive_score_is_reused_without_reading_test_member_again(tmp_
 
     monkeypatch.setattr('benchmark.industrial.experiments.supervised_pilot.tsc_v3_official.load_test', unexpected)
     assert score_archive(bundle, tmp_path, path, lock, lock['sha256'], seal, REVISION) == [result]
+    monkeypatch.setattr('benchmark.industrial.experiments.supervised_pilot.tsc_v3_official.hash_archive', unexpected)
+    for changed in (
+        dict(seed=123), dict(graph_id='0' * 64), dict(method='1nn_euclidean'),
+        dict(official_test_used=False), dict(metrics={'accuracy': 1.}),
+    ):
+        write_record(tmp_path / 'official_test' / 'ECG200.json', {**result, **changed})
+        with pytest.raises(ValueError, match='frozen winner'):
+            score_archive(bundle, tmp_path, path, lock, lock['sha256'], seal, REVISION)

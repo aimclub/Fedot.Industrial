@@ -50,6 +50,14 @@ def test_default_space_includes_mixed_graphs_and_excludes_minirocket():
             operations=MINIROCKET_LOGREG, parameter=0)], fusion='mean'))
 
 
+def test_admission_graphs_do_not_depend_on_the_mutation_sample():
+    space = TscSpace(1, 24)
+    baselines = {label: graph.key for label, graph in trials(space, 42)}
+    assert {'tree', 'shared', 'bypass'} <= baselines.keys()
+    assert len({baselines[label] for label in ('tree', 'shared', 'bypass')}) == 3
+    assert {label: graph.key for label, graph in trials(space, 9)} == baselines
+
+
 def test_space_can_propose_30_generations_without_repeating_evaluations():
     space = TscSpace(1, 24)
     current = space.initial()

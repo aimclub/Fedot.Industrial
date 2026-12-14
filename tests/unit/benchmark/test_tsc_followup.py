@@ -10,7 +10,9 @@ from benchmark.industrial.experiments.supervised_pilot.data import Panel, _write
 from benchmark.industrial.experiments.supervised_pilot.execution import read_record, write_record
 from benchmark.industrial.experiments.supervised_pilot.runtime import ValidationFold
 from benchmark.industrial.experiments.supervised_pilot.space import Branch, QUANTILE_LOGREG, RQA_LOGREG
-from benchmark.industrial.experiments.supervised_pilot.tsc_followup_trials import PredictionTimer, TrialPolicy
+from benchmark.industrial.experiments.supervised_pilot.tsc_followup_trials import (
+    PredictionTimer, TrialPolicy, _masked_cuda_peak,
+)
 from benchmark.industrial.experiments.supervised_pilot.tsc_pruning import PruningPolicy
 from benchmark.industrial.experiments.supervised_pilot.tsc_runtime_v3 import TscJob, evaluate_tsc
 from benchmark.industrial.experiments.supervised_pilot.tsc_space_v3 import VERSION, TscGraph
@@ -138,6 +140,78 @@ def test_technical_cohort_cannot_be_frozen_and_exclusions_are_enforced(protocol,
     manifest['mode'], manifest['excluded_test_datasets'] = 'confirmatory', ['Fixture']
     with pytest.raises(ValueError, match='known TEST'):
         followup.build_plan(manifest, tmp_path, seal, 'f' * 64)
+
+
+def test_trial_retry_preserves_success_and_retries_only_transient_failure(protocol, tmp_path):
+    manifest, seal, bundle, output, _ = protocol
+    plan = followup.build_plan(manifest, tmp_path, seal, 'f' * 64)
+    calls = []
+
+    def measure(job, seed, policy):
+        calls.append(job.recipe.key)
+        if len(calls) == 1:
+            raise TimeoutError('transient')
+        return _measure(job, seed, policy)
+
+    def run():
+        return followup.run_train(plan['payload'], plan['sha256'], bundle, output, measure=measure)[0]
+
+    assert run()['status'] == 'incomplete'
+    assert run()['status'] == 'complete'
+    assert calls.count(calls[0]) == 2
+    before = len(calls)
+    assert run()['status'] == 'complete' and len(calls) == before
+
+
+def test_followup_rejects_relabelled_fallback(protocol, tmp_path):
+    manifest, seal, _, _, _ = protocol
+    manifest['cases'][0]['dataset'] = seal['datasets'][0]['dataset'] = 'Fungi'
+    with pytest.raises(ValueError, match='four fixed datasets'):
+        followup.build_plan(manifest, tmp_path, seal, 'f' * 64)
+
+
+def test_followup_requires_proof_for_the_exact_extended_receipt(protocol, tmp_path):
+    manifest, seal, *_ = protocol
+    requested = manifest['cases'][0]
+    original = dict(read_record(tmp_path / 'search.json'), space={}, population=10, elites=2)
+    write_record(tmp_path / 'search.json', original)
+    requested['search_sha256'] = followup._key(original)
+    folder = tmp_path / 'extension'
+    folder.mkdir()
+    link = followup.seal_record(dict(
+        version=followup.CONTINUATION_PLAN, dataset='Fixture', from_generation=30, through_generation=40,
+        prefix_sha256='0' * 64, source_receipt_sha256=requested['search_sha256'],
+        source_runtime=original['runtime_sha256'], runtime='f' * 64, reused=250, new_evaluations=80))
+    write_record(folder / 'continuation.json', link)
+    steps = [dict(index=i, carried=2 if i else 0, candidates=8 if i else 10,
+                  evaluated=8 if i else 10, reused=(8 if i else 10) if i <= 30 else 0,
+                  status='complete') for i in range(41)]
+    extended = dict(original, generations=40, runtime_sha256='f' * 64, steps=steps)
+    write_record(folder / 'search.json', extended)
+    requested.update(continued='extension/search.json', continued_sha256=followup._key(extended),
+                     continuation='extension/continuation.json', continuation_sha256=link['sha256'])
+    with pytest.raises(ValueError, match='no matching continuation proof'):
+        followup.build_plan(manifest, tmp_path, seal, 'f' * 64)
+    proof = followup.continuation_result(link['payload'], link['sha256'], extended)
+    write_record(folder / 'continuation-result.json', proof)
+    assert 'continued' in followup.build_plan(manifest, tmp_path, seal, 'f' * 64)['payload']['cases'][0]
+    extended['steps'][0]['reused'] = 0
+    write_record(folder / 'search.json', extended)
+    requested['continued_sha256'] = followup._key(extended)
+    with pytest.raises(ValueError, match='did not restore'):
+        followup.build_plan(manifest, tmp_path, seal, 'f' * 64)
+
+
+def test_peak_memory_initializes_the_cuda_allocator_before_reset(monkeypatch):
+    import torch
+
+    events = []
+    monkeypatch.setattr(torch.cuda, 'init', lambda: events.append('init'))
+    monkeypatch.setattr(torch.cuda, 'reset_peak_memory_stats', lambda device: events.append(('reset', device)))
+    monkeypatch.setattr(torch.cuda, 'max_memory_reserved', lambda device: 1024**2)
+    assert _masked_cuda_peak('cpu')() is None and not events
+    assert _masked_cuda_peak('cuda:1')() == 1
+    assert events == ['init', ('reset', 'cuda:1')]
 
 
 def test_prediction_timer_warms_up_and_synchronizes_at_measurement_boundaries():

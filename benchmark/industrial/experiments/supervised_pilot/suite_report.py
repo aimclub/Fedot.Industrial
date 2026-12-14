@@ -14,6 +14,7 @@ from fedot_ind.tools.graph_visualization import render_fedot_graph
 from .execution import read_record
 from .space import parse_graph
 from .suite_data import DATASETS, TSER
+from .suite_official import check_score_receipt
 from .suite_search import ARMS, SEEDS
 from .suite_structure import MODES
 
@@ -315,15 +316,17 @@ def render(root, report, reference, tser_reference=None, test_sources=None, aeon
     freeze = _read(root / 'frozen-candidates.json')
     if freeze and digest(canonical_bytes(freeze['payload'])) != freeze['sha256']:
         raise ValueError('The report freeze fingerprint does not match')
-    for row in official:
-        if not freeze or row['record']['freeze_sha256'] != freeze['sha256']:
-            raise ValueError('Official result is not bound to the report freeze')
     test_assets = {}
     if test_sources is not None:
         sources = read_record(test_sources)
         if not freeze or sources['freeze_sha256'] != freeze['sha256']:
             raise ValueError('Report TEST source differs from the frozen cohort')
         test_assets = sources['assets']
+    frozen_cases = {case['dataset']: case for case in freeze.get('payload', {}).get('cases', ())}
+    for row in official:
+        name, model = row['dataset'], row['model']
+        spec = next((item for item in frozen_cases.get(name, {}).get('models', ()) if item['model'] == model), None)
+        check_score_receipt(row['record'], spec, freeze.get('sha256'), test_assets.get(name, {}).get('sha256'))
     report.mkdir(parents=True, exist_ok=True)
     _csv(report / 'paired-train.csv', paired)
     _csv(report / 'structures-train.csv', structures)
@@ -334,7 +337,10 @@ def render(root, report, reference, tser_reference=None, test_sources=None, aeon
     verified = _read(aeon_verification) if aeon_verification is not None else {}
     if verified and (not freeze or verified['freeze_sha256'] != freeze['sha256']):
         raise ValueError('TSER reference verification differs from the frozen cohort')
-    comparable_tser = {r['dataset'] for r in verified.get('rows', []) if r['compatible']}
+    comparable_tser = {row['dataset'] for row in verified.get('rows', []) if row['compatible']
+                       and row.get('train_sha256') == frozen_cases.get(row['dataset'], {}).get('train_asset_sha256')
+                       and row.get('test_sha256') == test_assets.get(row['dataset'], {}).get('sha256')
+                       and row.get('train_sha256') and row.get('test_sha256')}
     for data in DATASETS:
         pairs = _match(paired, data)
         current = [r for r in official if r['dataset'] == data and r['status'] == 'succeeded']

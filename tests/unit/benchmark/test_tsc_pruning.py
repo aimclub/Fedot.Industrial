@@ -1,11 +1,11 @@
 import numpy as np
 
 from benchmark.industrial.experiments.supervised_pilot.dag import DagNode, SupervisedDag
-from benchmark.industrial.experiments.supervised_pilot.space import Branch, QUANTILE_LOGREG
+from benchmark.industrial.experiments.supervised_pilot.space import Branch, CWT_CNN, QUANTILE_LOGREG
 from benchmark.industrial.experiments.supervised_pilot.tsc_pruning import (
     EvaluationFailure, Measurement, PruningPolicy, complexity, prune_graph, pruning_candidates,
 )
-from benchmark.industrial.experiments.supervised_pilot.tsc_space_v3 import TscGraph, parse_tsc_graph
+from benchmark.industrial.experiments.supervised_pilot.tsc_space_v3 import TscGraph, feature_component, parse_tsc_graph
 
 
 def graph_with_bypass():
@@ -22,6 +22,7 @@ def graph_with_bypass():
 
 def test_simplifying_bypass_preserves_a_shared_producer():
     source = graph_with_bypass()
+    assert complexity(source).fitted_nodes == 3
     options = pruning_candidates(source, 12)
     assert len({c.graph.key for c in options}) == len(options)
     result = next(c.graph for c in options if c.edit == 'component:0:drop_edge:join:0')
@@ -33,6 +34,14 @@ def test_simplifying_bypass_preserves_a_shared_producer():
     assert complexity(result).strictly_lighter(complexity(source))
     assert parse_tsc_graph(result.record()).key == result.key
     assert any(node.operation == 'feature_join' for node in source.components[0].nodes)
+
+
+def test_complexity_counts_fitted_feature_transforms_not_only_heads():
+    rqa = TscGraph.of((feature_component('recurrence_rqa', 'logreg'),))
+    riemann = TscGraph.of((feature_component('riemann_torch_tangent_mdm', 'logreg'),))
+    cwt = TscGraph.of((Branch(CWT_CNN),))
+    assert complexity(rqa).fitted_nodes == 1
+    assert complexity(riemann).fitted_nodes == complexity(cwt).fitted_nodes == 2
 
 
 def test_shared_branch_predictions_preserve_keys_after_pruning():

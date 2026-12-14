@@ -12,12 +12,12 @@ from .data import canonical_bytes, digest, read_development
 from .execution import read_record, write_record
 from .search_journal import runtime_revision
 from .tsc_continuation import PLAN as CONTINUATION_PLAN
-from .tsc_continuation import checked_payload, seal_record, _write_or_check
+from .tsc_continuation import checked_payload, continuation_result, seal_record, _write_or_check
 from .tsc_followup_trials import TrialPolicy, TrialStore, finalize_case
 from .tsc_runtime_v3 import evaluate_tsc
 from .tsc_space_v3 import VERSION as GRAPH_VERSION, parse_tsc_graph
 from .tsc_tuning import GRID_VERSION, parse_tsc_recipe
-from .tsc_v3_official import _matches_budget, compare_accuracy, score_locked
+from .tsc_v3_official import _matches_budget, checked_dataset_method, compare_accuracy, score_locked
 from .tsc_v3_ucr import PREPROCESSING, VARIABLE_LENGTH, hash_archive, load_test
 
 MANIFEST = 'tsc_followup_manifest@1'
@@ -54,7 +54,7 @@ def _case(row, entries, paths):
     if type(row) is not dict or set(row) not in (base_keys, base_keys | extended_keys):
         raise ValueError('An original search is required; continuation requires both linked records')
     entry = entries[row['dataset']]
-    if entry['method'] != 'evolution':
+    if checked_dataset_method(entry) != 'evolution':
         raise ValueError('Fixed non-evolutionary baselines do not belong in this comparison')
     original = _read_receipt(paths / row['search'], entry, row['search_sha256'])
     if original['generations'] != 30:
@@ -62,7 +62,8 @@ def _case(row, entries, paths):
     result = dict(entry=entry, source=original, source_sha256=row['search_sha256'])
     if 'continued' not in row:
         return result
-    extended = _read_receipt(paths / row['continued'], entry, row['continued_sha256'])
+    extended_path = paths / row['continued']
+    extended = _read_receipt(extended_path, entry, row['continued_sha256'])
     link = checked_payload(read_record(paths / row['continuation']), row['continuation_sha256'])
     stable = ('seed', 'classes', 'recipes', 'accelerator', 'space', 'population', 'elites')
     if (link['version'] != CONTINUATION_PLAN or link['source_receipt_sha256'] != row['search_sha256']
@@ -72,6 +73,13 @@ def _case(row, entries, paths):
             or (link['reused'], link['new_evaluations']) != (250, 80)
             or any(original[key] != extended[key] for key in stable)):
         raise ValueError('The second receipt is not a comparable 30+10 continuation')
+    restored = continuation_result(link, row['continuation_sha256'], extended)
+    proof = extended_path.with_name('continuation-result.json')
+    if not proof.is_file() or read_record(proof) != restored:
+        raise ValueError('The extended receipt has no matching continuation proof')
+    old, new = original['winner'], extended['winner']
+    if (new['loss'], new['graph_sha256']) > (old['loss'], old['graph_sha256']):
+        raise ValueError('The extended search lost the best candidate of its original prefix')
     return dict(result, continued=extended, continued_sha256=row['continued_sha256'],
                 continuation_sha256=row['continuation_sha256'])
 
@@ -132,12 +140,15 @@ def run_train(data, expected, bundle, output, *, measure=None):
         folder = output / 'train' / name
         folder.mkdir(parents=True, exist_ok=True)
         path = folder / 'finalization.json'
+        candidate = None
         if path.exists():
             saved = read_record(path)
             candidate = checked_payload(saved, saved['sha256'])
-            if candidate['plan_sha256'] != expected or candidate['dataset'] != name:
+            if (candidate['plan_sha256'] != expected or candidate['dataset'] != name
+                    or candidate['official_test_used'] is not False
+                    or candidate['status'] not in ('complete', 'incomplete')):
                 raise ValueError('Saved finalization belongs to another plan')
-        else:
+        if candidate is None or candidate['status'] == 'incomplete':
             panel, description = _read_train(bundle, case)
             store = TrialStore(folder / 'trials', dict(plan_sha256=expected, dataset=name))
             result = finalize_case(case, panel, description, policy, store,
