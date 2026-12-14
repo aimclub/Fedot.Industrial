@@ -170,6 +170,38 @@ def test_followup_rejects_relabelled_fallback(protocol, tmp_path):
         followup.build_plan(manifest, tmp_path, seal, 'f' * 64)
 
 
+def test_followup_requires_proof_for_the_exact_extended_receipt(protocol, tmp_path):
+    manifest, seal, *_ = protocol
+    requested = manifest['cases'][0]
+    original = dict(read_record(tmp_path / 'search.json'), space={}, population=10, elites=2)
+    write_record(tmp_path / 'search.json', original)
+    requested['search_sha256'] = followup._key(original)
+    folder = tmp_path / 'extension'
+    folder.mkdir()
+    link = followup.seal_record(dict(
+        version=followup.CONTINUATION_PLAN, dataset='Fixture', from_generation=30, through_generation=40,
+        prefix_sha256='0' * 64, source_receipt_sha256=requested['search_sha256'],
+        source_runtime=original['runtime_sha256'], runtime='f' * 64, reused=250, new_evaluations=80))
+    write_record(folder / 'continuation.json', link)
+    steps = [dict(index=i, carried=2 if i else 0, candidates=8 if i else 10,
+                  evaluated=8 if i else 10, reused=(8 if i else 10) if i <= 30 else 0,
+                  status='complete') for i in range(41)]
+    extended = dict(original, generations=40, runtime_sha256='f' * 64, steps=steps)
+    write_record(folder / 'search.json', extended)
+    requested.update(continued='extension/search.json', continued_sha256=followup._key(extended),
+                     continuation='extension/continuation.json', continuation_sha256=link['sha256'])
+    with pytest.raises(ValueError, match='no matching continuation proof'):
+        followup.build_plan(manifest, tmp_path, seal, 'f' * 64)
+    proof = followup.continuation_result(link['payload'], link['sha256'], extended)
+    write_record(folder / 'continuation-result.json', proof)
+    assert 'continued' in followup.build_plan(manifest, tmp_path, seal, 'f' * 64)['payload']['cases'][0]
+    extended['steps'][0]['reused'] = 0
+    write_record(folder / 'search.json', extended)
+    requested['continued_sha256'] = followup._key(extended)
+    with pytest.raises(ValueError, match='did not restore'):
+        followup.build_plan(manifest, tmp_path, seal, 'f' * 64)
+
+
 def test_peak_memory_initializes_the_cuda_allocator_before_reset(monkeypatch):
     import torch
 
