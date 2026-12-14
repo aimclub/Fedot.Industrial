@@ -14,7 +14,7 @@ from sklearn.metrics import accuracy_score, balanced_accuracy_score
 
 from fedot_ind.core.operation.transformation.representation.manifold.multi_view import _blocks, _views_from_config
 from fedot_ind.core.operation.transformation.representation.manifold.torch_tangent_space import (
-    log_map_riemann, matrix_log, mean_logeuclid, symmetrize, upper,
+    matrix_exp, symmetrize, upper,
 )
 
 from .supervised_pilot.data import read_development
@@ -101,69 +101,97 @@ def _validate_pair(training, testing, chunk):
         raise ValueError('Both sets must use the same ordered SPD block identities, dimensions and weights')
 
 
-def _nearest(count, references, chunk, device, dtype, squares):
+def _nearest(count, references, chunk, device, dtype, pair_distances):
     indices, distances = [], []
     for start in range(0, count, chunk):
         size = min(chunk, count - start)
         best = torch.full((size,), float('inf'), dtype=dtype, device=device)
         index = torch.zeros(size, dtype=torch.long, device=device)
         for other in range(0, references, chunk):
-            distance, position = squares(slice(start, start + chunk), slice(other, other + chunk)).min(dim=1)
+            values = pair_distances(slice(start, start + chunk), slice(other, other + chunk))
+            if not bool(torch.isfinite(values).all()):
+                raise ValueError('Non-finite weighted SPD distance')
+            distance, position = values.min(dim=1)
             better = distance < best
             best, index = torch.where(better, distance, best), torch.where(better, position + other, index)
-        distances.append(best.sqrt())
+        distances.append(best)
         indices.append(index)
     return torch.cat(indices), torch.cat(distances)
 
 
-def _difference_squares(left, right):
-    return (left[:, None] - right[None, :]).flatten(start_dim=2).square().sum(dim=-1)
+def _scalar_distance(x, y):
+    # All four metrics reduce to |log(x/y)|. Avoid cancellation near a match.
+    x, y = x[None, :, 0, 0], y[:, None, 0, 0]
+    ratio = (x - y).abs() / torch.minimum(x, y)
+    return torch.where(torch.isfinite(ratio), ratio.log1p(), (x.log() - y.log()).abs())
 
 
-def _airm_squares(reference_factors, score_factors):
-    ratio = torch.linalg.solve_triangular(reference_factors[None, :], score_factors[:, None], upper=False)
+def _coordinate_distance(x, y):
+    return torch.linalg.vector_norm((y[:, None] - x[None, :]).flatten(start_dim=2), dim=-1)
+
+
+def _spd_log(matrix):
+    values, axes = torch.linalg.eigh(symmetrize(matrix))
+    if not bool((torch.isfinite(values) & (values > 0)).all()):
+        raise ValueError('Could not resolve a positive SPD spectrum')
+    return symmetrize((axes * values.log().unsqueeze(-2)) @ axes.transpose(-1, -2))
+
+
+def _airm_coordinates(matrix, inverse_root):
+    # The left singular vectors diagonalize the whitened matrix without
+    # explicitly squaring its factor and losing small relative eigenvalues.
+    factor = inverse_root @ torch.linalg.cholesky(matrix)
+    if not bool(torch.isfinite(factor).all()):
+        raise ValueError('Non-finite whitened SPD factor')
+    axes, singular, _ = torch.linalg.svd(factor)
+    return upper(symmetrize((axes * _relative_logs(singular).unsqueeze(-2)) @ axes.transpose(-1, -2)))
+
+
+def _relative_logs(singular):
+    if not bool((torch.isfinite(singular) & (singular > 0)).all()):
+        raise ValueError('Could not resolve a positive relative spectrum in the AIRM distance')
+    return 2. * singular.log()
+
+
+def _airm_distance(reference_factors, score_factors):
+    ratio = torch.linalg.solve_triangular(reference_factors, score_factors, upper=False)
     if not bool(torch.isfinite(ratio).all()):
         raise ValueError('Non-finite relative Cholesky factors in the AIRM distance')
     # The generalized eigenvalues are squared singular values of this ratio.
-    singular = torch.linalg.svdvals(ratio)
-    if not bool((torch.isfinite(singular) & (singular > 0)).all()):
-        raise ValueError('Could not resolve a positive relative spectrum in the AIRM distance')
-    return (2. * singular.log()).square().sum(dim=-1)
+    return torch.linalg.vector_norm(_relative_logs(torch.linalg.svdvals(ratio)), dim=-1)
+
+
+def _prepare_block(x, y, metric):
+    if x.shape[-1] == 1:
+        return x, y, _scalar_distance
+    if metric == 'airm_product':
+        return (torch.linalg.cholesky(x), torch.linalg.cholesky(y),
+                lambda a, b: _airm_distance(a[None, :], b[:, None]))
+    if metric == 'airm_tangent':
+        inverse_root = matrix_exp(-.5 * _spd_log(x).mean(dim=0))
+        return _airm_coordinates(x, inverse_root), _airm_coordinates(y, inverse_root), _coordinate_distance
+    # The common log-Euclidean origin cancels before rounding the difference.
+    left, right = _spd_log(x), _spd_log(y)
+    if metric == 'log_tangent':
+        left, right = upper(left), upper(right)
+    return left, right, _coordinate_distance
 
 
 def nearest_blocks(training, testing, *, metric, chunk=32):
     _validate_pair(training, testing, chunk)
     train, test = training.matrices, testing.matrices
-    floor = dict(eigenvalue_floor=_FLOOR)
-    if metric == 'log_product':
-        train, test = (tuple(matrix_log(value, **floor) for value in bank) for bank in (train, test))
-    elif metric in ('log_tangent', 'airm_tangent'):
-        left, right = [], []
-        for w, x, y in zip(training.weights, train, test, strict=True):
-            ref = mean_logeuclid(x, **floor)
-            project = (lambda z: matrix_log(z, **floor) - matrix_log(ref, **floor)) if metric == 'log_tangent' else (
-                lambda z: log_map_riemann(z, ref, **floor))
-            left.append(sqrt(w) * upper(project(x)))
-            right.append(sqrt(w) * upper(project(y)))
-        train, test = (torch.cat(left, dim=1),), (torch.cat(right, dim=1),)
-    elif metric == 'airm_product':
-        train, test = (tuple(torch.linalg.cholesky(value) for value in bank) for bank in (train, test))
-    else:
+    if metric not in PRODUCT_METRICS:
         raise ValueError('Unknown comparison metric')
+    blocks = [_prepare_block(x, y, metric) for x, y in zip(train, test, strict=True)]
 
-    def squares(a, b):
-        if metric.endswith('tangent'):
-            return _difference_squares(test[0][a], train[0][b])
-        parts = []
-        for weight, x, y in zip(training.weights, train, test, strict=True):
-            if metric == 'airm_product':
-                value = _airm_squares(x[b], y[a])
-            else:
-                value = _difference_squares(y[a], x[b])
-            parts.append(weight * value)
-        return sum(parts)
+    def distances(a, b):
+        total = None
+        for weight, (x, y, distance) in zip(training.weights, blocks, strict=True):
+            part = sqrt(weight) * distance(x[b], y[a])
+            total = part if total is None else torch.hypot(total, part)
+        return total
 
-    return _nearest(len(test[0]), len(train[0]), chunk, train[0].device, train[0].dtype, squares)
+    return _nearest(len(test[0]), len(train[0]), chunk, train[0].device, train[0].dtype, distances)
 
 
 def compare_fold(fold, classes, case: TemporalCase):

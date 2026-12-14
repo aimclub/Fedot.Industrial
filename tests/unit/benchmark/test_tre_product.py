@@ -3,10 +3,10 @@ from math import log
 import numpy as np
 import pytest
 import torch
-from scipy.linalg import block_diag, eigvalsh
+from scipy.linalg import block_diag, eigvalsh, expm, logm
 
 from benchmark.industrial.experiments.tre_product import (
-    BlockKey, WeightedBlocks, aligned_block_panel, block_panel, nearest_blocks,
+    PRODUCT_METRICS, BlockKey, WeightedBlocks, aligned_block_panel, block_panel, nearest_blocks,
 )
 from benchmark.industrial.experiments.tre_temporal import compare_cases
 
@@ -40,18 +40,64 @@ def test_affine_invariant_distance_matches_generalized_eigenvalue_reference():
     np.testing.assert_allclose(own_value.numpy(), np.sqrt(np.min(squares, axis=1)), atol=1e-12)
 
 
-def test_airm_has_no_asymmetric_floor_for_small_relative_eigenvalues():
-    def bank(*values):
-        mat = torch.tensor(values, dtype=torch.float64).reshape(-1, 1, 1)
-        return WeightedBlocks((mat,), (1.,), (BlockKey('covariance', 0),))
+def test_airm_tangent_uses_the_train_log_mean_on_noncommuting_blocks():
+    train, score = _panels()
+    expected = np.zeros((2, 3))
+    for weight, x, y in zip(train.weights, train.matrices, score.matrices, strict=True):
+        inv = expm(-.5 * np.mean([logm(row.numpy()) for row in x], axis=0))
+        left = np.stack([logm(inv @ row.numpy() @ inv) for row in x])
+        right = np.stack([logm(inv @ row.numpy() @ inv) for row in y])
+        expected += weight * np.square(left[None, :] - right[:, None]).sum(axis=(-2, -1))
+    index, distance = nearest_blocks(train, score, metric='airm_tangent', chunk=1)
+    np.testing.assert_array_equal(index, expected.argmin(axis=1))
+    np.testing.assert_allclose(distance, np.sqrt(expected.min(axis=1)), rtol=1e-12)
 
-    small, large = bank(1e-8), bank(1e3)
+
+def _scalar(*values, weight=1.):
+    mat = torch.tensor(values, dtype=torch.float64).reshape(-1, 1, 1)
+    return WeightedBlocks((mat,), (weight,), (BlockKey('covariance', 0),))
+
+
+@pytest.mark.parametrize('metric', PRODUCT_METRICS)
+def test_scalar_neighbors_keep_small_positive_spectra_and_first_ties(metric):
+    for chunk in (1, 2, 4):
+        for values in ((1e-11, 1e-12), (1e-8, 1e-9, 1e30)):
+            index, distance = nearest_blocks(_scalar(*values), _scalar(values[1], values[1] / 2),
+                                             metric=metric, chunk=chunk)
+            assert index.tolist() == [1, 1]
+            np.testing.assert_allclose(distance, [0., log(2.)], atol=1e-13)
+        for order in ((.5, 2., 3.), (2., .5, 3.)):
+            index, distance = nearest_blocks(_scalar(*order), _scalar(1.), metric=metric, chunk=chunk)
+            assert index.item() == 0
+            assert distance.item() == pytest.approx(log(2.))
+
+
+@pytest.mark.parametrize('metric', PRODUCT_METRICS)
+def test_distance_need_not_have_a_representable_square(metric):
+    index, distance = nearest_blocks(_scalar(1., 2., weight=1e308), _scalar(32., weight=1e308), metric=metric)
+    assert index.item() == 1
+    assert distance.item() == pytest.approx(1e154 * log(16.), rel=1e-12)
+
+
+@pytest.mark.parametrize('metric', PRODUCT_METRICS)
+def test_diagonal_blocks_do_not_collapse_small_absolute_or_relative_spectra(metric):
+    def diagonal(*values):
+        block = torch.diag_embed(torch.tensor([[v, 1.] for v in values], dtype=torch.float64))
+        return WeightedBlocks((block,), (1.,), (BlockKey('diagonal', 0),))
+
+    index, distance = nearest_blocks(diagonal(1e-11, 1e-12, 1e30), diagonal(1e-12, 5e-13), metric=metric)
+    assert index.tolist() == [1, 1]
+    np.testing.assert_allclose(distance, [0., log(2.)], atol=1e-13)
+
+
+def test_airm_has_no_asymmetric_floor_for_small_relative_eigenvalues():
+    small, large = _scalar(1e-8), _scalar(1e3)
     expected = abs(log(1e-8 / 1e3))
     for left, right in ((small, large), (large, small)):
         _, distance = nearest_blocks(left, right, metric='airm_product')
         assert distance.item() == pytest.approx(expected, rel=1e-12)
     for chunk in (1, 2):
-        index, distance = nearest_blocks(bank(1e4, 1e3), small, metric='airm_product', chunk=chunk)
+        index, distance = nearest_blocks(_scalar(1e4, 1e3), small, metric='airm_product', chunk=chunk)
         assert index.tolist() == [1]
         assert distance.item() == pytest.approx(expected, rel=1e-12)
 
