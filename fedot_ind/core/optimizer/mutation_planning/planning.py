@@ -17,7 +17,8 @@ from fedot_ind.core.optimizer.mutation_planning.contracts import (
     AddBranch, AddPrimaryBranch, AppliedMutation, CandidateDiagnostic, CandidateStatus,
     DeduplicateParents, DropPrimaryBranch, DropPrimaryTransform, DropTransform,
     GraphEdit, InsertTransform, MutationCandidates, MutationKind, MutationLimits,
-    MutationPlan, MutationRejection, MutationRejectionCode, RawInputSpec, ReplaceOperation, _integer,
+    MutationPlan, MutationRejection, MutationRejectionCode, PruneFeatureBranch, RawInputSpec,
+    ReplaceOperation, _integer,
 )
 
 
@@ -39,7 +40,9 @@ def apply_mutation_plan(spec: GraphSpec, plan: MutationPlan, *,
                                    allow_duplicate_parents=bool(normalizations), raw_input=raw_input)
     if rejection is not None:
         return rejection
-    if max(budget_excess(spec, limits)[:2]) > len(plan.edits):
+    # One prune can remove a whole unshared branch. Check its actual size after replay.
+    if (not any(isinstance(edit, PruneFeatureBranch) for edit in plan.edits)
+            and max(budget_excess(spec, limits)[:2]) > len(plan.edits)):
         return MutationRejection(MutationRejectionCode.BUDGET_EXCEEDED,
                                  "Local edits cannot reduce the graph enough to meet its budgets.")
     original_report = validate_graph(spec)
