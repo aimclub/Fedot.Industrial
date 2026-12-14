@@ -2,6 +2,7 @@ import numpy as np
 import pytest
 import torch
 
+from benchmark.industrial.experiments import tre_temporal
 from benchmark.industrial.experiments.supervised_pilot.data import Panel
 from benchmark.industrial.experiments.supervised_pilot.runtime import ValidationFold
 from benchmark.industrial.experiments.tre_temporal import aligned_views, compare_cases, evaluate_case, target_interval
@@ -36,10 +37,11 @@ def test_delay_coordinates_preserve_the_multivariate_order():
 
 @pytest.mark.parametrize('torch_dtype', ('float32', 'float64'))
 @pytest.mark.parametrize('shrinkage', (0., .1))
+@pytest.mark.parametrize(('value', 'length'), ((1., 3), (.1, 29)))
 @pytest.mark.filterwarnings('error:Riemannian mean did not converge')
-def test_constant_delay_covariance_has_zero_tangent_at_its_riemann_reference(torch_dtype, shrinkage):
+def test_constant_delay_covariance_has_zero_tangent_at_its_riemann_reference(torch_dtype, shrinkage, value, length):
     dtype = getattr(torch, torch_dtype)
-    x = torch.ones((2, 1, 3), dtype=dtype, device='cpu')
+    x = torch.full((2, 1, length), value, dtype=dtype, device='cpu')
     batch = TorchDelayCovariances().transform_spd(x).matrices
     assert batch.dtype == dtype and batch.device == x.device
     assert (torch.linalg.eigvalsh(batch) > 0).all()
@@ -134,3 +136,32 @@ def test_all_baselines_remain_finite_and_keep_row_keys_for_constant_signals(regr
         assert report['keys'] == [10, 8, 11, 9]
         assert report['target_stop'] == (17 if case.match_spectral_windows else 20)
         assert np.isfinite(list(report['metrics'].values())).all()
+
+
+def test_receipt_counts_only_successful_pairs_with_matching_order(monkeypatch, tmp_path):
+    panel = Panel('Toy', np.arange(6), np.ones((6, 1, 20)), np.arange(6))
+    folds = [ValidationFold(panel.take((0, 1)), panel.take(rows), ()) for rows in ((2, 3), (4, 5))]
+    monkeypatch.setattr(tre_temporal, 'read_development', lambda *_: (panel, {'classes': ()}))
+    monkeypatch.setattr(tre_temporal, '_folds', lambda *_: folds)
+    receipts = []
+    monkeypatch.setattr(tre_temporal, 'write_record', lambda _, record: receipts.append(record))
+
+    def evaluate(fold, classes, case):
+        keys = fold.score.rows.tolist()
+        if fold is folds[1] and case.name == 'cospectra':
+            raise ValueError('missing spectrum')
+        if fold is folds[0] and case.name == 'delay_covariance':
+            keys.reverse()
+        return dict(status='succeeded', keys=keys)
+
+    monkeypatch.setattr(tre_temporal, 'evaluate_case', evaluate)
+    assert tre_temporal.main(['--development', '.', '--receipt-sha256', 'hash',
+                              '--output', str(tmp_path / 'out.json')]) == 2
+    receipt, = receipts
+    assert receipt['failures'] == 1
+    pairs = {(row['left'], row['right']): (row['complete'], row['incomplete'])
+             for row in receipt['paired_coverage']}
+    assert len(pairs) == 15
+    assert pairs['matched_covariance', 'matched_duplicate_covariance'] == (2, 0)
+    assert pairs['matched_covariance', 'cospectra'] == (1, 1)
+    assert pairs['delay_covariance', 'cospectra'] == (0, 2)

@@ -2,6 +2,7 @@
 
 import argparse
 from dataclasses import dataclass
+from itertools import combinations
 from pathlib import Path
 from time import perf_counter
 
@@ -137,9 +138,14 @@ def main(argv=None):
             rows.append(row)
         report[case.name] = dict(views=case.views, target_start=case.target_start,
                                  repeat_channels=case.repeat_channels, folds=rows)
+    paired_coverage = []
+    for left, right in combinations(report, 2):
+        complete = sum(a['status'] == b['status'] == 'succeeded' and a['keys'] == b['keys']
+                       for a, b in zip(report[left]['folds'], report[right]['folds'], strict=True))
+        paired_coverage.append(dict(left=left, right=right, complete=complete, incomplete=len(folds) - complete))
     args.output.parent.mkdir(parents=True, exist_ok=True)
     write_record(args.output, dict(protocol='tre_temporal@3', dataset=panel.dataset, official_test_used=False,
-                                   development=args.receipt_sha256,
+                                   development=args.receipt_sha256, paired_coverage=paired_coverage,
                                    classes=classes, folds=len(folds), failures=failures, results=report))
     return 0 if not failures else 2
 

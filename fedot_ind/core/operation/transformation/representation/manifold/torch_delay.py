@@ -41,7 +41,10 @@ class TorchDelayCovariances(BaseTorchSPDBuilder):
         return self
 
     def transform_spd(self, X) -> DenseSPDBatch:
-        matrices = self.estimator.transform(delay_coordinates(X, self.lags))
+        coordinates = delay_coordinates(X, self.lags)
+        # A rounded mean of identical samples can leave spurious variance.
+        constant = (coordinates == coordinates[..., :1]).all(dim=-1, keepdim=True)
+        matrices = self.estimator.transform(coordinates.masked_fill(constant, 0.))
         if not bool(torch.isfinite(matrices).all()):
             raise ValueError('Delay covariance must be finite before regularization')
         size = matrices.shape[-1]
