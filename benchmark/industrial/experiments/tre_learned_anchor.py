@@ -1,6 +1,7 @@
 """Compare fixed, exponential-coordinate and Riemannian SPD anchor updates."""
 
 import argparse
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from time import perf_counter
@@ -61,6 +62,21 @@ def _coordinates(block, reference):
     return upper(spd_log(symmetrize(inverse @ block @ inverse)))
 
 
+def _initial_anchor(block):
+    tolerance = 1e-9
+    with warnings.catch_warnings():
+        warnings.filterwarnings('error', message='Riemannian mean did not converge', category=RuntimeWarning)
+        try:
+            initial = mean_riemann(block, eigenvalue_floor=_FLOOR, tol=tolerance)
+        except RuntimeWarning as error:
+            raise ValueError('The common Frechet mean did not converge') from error
+    # A small solver step alone does not establish the Karcher equation.
+    residual = float(torch.linalg.vector_norm(_coordinates(block, initial).mean(dim=0)))
+    if not np.isfinite(residual) or residual > tolerance:
+        raise ValueError(f'The common Frechet mean has residual {residual} above tolerance {tolerance}')
+    return initial, residual
+
+
 def riemannian_step(anchor, gradient, rate):
     root = matrix_sqrt(anchor)
     step = torch.linalg.matrix_exp(symmetrize(root @ (-rate * gradient) @ root))
@@ -84,6 +100,17 @@ def _admitted(anchor, weights, bias):
             and torch.linalg.cholesky_ex(anchor).info.item() == 0)
 
 
+def _objective(features, weights, bias, target, classes):
+    prediction = features @ weights + bias
+    if not bool(torch.isfinite(prediction).all()):
+        raise ValueError('Rejected nonfinite prediction')
+    loss = F.cross_entropy(prediction, target) if classes else F.mse_loss(prediction, target)
+    loss = loss + 1e-3 * weights.square().sum()
+    if not torch.isfinite(loss):
+        raise ValueError('Rejected nonfinite loss')
+    return loss
+
+
 def fit_anchor(block, target, classes, initial, *, route, steps=60, head_rate=.03, anchor_rate=.001):
     if route not in ('fixed', 'exponential', 'riemannian') or type(steps) is not int or steps < 1:
         raise ValueError('Unknown anchor route or invalid step budget')
@@ -95,8 +122,7 @@ def fit_anchor(block, target, classes, initial, *, route, steps=60, head_rate=.0
     outputs = classes or 1
     weights, bias = block.new_zeros((dim, outputs)), block.new_zeros(outputs)
     anchor = initial.detach().clone()
-    root = matrix_sqrt(initial)
-    latent = torch.zeros_like(initial)
+    latent = spd_log(anchor) if route == 'exponential' else None
     losses = []
     rejected = None
     target = target if classes else target.reshape(-1, 1)
@@ -106,7 +132,7 @@ def fit_anchor(block, target, classes, initial, *, route, steps=60, head_rate=.0
         try:
             if route == 'exponential':
                 parameter = latent.detach().requires_grad_(True)
-                reference = symmetrize(root @ torch.linalg.matrix_exp(symmetrize(parameter)) @ root)
+                reference = symmetrize(torch.linalg.matrix_exp(symmetrize(parameter)))
             elif route == 'riemannian':
                 parameter = anchor.detach().requires_grad_(True)
                 reference = parameter
@@ -114,18 +140,18 @@ def fit_anchor(block, target, classes, initial, *, route, steps=60, head_rate=.0
                 reference = anchor
             w, b = weights.detach().requires_grad_(True), bias.detach().requires_grad_(True)
             features = (_coordinates(block, reference) - center) / scale
-            prediction = features @ w + b
-            loss = (F.cross_entropy(prediction, target) if classes else F.mse_loss(prediction, target))
-            loss = loss + 1e-3 * w.square().sum()
+            loss = _objective(features, w, b, target, classes)
             variables = (w, b) if parameter is None else (w, b, parameter)
             grad = torch.autograd.grad(loss, variables)
-            if not torch.isfinite(loss) or not all(bool(torch.isfinite(item).all()) for item in grad):
-                raise ValueError('Rejected nonfinite loss or gradient')
+            if not all(bool(torch.isfinite(item).all()) for item in grad):
+                raise ValueError('Rejected nonfinite gradient')
             with torch.no_grad():
                 new_w, new_b, new_anchor, new_latent = w - head_rate * grad[0], b - head_rate * grad[1], anchor, latent
                 if route == 'exponential':
                     new_latent = symmetrize(parameter - anchor_rate * grad[2])
-                    new_anchor = symmetrize(root @ torch.linalg.matrix_exp(new_latent) @ root)
+                    if not bool(torch.isfinite(new_latent).all()):
+                        raise ValueError('Rejected nonfinite exponential parameter')
+                    new_anchor = symmetrize(torch.linalg.matrix_exp(new_latent))
                 elif route == 'riemannian':
                     new_anchor = riemannian_step(reference, grad[2], anchor_rate)
                 if not _admitted(new_anchor, new_w, new_b):
@@ -133,6 +159,7 @@ def fit_anchor(block, target, classes, initial, *, route, steps=60, head_rate=.0
                 new_coordinates = (_coordinates(block, new_anchor) - center) / scale
                 if not bool(torch.isfinite(new_coordinates).all()):
                     raise ValueError('Rejected nonfinite anchor coordinates')
+                _objective(new_coordinates, new_w, new_b, target, classes)
                 anchor, weights, bias, latent = new_anchor, new_w, new_b, new_latent
             losses.append(float(loss.detach()))
         except (ValueError, RuntimeError) as error:
@@ -147,7 +174,7 @@ def compare_anchors(fold, classes):
     case = next(case for case in compare_cases() if case.name == 'delay_covariance')
     fit, = aligned_block_panel(fold.fit.features, case).matrices
     score, = aligned_block_panel(fold.score.features, case).matrices
-    initial = mean_riemann(fit, eigenvalue_floor=_FLOOR)
+    initial, residual = _initial_anchor(fit)
     if classes:
         target = torch.tensor(LabelCodec(classes).encode(fold.fit.target), dtype=torch.long)
         location, spread = 0., 1.
@@ -162,12 +189,16 @@ def compare_anchors(fold, classes):
         receipt = dict(seconds=perf_counter() - started, training_losses=state.losses, rejected=state.rejected)
         if state.rejected is None:
             logits = ((_coordinates(score, state.anchor) - center) / scale) @ state.weights + state.bias
+            if not bool(torch.isfinite(logits).all()):
+                raise ValueError('Rejected nonfinite held-out logits')
             prediction = logits.softmax(dim=1).numpy() if classes else logits.reshape(-1).numpy() * spread + location
+            if not np.isfinite(prediction).all():
+                raise ValueError('Rejected nonfinite held-out prediction')
             anchor_shift = torch.linalg.norm(state.anchor - initial) / torch.linalg.norm(initial)
             receipt.update(metrics=_metrics(fold, classes, prediction), anchor=state.anchor.tolist(),
                            relative_anchor_shift=float(anchor_shift), predictions=prediction.tolist())
         results[route] = receipt
-    return dict(results=results, keys=fold.score.rows.tolist(), initial=initial.tolist(),
+    return dict(results=results, keys=fold.score.rows.tolist(), initial=initial.tolist(), initial_residual=residual,
                 target_interval=target_interval(fold.fit.features.shape[-1], case))
 
 
@@ -186,7 +217,7 @@ def main(argv=None):
         parser.error('Choose an existing TRAIN fold by its zero-based index')
     result = compare_anchors(folds[args.fold], tuple(receipt['classes']))
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    write_record(args.output, dict(protocol='tre_learned_anchor@2', dataset=panel.dataset, official_test_used=False,
+    write_record(args.output, dict(protocol='tre_learned_anchor@3', dataset=panel.dataset, official_test_used=False,
                                    fold=args.fold,
                                    development_sha256=args.receipt_sha256, **result))
     return 0 if all(value['rejected'] is None for value in result['results'].values()) else 2
