@@ -267,7 +267,7 @@ def test_cached_root_completes_before_a_failed_missing_root(monkeypatch, packet)
     cache, published = TscWorkCache(), []
     monkeypatch.setattr(tsc_work_dispatch, 'execute_dask_plan', _run_stages_locally)
     (first,) = execute_tsc_work(DaskEvaluationPlan((jobs[0][0],)), plan_tsc_work(jobs[:1]),
-                               session=None, accelerator=accelerator, cache=cache)
+                                session=None, accelerator=accelerator, cache=cache)
 
     def missing_executor(inner, payloads, _evaluate, **kwargs):
         assert [row.candidate_id for row in published] == ['good']
