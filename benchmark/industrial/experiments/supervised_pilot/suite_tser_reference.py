@@ -46,8 +46,8 @@ def collect(destination):
     write_record(destination, dict(rows=values, failures=failures))
 
 
-def _same_ts(name, path, raw):
-    ours = _read_panel(path, path.read_bytes(), name)
+def _same_ts(name, path, local, raw):
+    ours = _read_panel(path, local, name)
     reference = _read_panel(path, raw, name)
     return (np.array_equal(ours.features, reference.features) and np.array_equal(ours.target, reference.target))
 
@@ -58,23 +58,32 @@ def verify(freeze_file, test_root, source_root, output):
     if (freeze['sha256'] != digest(canonical_bytes(freeze['payload'])) or freeze['sha256'] != receipt['freeze_sha256']
             or freeze['payload']['version'] != 'supervised-suite-freeze@1'):
         raise ValueError('Official sources can only be verified after freezing candidates')
+    cases = {row['dataset']: row for row in freeze['payload']['cases']}
     rows = []
     for name in TSER:
         url = f'{ROOT}/aeon-toolkit/{name}.zip'
         try:
+            train_path = source_root / name / f'{name}_TRAIN.ts'
+            train = train_path.read_bytes()
+            train_sha = digest(train)
+            if train_sha != cases.get(name, {}).get('train_asset_sha256'):
+                raise ValueError('TRAIN bytes differ from the frozen source')
             local = test_root / receipt['assets'][name]['path']
-            if digest(local.read_bytes()) != receipt['assets'][name]['sha256']:
+            test_bytes = local.read_bytes()
+            test_sha = digest(test_bytes)
+            if test_sha != receipt['assets'][name]['sha256']:
                 raise ValueError('TEST bytes differ from the transfer receipt')
             with ZipFile(BytesIO(_read(url, 64 * 1024**2))) as archive:
                 matches = {}
-                for role, path in (('TRAIN', source_root / name / f'{name}_TRAIN.ts'), ('TEST', local)):
+                for role, path, raw in (('TRAIN', train_path, train), ('TEST', local, test_bytes)):
                     filename = f'{name}_{role}.ts'
                     key, = tuple(item for item in archive.namelist() if Path(item).name == filename)
                     if archive.getinfo(key).file_size > 64 * 1024**2:
                         raise ValueError('Archive member exceeds its size bound')
-                    matches[role] = _same_ts(name, path, archive.read(key))
-            matches['sealed_train'] = receipt['assets'][name]['official_train_match']
-            rows.append(dict(dataset=name, compatible=all(matches.values()), archive=url, matches=matches))
+                    matches[role] = _same_ts(name, path, raw, archive.read(key))
+            matches['sealed_train'] = True
+            rows.append(dict(dataset=name, compatible=all(matches.values()), archive=url, matches=matches,
+                             train_sha256=train_sha, test_sha256=test_sha))
         except (OSError, ValueError, BadZipFile) as error:
             rows.append(dict(dataset=name, compatible=False, archive=url, reason=str(error)))
     write_record(output, dict(freeze_sha256=freeze['sha256'], rows=rows))

@@ -3,7 +3,7 @@
 from dataclasses import asdict, replace
 from time import monotonic
 
-from fedot_ind.core.optimizer.evaluation.contracts import EvaluationTask
+from fedot_ind.core.optimizer.evaluation.contracts import EvaluationTask, ExecutionStatus
 
 from .dag import parse_dag
 from .data import canonical_bytes, digest, read_assessment, read_development
@@ -29,6 +29,20 @@ def _model(label, kind, graph, seed):
     return dict(model=label, kind=kind, graph=record, sha256=digest(canonical_bytes(record)), seed=seed)
 
 
+def _strongest_branch(assessment, graph, assessment_hash):
+    record = assessment.get('strongest')
+    if record is None:
+        return None
+    if (assessment.get('graph_sha256') != graph.key
+            or assessment.get('heldout_train_sha256') != assessment_hash
+            or assessment.get('official_test_used') is not False):
+        raise ValueError('The strongest-branch receipt does not match the winner and held-out TRAIN')
+    branch = Branch(tuple(record['operations']), record['parameter'])
+    if branch not in graph.branches:
+        raise ValueError('The strongest branch is absent from the frozen winner')
+    return branch
+
+
 def _choose(case, root):
     by_seed = {}
     structures = []
@@ -39,7 +53,8 @@ def _choose(case, root):
             row = _terminal(path, 'search.json')
             if row['status'] != 'complete':
                 continue
-            if (row['development_sha256'] != case.development or row['official_test_used'] is not False
+            if (row['seed'] != seed or row['development_sha256'] != case.development
+                    or row['official_test_used'] is not False
                     or row['recipes_sha256'] != digest(canonical_bytes(recipes(case)))):
                 raise ValueError('Frozen comparator is not bound to current TRAIN data and recipes')
             graph = parse_graph(row['winner']['graph'])
@@ -65,10 +80,10 @@ def _choose(case, root):
         seed, rows = min(by_seed.items(), key=lambda item: (item[1][arm][0]['winner']['loss'], item[0]))
         _, graph, assessment = rows[arm]
         models.append(_model(arm, 'graph', graph, seed))
-        if arm == 'expanded' and len(graph.branches) > 1 and assessment.get('strongest') is not None:
-            record = assessment['strongest']
-            models.append(_model('expanded-strongest-branch', 'branch',
-                                 Branch(tuple(record['operations']), record['parameter']), seed))
+        if arm == 'expanded' and len(graph.branches) > 1:
+            branch = _strongest_branch(assessment, graph, case.assessment)
+            if branch is not None:
+                models.append(_model('expanded-strongest-branch', 'branch', branch, seed))
     if structures:
         best = min(structures, key=lambda row: (row['winner']['value']['loss'], row['seed'],
                                                 MODES.index(row['mode'])))
@@ -112,12 +127,27 @@ def _read_model(specification):
     return parse_graph(raw) if kind == 'graph' else Branch(tuple(raw['operations']), raw['parameter'])
 
 
+def check_score_receipt(row, spec, freeze_hash, test_hash):
+    fields = ('model', 'kind', 'graph', 'sha256', 'seed')
+    if (spec is None or any(row.get(name) != spec.get(name) for name in fields)
+            or row.get('freeze_sha256') != freeze_hash or not test_hash
+            or row.get('test_sha256') != test_hash or row.get('official_test_used') is not True
+            or row.get('result', {}).get('status') not in {status.value for status in ExecutionStatus}):
+        raise ValueError('Official result does not match the frozen model or TEST source')
+
+
 def _score_models(case, row, test_root, root, freeze_hash, test_identity):
     if (row['development'] != case.development or row['assessment'] != case.assessment
             or row['recipes'] != recipes(case)):
         raise ValueError('Case differs from the frozen TRAIN and recipes')
     prep = tuple((spec, _read_model(spec)) for spec in row['models'])
-    remaining = [(spec, model) for spec, model in prep if not (root / f'{spec["model"]}.json').exists()]
+    remaining = []
+    for spec, model in prep:
+        path = root / f'{spec["model"]}.json'
+        if path.exists():
+            check_score_receipt(read_record(path), spec, freeze_hash, test_identity['sha256'])
+        else:
+            remaining.append((spec, model))
     if not remaining:
         return
     dev, description = read_development(case.path('development'), case.development)
