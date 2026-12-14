@@ -3,10 +3,13 @@ from dataclasses import replace
 
 import numpy as np
 import pytest
+from fedot import create_data
 
 from benchmark.industrial.experiments.supervised_pilot import scalogram_comparison as comparison, training
 from benchmark.industrial.experiments.supervised_pilot.data import Panel, _write_role, canonical_bytes, digest
-from benchmark.industrial.experiments.supervised_pilot.execution import read_record
+from benchmark.industrial.experiments.supervised_pilot.execution import read_record, write_record
+from benchmark.industrial.experiments.supervised_pilot.protocol import TSC_VERSION, TSER_VERSION
+from benchmark.industrial.experiments.supervised_pilot.recurrence import RecurrenceTransform
 from benchmark.industrial.experiments.supervised_pilot.runtime import ValidationFold
 from benchmark.industrial.experiments.supervised_pilot.scalogram import ScalogramSpec
 
@@ -53,21 +56,30 @@ def fake_branches(monkeypatch):
     return calls, run
 
 
+def _seal(bundle, panel, folds, *, protocol=TSC_VERSION, official=False, checksum=None):
+    development = bundle / panel.dataset / 'development'
+    development.parent.mkdir()
+    receipt = _write_role(development, panel, dict(role='development', classes=CLASSES,
+                                                   development=panel.rows.tolist(), inner=folds))
+    expected = digest(canonical_bytes(receipt))
+    write_record(bundle / 'seal.json', dict(protocol=protocol, official_test_used=official,
+                                           datasets=[dict(dataset=panel.dataset, development=checksum or expected)]))
+    return expected
+
+
 def test_joint_cli_pairs_both_singles_and_both_homogeneous_controls(panel, tmp_path, fake_branches):
     calls, _ = fake_branches
     folds = [
         dict(fit=tuple(range(8)), score=(11, 8, 10, 9), epoch_validation=(6, 7)),
         dict(fit=tuple(range(4, 12)), score=(3, 0, 2, 1), epoch_validation=(4, 5)),
     ]
-    development = tmp_path / 'development'
-    receipt = _write_role(development, panel, dict(role='development', classes=CLASSES,
-                                                   development=panel.rows.tolist(), inner=folds))
+    checksum = _seal(tmp_path, panel, folds)
     output = tmp_path / 'joint.json'
-    base = ['--development', str(development), '--receipt-sha256', digest(canonical_bytes(receipt)),
-            '--device', 'cpu']
+    base = ['--bundle', str(tmp_path), '--dataset', panel.dataset, '--device', 'cpu']
     assert comparison.main([*base, '--output', str(output), '--joint', '--fold-index', '1', '--fold-index', '0']) == 0
     report = read_record(output)
     assert report['official_test_used'] is False
+    assert report['development_sha256'] == checksum
     assert report['classes'] == list(CLASSES)
     assert [row['fold_index'] for row in report['folds']] == [1, 0]
     assert len(calls) == 8
@@ -98,16 +110,55 @@ def test_joint_cli_pairs_both_singles_and_both_homogeneous_controls(panel, tmp_p
     invalid = tmp_path / 'invalid.json'
     with pytest.raises(ValueError, match='valid TRAIN fold indices'):
         comparison.main([*base, '--output', str(invalid), '--joint', '--fold-index', '1', '--fold-index', '1'])
-    with pytest.raises(ValueError, match='only a development'):
-        comparison.main([*base, '--output', str(invalid), '--joint', '--development', str(tmp_path / 'assessment')])
+    with pytest.raises(ValueError, match='named dataset'):
+        comparison.main([*base, '--output', str(invalid), '--joint', '--dataset', 'Other'])
     assert len(calls) == 8
     assert not invalid.exists()
 
     calls.clear()
     legacy = tmp_path / 'legacy.json'
     assert comparison.main([*base, '--output', str(legacy)]) == 0
-    assert set(read_record(legacy)['results']) == {'recurrence', 'cwt_morlet', 'cwt_multifamily'}
+    single = read_record(legacy)
+    assert set(single['results']) == {'recurrence', 'cwt_morlet', 'cwt_multifamily'}
+    assert all(single[key] == report[key] for key in ('training_policy', 'learning_rate', 'batch_size'))
     assert len(calls) == 3 and {call[2] for call in calls} == {folds[0]['score']}
+
+
+@pytest.mark.parametrize(('protocol', 'official'), [(TSER_VERSION, False), (TSC_VERSION, True)])
+def test_comparison_refuses_other_seals_before_opening_development(panel, tmp_path, monkeypatch, protocol, official):
+    _seal(tmp_path, panel, [], protocol=protocol, official=official)
+    monkeypatch.setattr(comparison, 'read_development', lambda *_: pytest.fail('development must stay closed'))
+    with pytest.raises(ValueError, match='TRAIN-only classification bundle'):
+        comparison._sealed_development(tmp_path, panel.dataset)
+
+
+def test_comparison_uses_development_digest_from_the_seal(panel, tmp_path):
+    _seal(tmp_path, panel, [], checksum='0' * 64)
+    with pytest.raises(ValueError, match='checksum'):
+        comparison._sealed_development(tmp_path, panel.dataset)
+
+
+def test_recurrence_control_encodes_fedot_prepared_panels(fold, monkeypatch):
+    score = comparison.ImageInput(fold.score.rows, fold.score.features)
+    prepared = create_data(fold.fit.features, target=fold.fit.target, task='classification', data_type='ts',
+                           use_cache=False)
+    prepared_score = create_data(score.features, from_data=prepared, use_cache=False)
+    expected = RecurrenceTransform(True, *prepared.features.shape[1:])
+    calls = []
+
+    class ObservedTransform(RecurrenceTransform):
+        def transform(self, features):
+            calls.append(np.asarray(features).copy())
+            return super().transform(features)
+
+    monkeypatch.setattr(comparison, 'RecurrenceTransform', ObservedTransform)
+    fit, predict, shape = comparison._images(fold.fit, score, fold.epoch_validation, spec=None)
+    assert len(calls) == 2 and all(value.dtype == np.float32 for value in calls)
+    np.testing.assert_array_equal(calls[0], prepared.features)
+    np.testing.assert_array_equal(calls[1], prepared_score.features)
+    np.testing.assert_array_equal(fit, expected.transform(prepared.features))
+    np.testing.assert_array_equal(predict, expected.transform(prepared_score.features))
+    assert shape == expected.layout.image_shape
 
 
 def test_both_modes_reject_invalid_roles_before_training(panel, fold, fake_branches):
@@ -139,7 +190,7 @@ def test_single_comparison_rejects_cached_fit_without_writing_training_times(
         panel, fold, tmp_path, fake_branches, monkeypatch):
     _, run = fake_branches
     output = tmp_path / 'single.json'
-    monkeypatch.setattr(comparison, 'read_development', lambda *_: (panel, dict(classes=CLASSES)))
+    monkeypatch.setattr(comparison, '_sealed_development', lambda *_: (panel, dict(classes=CLASSES), 'mock'))
     monkeypatch.setattr(comparison, '_folds', lambda *_: (fold,))
 
     def cached(*args, **kwargs):
@@ -149,7 +200,7 @@ def test_single_comparison_rejects_cached_fit_without_writing_training_times(
 
     monkeypatch.setattr(comparison, '_predict_branch', cached)
     with pytest.raises(ValueError, match='Single comparison requires a fresh fit'):
-        comparison.main(['--development', str(tmp_path), '--receipt-sha256', 'mock',
+        comparison.main(['--bundle', str(tmp_path), '--dataset', panel.dataset,
                          '--device', 'cpu', '--output', str(output)])
     assert not output.exists()
 

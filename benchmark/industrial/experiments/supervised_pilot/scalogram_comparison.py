@@ -7,13 +7,17 @@ from time import perf_counter
 
 import numpy as np
 import torch
+from fedot import create_data
 from sklearn.metrics import accuracy_score, balanced_accuracy_score, log_loss
 
-from .data import read_development
-from .execution import _folds, write_record
-from .recurrence import METRICS, RecurrenceTransform
-from .scalogram import ScalogramNormalization, ScalogramSpec, integer_keys, scalograms
-from .training import LabelCodec, NeuralClassifier, training_policy
+from benchmark.industrial.experiments.supervised_pilot.data import read_development
+from benchmark.industrial.experiments.supervised_pilot.execution import _folds, read_record, write_record
+from benchmark.industrial.experiments.supervised_pilot.protocol import TSC_VERSION
+from benchmark.industrial.experiments.supervised_pilot.recurrence import METRICS, RecurrenceTransform
+from benchmark.industrial.experiments.supervised_pilot.scalogram import (
+    ScalogramNormalization, ScalogramSpec, integer_keys, scalograms,
+)
+from benchmark.industrial.experiments.supervised_pilot.training import LabelCodec, NeuralClassifier, training_policy
 
 
 WAVELETS = ('morl', 'mexh', 'cmor1.5-1.0')
@@ -35,9 +39,12 @@ class ImageInput:
 
 def _images(fit_panel, score_panel, epoch_validation, spec):
     if spec is None:
-        transform = RecurrenceTransform(True, *fit_panel.features.shape[1:])
-        fit = transform.transform(fit_panel.features)
-        score = transform.transform(score_panel.features)
+        fit_data = create_data(fit_panel.features, target=fit_panel.target, task='classification', data_type='ts',
+                               use_cache=False)
+        score_data = create_data(score_panel.features, from_data=fit_data, use_cache=False)
+        transform = RecurrenceTransform(True, *fit_data.features.shape[1:])
+        fit = transform.transform(fit_data.features)
+        score = transform.transform(score_data.features)
         return fit, score, transform.layout.image_shape
     fit, score = scalograms(fit_panel, spec), scalograms(score_panel, spec)
     if fit.rows != tuple(fit_panel.rows) or score.rows != tuple(score_panel.rows):
@@ -172,10 +179,24 @@ def compare_joint(fold, classes, spec, *, device, seed, learning_rate, batch_siz
                 epoch_validation_keys=fold.epoch_validation, branches=branches, results=results)
 
 
+def _sealed_development(bundle, dataset):
+    seal = read_record(bundle / 'seal.json')
+    if seal.get('official_test_used') is not False or seal.get('protocol') != TSC_VERSION:
+        raise ValueError('A compatible TRAIN-only classification bundle is required')
+    records = tuple(row for row in seal['datasets'] if row['dataset'] == dataset)
+    if len(records) != 1 or not dataset or Path(dataset).name != dataset or dataset in {'.', '..'}:
+        raise ValueError('Expected one named dataset in the TRAIN bundle')
+    checksum = records[0]['development']
+    panel, receipt = read_development(bundle / dataset / 'development', checksum)
+    if panel.dataset != dataset:
+        raise ValueError('Development receipt names a different dataset than the TRAIN bundle')
+    return panel, receipt, checksum
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--development', required=True, type=Path)
-    parser.add_argument('--receipt-sha256', required=True)
+    parser.add_argument('--bundle', required=True, type=Path)
+    parser.add_argument('--dataset', required=True)
     parser.add_argument('--output', required=True, type=Path)
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--device', choices=('cpu', 'cuda:0'), required=True)
@@ -186,7 +207,7 @@ def main(argv=None):
         parser.error('--fold-index requires --joint')
     if args.output.exists():
         raise FileExistsError(args.output)
-    panel, receipt = read_development(args.development, args.receipt_sha256)
+    panel, receipt, checksum = _sealed_development(args.bundle, args.dataset)
     classes = tuple(receipt['classes'])
     if not classes:
         raise ValueError('The CWT image comparison currently requires classification')
@@ -194,15 +215,14 @@ def main(argv=None):
     frequencies = tuple(np.geomspace(.025, .25, num=12).tolist())
     policy = training_policy()
     rate, batch_size = policy.learning_rates[0], policy.batches[1]
-    report = dict(dataset=panel.dataset, seed=args.seed, development_sha256=args.receipt_sha256,
-                  official_test_used=False, frequencies=frequencies)
+    report = dict(dataset=panel.dataset, seed=args.seed, development_sha256=checksum, official_test_used=False,
+                  frequencies=frequencies, training_policy=asdict(policy), learning_rate=rate, batch_size=batch_size)
     if args.joint:
         indices = tuple(range(len(folds))) if args.fold_index is None else tuple(args.fold_index)
         if not indices or len(set(indices)) != len(indices) or any(not 0 <= i < len(folds) for i in indices):
             raise ValueError('Expected distinct valid TRAIN fold indices')
         spec = ScalogramSpec(frequencies, WAVELETS)
         report.update(mode='joint', wavelets=spec.wavelets, device=args.device, classes=classes,
-                      training_policy=asdict(policy), learning_rate=rate, batch_size=batch_size,
                       folds=[dict(fold_index=i, **compare_joint(folds[i], classes, spec, device=args.device,
                                                                 seed=args.seed, learning_rate=rate, batch_size=batch_size))
                              for i in indices])
