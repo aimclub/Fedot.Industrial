@@ -13,9 +13,10 @@ from fedot_ind.core.optimizer.mutation_runtime import (
     advisor_allows_plan, install_extension_aware_advisor, interpret_graph_spec,
     load_runtime_operation_catalog, project_for_mutation,
 )
-from fedot_ind.core.optimizer.configuration import MutationPlanningPolicy
+from fedot_ind.core.optimizer.configuration import EvolutionConfig, MutationPlanningPolicy
+from fedot_ind.core.optimizer.IndustrialEvoOptimizer import IndustrialEvoOptimizer
 from fedot_ind.core.optimizer.mutation import mutation_weights
-from fedot_ind.core.optimizer.randomness import operator_random_scope
+from fedot_ind.core.optimizer.randomness import SeededMutation, operator_random_scope
 from fedot_ind.core.optimizer.mutation_planning import (
     AddBranch, AppliedMutation, MutationKind, MutationLimits,
     RawInputSpec, apply_mutation_plan, enumerate_mutation_plans,
@@ -317,6 +318,74 @@ def test_no_admissible_action_does_not_fall_back_to_unconfigured_operations():
     operator, parent = _planned([MutationTypesEnum.single_edge])
     assert operator(parent) == []
     assert operator.last_execution.status is MutationExecutionStatus.NO_ADMISSIBLE_PLAN
+
+
+def _extend(operator, parent, *, rounds=1, attempts=2):
+    executions = []
+    operator.observer = executions.append
+    optimizer = object.__new__(IndustrialEvoOptimizer)
+    optimizer.graph_generation_params = operator.graph_generation_params
+    optimizer.diagnostics_recorder = None
+    optimizer.graph_generation_attempts = rounds
+    optimizer.min_reproduce_attempt = attempts
+    optimizer.evolution_config = EvolutionConfig(random_seed=123)
+    optimizer._parent_selection_attempt = 0
+    optimizer.mutation = SeededMutation(operator, 123, 'mutation')
+    return optimizer._extend_population([parent], 2), executions
+
+
+def test_empty_selected_family_allows_the_next_agent_choice(monkeypatch):
+    actions = [MutationTypesEnum.single_drop, MutationTypesEnum.single_change]
+    operator, parent = _planned(actions)
+    choices = iter(actions)
+    agent = SimpleNamespace(available_actions=actions, choose_action=lambda graph: next(choices))
+    monkeypatch.setattr(operator.operator, '_operator_agent', agent)
+
+    population, executions = _extend(operator, parent)
+
+    assert len(population) == 2
+    assert [execution.action for execution in executions] == ['single_drop', 'single_change']
+    assert executions[0].status is MutationExecutionStatus.NO_PLAN_FOR_ACTION
+    assert not executions[0].planning.truncated
+    assert executions[1].status is MutationExecutionStatus.ACCEPTED
+
+
+def test_truncated_catalog_retries_with_reproducible_next_offset():
+    def run():
+        operator, parent = _planned([MutationTypesEnum.single_change],
+                                    policy=MutationPlanningPolicy(max_candidates=1))
+        operations = {op.name: op for op in operator.catalog.capabilities}
+        # Seed 123 visits the unchanged root first, then its valid replacement.
+        operator.catalog = replace(operator.catalog, capabilities=(operations['ridge'], operations['dtreg']))
+        population, executions = _extend(operator, parent)
+        assert len(population) == 2
+        assert [execution.examined for execution in executions] == [1, 1]
+        assert executions[0].planning.truncated and not executions[0].planning.plans
+        assert not executions[0].parent_exhausted
+        assert population[1].metadata['candidate_randomness']['attempt'] == 1
+        return population[1].metadata['mutation_plan'], [e.planning.catalog_offset for e in executions]
+
+    assert run() == run()
+
+
+def test_truncated_catalog_stops_at_attempt_budget():
+    operator, parent = _planned([MutationTypesEnum.single_change], policy=MutationPlanningPolicy(max_candidates=1))
+    operator.graph_generation_params.advisor.propose_change = lambda node, candidates: []
+    population, executions = _extend(operator, parent, rounds=2, attempts=3)
+    assert population == [parent]
+    assert len(executions) == 6
+    assert all(e.examined == 1 and e.planning.truncated for e in executions)
+
+
+def test_empty_complete_catalog_stops_after_one_attempt():
+    operator, parent = _planned([MutationTypesEnum.single_change])
+    operator.catalog = replace(operator.catalog, capabilities=())
+    population, executions = _extend(operator, parent, rounds=2, attempts=3)
+    assert population == [parent]
+    assert len(executions) == 1
+    assert not executions[0].planning.truncated
+    assert executions[0].parent_exhausted
+    assert executions[0].status is MutationExecutionStatus.NO_ADMISSIBLE_PLAN
 
 
 def test_runtime_verifier_can_reject_a_structurally_valid_plan_once():

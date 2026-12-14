@@ -206,6 +206,7 @@ def advisor_allows_plan(before: GraphSpec, after: GraphSpec, graph, advisor) -> 
 class MutationExecutionStatus(str, Enum):
     ACCEPTED = "accepted"
     SKIPPED = "skipped"
+    NO_PLAN_FOR_ACTION = "no_plan_for_action"
     NO_ADMISSIBLE_PLAN = "no_admissible_plan"
     REJECTED = "rejected"
     UNSUPPORTED_ACTION = "unsupported_action"
@@ -222,6 +223,12 @@ class MutationExecution:
     message: str = ""
     planning: MutationCandidates | None = None
     unavailable_operations: tuple[str, ...] = ()
+
+    @property
+    def parent_exhausted(self) -> bool:
+        # A different catalog offset can expose plans beyond this attempt's cap.
+        return (self.status is MutationExecutionStatus.NO_ADMISSIBLE_PLAN
+                and (self.planning is None or not self.planning.truncated))
 
     def to_record(self):
         return {"schema_version": "industrial_mutation_execution@1", "status": self.status.value,
@@ -364,7 +371,7 @@ class PlannedMutation:
                 self._record(MutationExecution(MutationExecutionStatus.NO_ADMISSIBLE_PLAN,
                              examined=examined,
                              planning=candidates, unavailable_operations=self.catalog.unavailable,
-                             message="No configured positive-weight action has an admissible proposal"))
+                             message="No admissible positive-weight action found within the planning budget"))
                 return None
             action = random.choices([item[0] for item in viable], [item[1] for item in viable], k=1)[0]
         else:
@@ -380,8 +387,12 @@ class PlannedMutation:
             plan = select_mutation_plan(pool, random.getrandbits(64))
             if plan is None:
                 self.operator.agent_experience.collect_experience(parent, action, reward=-1.0)
-                self._record(MutationExecution(MutationExecutionStatus.NO_ADMISSIBLE_PLAN, action=name,
-                                               examined=examined, planning=candidates))
+                # The agent can choose another structural family or a callback next time.
+                alternatives = any(plans_by_kind.values()) or any(
+                    callable(other) and mutation_name(other) not in _STRUCTURAL_KINDS for other in actions)
+                status = (MutationExecutionStatus.NO_PLAN_FOR_ACTION if alternatives
+                          else MutationExecutionStatus.NO_ADMISSIBLE_PLAN)
+                self._record(MutationExecution(status, action=name, examined=examined, planning=candidates))
                 return None
             outcome = enumeration.outcome_for(plan, prepared, self._limits(), self.raw_input)
             if outcome is None:

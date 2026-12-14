@@ -56,7 +56,7 @@ from fedot_ind.core.optimizer.randomness import (
     CandidateRandomness, SeededOperator, install_seeded_operators, operator_random_scope,
 )
 from fedot_ind.core.optimizer.mutation_runtime import (
-    MutationExecutionStatus, PlannedMutation, install_extension_aware_advisor, install_planned_mutation,
+    PlannedMutation, install_extension_aware_advisor, install_planned_mutation,
 )
 from fedot_ind.integration.fedot.evaluation import confirmed_input_from_objective
 from fedot_ind.core.optimizer.graph_validation.adapters import infer_forecast_horizon
@@ -401,8 +401,7 @@ class IndustrialEvoOptimizer(EvoGraphOptimizer):
                 if isinstance(new_ind, Individual):
                     break
                 execution = getattr(self.mutation, 'last_execution', None)
-                if execution is not None and execution.status is MutationExecutionStatus.NO_ADMISSIBLE_PLAN:
-                    # Repeating RNG draws cannot change an empty deterministic plan pool.
+                if execution is not None and execution.parent_exhausted:
                     exhausted_parents.add(id(random_ind))
                     break
             if not isinstance(new_ind, Individual):
