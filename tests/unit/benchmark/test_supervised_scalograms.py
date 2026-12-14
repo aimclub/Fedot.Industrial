@@ -35,6 +35,13 @@ def test_batch_matches_direct_pywavelets_with_known_frequencies_and_order():
     np.testing.assert_array_equal(actual.values, scalograms(panel, replace(spec, batch_objects=32)).values)
 
 
+def test_fractional_object_keys_are_rejected_before_cwt(monkeypatch):
+    panel = replace(_panel().take((1, 0)), rows=np.array([1.1, 1.9]))
+    monkeypatch.setattr(pywt, 'cwt', lambda *args, **kwargs: pytest.fail('CWT ran on invalid keys'))
+    with pytest.raises(ValueError, match='integer object keys'):
+        scalograms(panel, ScalogramSpec((.125, .25)))
+
+
 def test_default_comparison_families_match_the_previous_cwt_view():
     panel = _panel(length=32)
     objects, channels, length = panel.features.shape

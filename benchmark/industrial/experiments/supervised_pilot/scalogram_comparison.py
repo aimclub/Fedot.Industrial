@@ -12,7 +12,7 @@ from sklearn.metrics import accuracy_score, balanced_accuracy_score, log_loss
 from .data import read_development
 from .execution import _folds, write_record
 from .recurrence import METRICS, RecurrenceTransform
-from .scalogram import ScalogramNormalization, ScalogramSpec, scalograms
+from .scalogram import ScalogramNormalization, ScalogramSpec, integer_keys, scalograms
 from .training import LabelCodec, NeuralClassifier, training_policy
 
 
@@ -105,18 +105,18 @@ def _require_fresh_fit(trace, fold, device, comparison):
 
 def _evaluate(fold, classes, spec, device, seed, learning_rate, batch_size):
     codec = LabelCodec(classes)
+    _joint_roles(fold, codec)
     score = ImageInput(fold.score.rows, fold.score.features)
     result = _predict_branch(fold.fit, score, fold.epoch_validation, codec, spec, device=device, seed=seed,
                              learning_rate=learning_rate, batch_size=batch_size)
     _require_fresh_fit(result['training'], fold, device, 'Single')
-    # Keep the original three-way report and metric arithmetic.
-    probabilities = np.asarray(result['probabilities'], dtype=np.float32)
-    return {**result, **_metrics(codec.encode(fold.score.target), probabilities)}
+    probabilities = _probabilities(result, tuple(score.rows), codec.classes)
+    return {**result, **_metrics(_score_labels(fold.score, codec), probabilities)}
 
 
 def _joint_roles(fold, codec):
-    fit, score = tuple(fold.fit.rows), tuple(fold.score.rows)
-    validation = set(fold.epoch_validation)
+    fit, score = integer_keys(fold.fit.rows), integer_keys(fold.score.rows)
+    validation = set(integer_keys(fold.epoch_validation))
     if (fold.fit.dataset != fold.score.dataset or not fit or not score or len(set(fit)) != len(fit)
             or len(set(score)) != len(score) or set(fit).intersection(score)
             or not validation or len(validation) != len(fold.epoch_validation) or not validation < set(fit)):
@@ -126,6 +126,13 @@ def _joint_roles(fold, codec):
     classes = set(range(len(codec.classes)))
     if len(targets) != len(fit) or set(targets[selection]) != classes or set(targets[~selection]) != classes:
         raise ValueError('Both epoch selection roles must contain all frozen classes')
+
+
+def _score_labels(score, codec):
+    labels = codec.encode(score.target)
+    if len(labels) != len(score.rows) or set(labels) != set(range(len(codec.classes))):
+        raise ValueError('Score rows must contain all frozen classes and one label per object')
+    return labels
 
 
 def compare_joint(fold, classes, spec, *, device, seed, learning_rate, batch_size):
@@ -149,9 +156,7 @@ def compare_joint(fold, classes, spec, *, device, seed, learning_rate, batch_siz
     if len(capacity) != 1 or min(capacity) < 1 or len({row['image_shape'][0] for row in branches.values()}) != 1:
         raise ValueError('Joint controls must match trainable parameters and image channels per branch')
 
-    labels = codec.encode(fold.score.target)
-    if len(labels) != len(score.rows) or set(labels) != set(range(len(codec.classes))):
-        raise ValueError('Score rows must contain all frozen classes and one label per object')
+    labels = _score_labels(fold.score, codec)
     arms = dict(recurrence=('recurrence_a',), cwt=('cwt_b',), joint=('recurrence_a', 'cwt_b'),
                 recurrence_pair=('recurrence_a', 'recurrence_b'), cwt_pair=('cwt_a', 'cwt_b'))
     results = {}

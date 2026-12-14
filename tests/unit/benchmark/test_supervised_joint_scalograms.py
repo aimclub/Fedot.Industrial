@@ -110,14 +110,29 @@ def test_joint_cli_pairs_both_singles_and_both_homogeneous_controls(panel, tmp_p
     assert len(calls) == 3 and {call[2] for call in calls} == {folds[0]['score']}
 
 
-def test_joint_rejects_leaked_and_duplicate_roles_before_training(panel, fold, fake_branches):
+def test_both_modes_reject_invalid_roles_before_training(panel, fold, fake_branches):
     calls, _ = fake_branches
     for invalid in (replace(fold, score=panel.take((7, 8, 10, 9))),
                     replace(fold, score=panel.take((11, 8, 10, 8))),
+                    replace(fold, score=replace(fold.score, dataset='Other')),
+                    replace(fold, epoch_validation=(6, 6)),
                     replace(fold, epoch_validation=(6, 11))):
-        with pytest.raises(ValueError, match='disjoint TRAIN fit and score'):
-            comparison.compare_joint(invalid, CLASSES, SPEC, **RECIPE)
+        for compare in (comparison._evaluate, comparison.compare_joint):
+            with pytest.raises(ValueError, match='disjoint TRAIN fit and score'):
+                compare(invalid, CLASSES, SPEC, **RECIPE)
+    for compare in (comparison._evaluate, comparison.compare_joint):
+        with pytest.raises(ValueError, match='epoch selection roles'):
+            compare(replace(fold, epoch_validation=(4, 6)), CLASSES, SPEC, **RECIPE)
+        with pytest.raises(ValueError, match='integer object keys'):
+            compare(replace(fold, score=replace(fold.score, rows=np.array([8.1, 8.9, 10., 11.]))),
+                    CLASSES, SPEC, **RECIPE)
     assert not calls
+
+
+def test_single_rejects_missing_score_class(fold, fake_branches):
+    score = replace(fold.score, target=np.array(['a'] * 4))
+    with pytest.raises(ValueError, match='Score rows'):
+        comparison._evaluate(replace(fold, score=score), CLASSES, SPEC, **RECIPE)
 
 
 def test_single_comparison_rejects_cached_fit_without_writing_training_times(
@@ -159,6 +174,9 @@ def test_joint_rejects_unpaired_results(field, value, error, fold, fake_branches
     monkeypatch.setattr(comparison, '_predict_branch', corrupt)
     with pytest.raises(ValueError, match=error):
         comparison.compare_joint(fold, CLASSES, SPEC, **RECIPE)
+    if field != 'trainable_parameters':
+        with pytest.raises(ValueError, match=error):
+            comparison._evaluate(fold, CLASSES, SPEC, **RECIPE)
 
 
 def test_cwt_preparation_does_not_fit_on_epoch_validation_or_score(fold):

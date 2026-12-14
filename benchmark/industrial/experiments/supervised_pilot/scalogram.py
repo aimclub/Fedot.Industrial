@@ -31,10 +31,17 @@ class ScalogramBatch:
     values: np.ndarray
 
 
+def integer_keys(rows):
+    if any(not isinstance(key, (int, np.integer)) or isinstance(key, bool) for key in rows):
+        raise ValueError('CWT requires integer object keys')
+    return tuple(map(int, rows))
+
+
 def scalograms(panel, spec):
+    rows = integer_keys(panel.rows)
     features = np.asarray(panel.features, dtype=np.float32)
     if (features.ndim != 3 or not features.shape[0] or not features.shape[1] or features.shape[2] < 2
-            or len(panel.rows) != len(features) or len(set(panel.rows)) != len(features)
+            or len(rows) != len(features) or len(set(rows)) != len(features)
             or not np.isfinite(features).all()):
         raise ValueError('CWT requires finite (objects, channels, time) with unique object keys and at least two points')
     objects, channels, length = features.shape
@@ -60,7 +67,7 @@ def scalograms(panel, spec):
     if not np.isfinite(images).all():
         raise ValueError('CWT produced non-finite powers')
     planes = tuple((name, channel) for name in spec.wavelets for channel in range(channels))
-    return ScalogramBatch(tuple(map(int, panel.rows)), spec.frequencies, planes, images)
+    return ScalogramBatch(rows, spec.frequencies, planes, images)
 
 
 @dataclass(frozen=True)
