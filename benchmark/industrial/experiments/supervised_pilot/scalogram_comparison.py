@@ -37,9 +37,9 @@ class ImageInput:
     features: np.ndarray
 
 
-def _images(fit_panel, score_panel, epoch_validation, spec):
+def _images(fit_panel, score_panel, epoch_validation, spec, *, fit_target):
     if spec is None:
-        fit_data = create_data(fit_panel.features, target=fit_panel.target, task='classification', data_type='ts',
+        fit_data = create_data(fit_panel.features, target=fit_target, task='classification', data_type='ts',
                                use_cache=False)
         score_data = create_data(score_panel.features, from_data=fit_data, use_cache=False)
         transform = RecurrenceTransform(True, *fit_data.features.shape[1:])
@@ -56,7 +56,8 @@ def _images(fit_panel, score_panel, epoch_validation, spec):
 
 def _predict_branch(fit_panel, score_panel, epoch_validation, codec, spec, *, device, seed, learning_rate, batch_size):
     prep = perf_counter()
-    fit, score, image_shape = _images(fit_panel, score_panel, epoch_validation, spec)
+    fit_target = codec.encode(fit_panel.target)
+    fit, score, image_shape = _images(fit_panel, score_panel, epoch_validation, spec, fit_target=fit_target)
     prep_seconds = perf_counter() - prep
     config = dict(channels=fit_panel.features.shape[1], length=fit_panel.features.shape[2],
                   class_count=len(codec.classes),
@@ -69,7 +70,7 @@ def _predict_branch(fit_panel, score_panel, epoch_validation, codec, spec, *, de
         torch.cuda.init()
         torch.cuda.reset_peak_memory_stats(device)
     started = perf_counter()
-    model.fit(config['fit_rows'], fit, codec.encode(fit_panel.target), config)
+    model.fit(config['fit_rows'], fit, fit_target, config)
     if cuda:
         torch.cuda.synchronize(device)
     fitted = perf_counter()

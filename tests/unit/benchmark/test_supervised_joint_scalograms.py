@@ -139,9 +139,12 @@ def test_comparison_uses_development_digest_from_the_seal(panel, tmp_path):
         comparison._sealed_development(tmp_path, panel.dataset)
 
 
-def test_recurrence_control_encodes_fedot_prepared_panels(fold, monkeypatch):
+@pytest.mark.parametrize('first_class', ['a', 'NA'])
+def test_recurrence_control_encodes_fedot_prepared_panels(fold, monkeypatch, first_class):
+    fit_panel = replace(fold.fit, target=np.where(fold.fit.target == 'a', first_class, 'b'))
+    fit_target = comparison.LabelCodec((first_class, 'b')).encode(fit_panel.target)
     score = comparison.ImageInput(fold.score.rows, fold.score.features)
-    prepared = create_data(fold.fit.features, target=fold.fit.target, task='classification', data_type='ts',
+    prepared = create_data(fit_panel.features, target=fit_target, task='classification', data_type='ts',
                            use_cache=False)
     prepared_score = create_data(score.features, from_data=prepared, use_cache=False)
     expected = RecurrenceTransform(True, *prepared.features.shape[1:])
@@ -153,7 +156,8 @@ def test_recurrence_control_encodes_fedot_prepared_panels(fold, monkeypatch):
             return super().transform(features)
 
     monkeypatch.setattr(comparison, 'RecurrenceTransform', ObservedTransform)
-    fit, predict, shape = comparison._images(fold.fit, score, fold.epoch_validation, spec=None)
+    fit, predict, shape = comparison._images(fit_panel, score, fold.epoch_validation, spec=None, fit_target=fit_target)
+    assert len(fit) == len(fit_panel.rows)
     assert len(calls) == 2 and all(value.dtype == np.float32 for value in calls)
     np.testing.assert_array_equal(calls[0], prepared.features)
     np.testing.assert_array_equal(calls[1], prepared_score.features)
@@ -233,11 +237,12 @@ def test_joint_rejects_unpaired_results(field, value, error, fold, fake_branches
 
 def test_cwt_preparation_does_not_fit_on_epoch_validation_or_score(fold):
     score = comparison.ImageInput(fold.score.rows, fold.score.features)
-    fit, _, _ = comparison._images(fold.fit, score, fold.epoch_validation, SPEC)
+    fit_target = comparison.LabelCodec(CLASSES).encode(fold.fit.target)
+    fit, _, _ = comparison._images(fold.fit, score, fold.epoch_validation, SPEC, fit_target=fit_target)
     changed = replace(fold.fit, features=fold.fit.features.copy())
     changed.features[-2:] *= 100
     different, _, _ = comparison._images(changed, replace(score, features=score.features * 100),
-                                         fold.epoch_validation, SPEC)
+                                         fold.epoch_validation, SPEC, fit_target=fit_target)
     np.testing.assert_array_equal(fit[:-2], different[:-2])
     assert not np.array_equal(fit[-2:], different[-2:])
 
