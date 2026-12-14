@@ -11,7 +11,7 @@ from .evaluation.forecasting_metrics import (
 import importlib
 import inspect
 import math
-from dataclasses import dataclass
+from dataclasses import KW_ONLY, dataclass, fields
 from pathlib import Path
 from typing import Any, Callable
 
@@ -1584,6 +1584,13 @@ class NeuralForecastingHeadModel(ForecastingModelAdapter):
     name: str = 'NeuralForecastHead'
     tags: tuple[str, ...] = ('baseline', 'forecasting', 'neural_forecaster')
     optional: bool = False
+    _: KW_ONLY
+    device: str | None = None
+    scheduler_patience: int | None = None
+    scheduler_factor: float | None = None
+    scheduler_min_lr: float | None = None
+    early_stopping_patience: int | None = None
+    early_stopping_min_delta: float | None = None
 
     def availability(self) -> tuple[RunStatus, str]:
         """Check whether torch and neural head runtime are available."""
@@ -1594,10 +1601,7 @@ class NeuralForecastingHeadModel(ForecastingModelAdapter):
     def forecast(self, series_record: ForecastingSeriesRecord) -> tuple[np.ndarray, dict[str, Any]]:
         """Run a neural forecasting head on train values and return diagnostics."""
         train = np.asarray(series_record.train_values, dtype=float)
-        params = {
-            key: value for key, value in self.__dict__.items()
-            if key not in {'name', 'tags', 'optional', 'stage_tuning_runtime', 'neural_model_name'}
-        }
+        params = _neural_head_params(vars(self))
         run_result = run_neural_forecast_head_on_series(
             self.neural_model_name,
             time_series=train,
@@ -1621,6 +1625,16 @@ class NeuralForecastingHeadModel(ForecastingModelAdapter):
             runtime_config=self.stage_tuning_runtime,
         )
         return forecast[:series_record.forecast_horizon], metadata
+
+
+_NEURAL_HEAD_FIELDS = {field.name for field in fields(NeuralForecastingHeadModel)} - {
+    'name', 'tags', 'optional', 'stage_tuning_runtime', 'neural_model_name',
+}
+
+
+def _neural_head_params(params: dict[str, Any]) -> dict[str, Any]:
+    """Keep declared head options only; the neural runtime owns their defaults."""
+    return {key: value for key, value in params.items() if key in _NEURAL_HEAD_FIELDS and value is not None}
 
 
 @dataclass
@@ -1706,16 +1720,13 @@ def build_model_adapter(spec: ModelSpec) -> ForecastingModelAdapter:
     if adapter_name in {'havok', 'havok_forecaster'}:
         return _instantiate_model_adapter(HAVOKModel, spec, ('baseline', 'forecasting', 'havok'))
     if adapter_name in {'patch_tst_model', 'tst_model', 'tcn_model', 'deepar_model', 'nbeats_model'}:
-        filtered_params = {
-            key: value
-            for key, value in dict(spec.params).items()
-            if key in set(inspect.signature(NeuralForecastingHeadModel).parameters)
-        }
         return NeuralForecastingHeadModel(
             neural_model_name=adapter_name,
             name=spec.display_name,
             tags=spec.tags or ('baseline', 'forecasting', 'neural_forecaster'),
-            **filtered_params,
+            optional=spec.optional,
+            stage_tuning_runtime=spec.params.get('stage_tuning_runtime'),
+            **_neural_head_params(spec.params),
         )
     if adapter_name == 'naive_last_value':
         return NaiveLastValueModel(name=spec.display_name, tags=spec.tags or ('baseline', 'forecasting'))
