@@ -122,6 +122,37 @@ def test_terminal_success_is_published_only_after_attempt_is_recorded(clock, coo
         assert result.value == expected
 
 
+@pytest.mark.parametrize('coordinator', [False, True])
+@pytest.mark.parametrize('stop', ['cancel', 'candidate', 'total'])
+def test_attempt_observer_cannot_publish_past_either_deadline(clock, coordinator, stop):
+    session = _ControlledSession(1, set())
+    token = executors.CancellationToken()
+    publish = Mock()
+    attempts = []
+    plan, staged = _plan(('one',), lambda _, receipt: receipt, 1,
+                         candidate_timeout_seconds=1. if stop == 'candidate' else 2.,
+                         total_timeout_seconds=1. if stop == 'total' else 2.)
+
+    def record(attempt):
+        attempts.append(attempt)
+        if stop == 'cancel':
+            token.cancel()
+        else:
+            clock.now = 1.
+
+    result, = module.execute_dask_plan(plan, ('receipt',), abs, session=session,
+                                       stages=staged if coordinator else None, cancellation=token,
+                                       on_attempt=record, on_success=publish)
+
+    assert len(attempts) == 1
+    assert attempts[0].status is ExecutionStatus.SUCCEEDED
+    assert result.status is (ExecutionStatus.CANCELLED if stop == 'cancel' else ExecutionStatus.TIMED_OUT)
+    assert result.candidate_id == 'one'
+    assert result.value is None
+    assert result.error is not None
+    publish.assert_not_called()
+
+
 def test_slow_finalizer_does_not_block_independent_candidate_deadlines(clock, monkeypatch):
     session = _ControlledSession(1, {'slow-worker'})
     started, interrupted = Event(), Event()

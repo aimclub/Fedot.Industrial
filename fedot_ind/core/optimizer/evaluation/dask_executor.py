@@ -496,10 +496,14 @@ def _run_loop(session, plan, payloads, evaluate, token, deadline, config, on_att
             on_attempt(DaskAttempt(uid, work.attempt + 1, flight.worker, result.status))
         if retry:
             pending.appendleft(work.retry(monotonic()))
-        else:
-            if on_success is not None and result.status is ExecutionStatus.SUCCEEDED:
+            return
+        if result.status is ExecutionStatus.SUCCEEDED:
+            reason = finalization_stop(flight.started)
+            if reason is not None:
+                result = _failed(flight.task, reason[0], flight.started, *reason[1:])
+            elif on_success is not None:
                 on_success(result)
-            results[uid] = result
+        results[uid] = result
 
     def record_finalization(uid, result):
         item = finalizing.pop(uid)
@@ -707,6 +711,8 @@ def execute_dask_plan(plan, payloads, evaluate, *, config=None, cancellation=Non
     first submission and never reset between attempts. All payloads are trusted
     local Python objects, not untrusted network requests.
 
+    An attempt is reported before accepting its successful result. Cancellation
+    and deadlines are checked again before calling the success observer.
     Deadlines bound result acceptance, not teardown. Workers are cleaned up
     before joining any still-running coordinator finalizer.
     """
