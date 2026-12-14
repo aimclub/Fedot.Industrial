@@ -441,13 +441,13 @@ def _run_loop(session, plan, payloads, evaluate, token, deadline, config, on_att
                 if result.status is ExecutionStatus.SUCCEEDED and not work.final:
                     pending.append(work.advance(result.value, monotonic()))
                 else:
-                    if on_success is not None and result.status is ExecutionStatus.SUCCEEDED:
-                        on_success(result)
                     if on_attempt is not None:
                         on_attempt(DaskAttempt(uid, work.attempt + 1, flight.worker, result.status))
                     if retry_worker_failure(result, work.attempt, config.retries):
                         pending.appendleft(work.retry(monotonic()))
                     else:
+                        if on_success is not None and result.status is ExecutionStatus.SUCCEEDED:
+                            on_success(result)
                         results[uid] = result
             busy = [flight.worker for flight in active.values()] + list(interruptions.pending)
             workers = session.available_workers(busy)

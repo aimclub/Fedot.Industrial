@@ -4,7 +4,7 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
-from benchmark.industrial.experiments.supervised_pilot import tsc_v3_search, tsc_work_dispatch
+from benchmark.industrial.experiments.supervised_pilot import dag_runtime, tsc_v3_search, tsc_work_dispatch
 from benchmark.industrial.experiments.supervised_pilot.dag import DagNode, SupervisedDag
 from benchmark.industrial.experiments.supervised_pilot.data import Panel
 from benchmark.industrial.experiments.supervised_pilot.runtime import ValidationFold
@@ -229,6 +229,81 @@ def test_cache_schedules_only_missing_members_of_shared_dag(packet):
     assert counts == ReuseCounts(6, 4, 2)
     assert len(hits) == 2 and len(todo) == 2
     assert all(len(unit.members) == 1 and unit.members[0].job.recipe for unit in todo)
+
+
+def _independent_dags(packet):
+    task, job = packet[0][0]
+    original = packet[1]
+    good = replace(original, nodes=tuple(replace(node, operation='logreg') if node.key == 'rf' else node
+                                         for node in original.nodes))
+    return tuple((replace(task, candidate_id=name), replace(job, graph=TscGraph.of((part,))))
+                 for name, part in (('good', good), ('bad', original)))
+
+
+def test_dag_group_salvages_independent_root_after_a_model_error(monkeypatch, packet):
+    jobs = _independent_dags(packet)
+    head = dag_runtime._head
+
+    def selected_failure(node, seed, settings=None):
+        if node.operation == 'pilot_rf':
+            raise ValueError('only the forest failed')
+        return head(node, seed, settings)
+
+    monkeypatch.setattr(dag_runtime, '_head', selected_failure)
+    work = plan_tsc_work(jobs)
+    assert all(len(item.members) == 2 for item in work.work)
+    plan = DaskEvaluationPlan(tuple(task for task, _ in jobs))
+    monkeypatch.setattr(tsc_work_dispatch, 'execute_dask_plan', _run_stages_locally)
+    accelerator = PilotAccelerator(AcceleratorBudget(2, 200), 100)
+    good, bad = execute_tsc_work(plan, work, session=None, accelerator=accelerator)
+    assert good.status is ExecutionStatus.SUCCEEDED and good.value == dict(
+        evaluate_tsc(*jobs[0]), peak_reserved_mib=None)
+    assert bad.status is ExecutionStatus.FAILED and bad.error.message == 'only the forest failed'
+
+
+def test_cached_root_completes_before_a_failed_missing_root(monkeypatch, packet):
+    jobs = _independent_dags(packet)
+    accelerator = PilotAccelerator(AcceleratorBudget(2, 200), 100)
+    cache, published = TscWorkCache(), []
+    monkeypatch.setattr(tsc_work_dispatch, 'execute_dask_plan', _run_stages_locally)
+    (first,) = execute_tsc_work(DaskEvaluationPlan((jobs[0][0],)), plan_tsc_work(jobs[:1]),
+                               session=None, accelerator=accelerator, cache=cache)
+
+    def missing_executor(inner, payloads, _evaluate, **kwargs):
+        assert [row.candidate_id for row in published] == ['good']
+        assert all(len(unit.members) == 1 and unit.members[0].part == packet[1] for _, unit in payloads)
+        return tuple(ExecutionResult(task.candidate_id, ExecutionStatus.WORKER_FAILED, 1.,
+                                     error=ExecutionError('WorkerLost', 'injected')) for task in inner.tasks)
+
+    monkeypatch.setattr(tsc_work_dispatch, 'execute_dask_plan', missing_executor)
+    good, bad = execute_tsc_work(DaskEvaluationPlan(tuple(task for task, _ in jobs)), plan_tsc_work(jobs),
+                                 session=None, accelerator=accelerator, cache=cache, on_success=published.append)
+    assert good.value == first.value
+    assert bad.status is ExecutionStatus.WORKER_FAILED
+    assert [row.candidate_id for row in published] == ['good']
+
+
+def test_cached_predictions_do_not_allow_late_coordinator_success(monkeypatch, packet):
+    jobs = _independent_dags(packet)[:1]
+    plan, work = DaskEvaluationPlan((jobs[0][0],)), plan_tsc_work(jobs)
+    cache, published = TscWorkCache(), []
+    accelerator = PilotAccelerator(AcceleratorBudget(2, 200), 100)
+    monkeypatch.setattr(tsc_work_dispatch, 'execute_dask_plan', _run_stages_locally)
+    execute_tsc_work(plan, work, session=None, accelerator=accelerator, cache=cache)
+    clock = [0.]
+    score = tsc_work_dispatch.score_group
+
+    def overrun(*args):
+        result = score(*args)
+        clock[0] += 2.
+        return result
+
+    monkeypatch.setattr(tsc_work_dispatch, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(tsc_work_dispatch, 'score_group', overrun)
+    monkeypatch.setattr(tsc_work_dispatch, 'execute_dask_plan', lambda *args, **kwargs: pytest.fail('cache only'))
+    (result,) = execute_tsc_work(replace(plan, total_timeout_seconds=1.), work, session=None,
+                                 accelerator=accelerator, cache=cache, on_success=published.append)
+    assert result.status is ExecutionStatus.TIMED_OUT and not published
 
 
 def test_cache_budget_keeps_independent_copy_and_uses_least_recently_used_policy():

@@ -6,7 +6,7 @@ from enum import Enum
 from functools import partial
 from time import monotonic
 
-from fedot_ind.core.optimizer.evaluation.contracts import EvaluationTask, ExecutionResult, ExecutionStatus
+from fedot_ind.core.optimizer.evaluation.contracts import ExecutionError, EvaluationTask, ExecutionResult, ExecutionStatus
 from fedot_ind.core.optimizer.evaluation.dask_executor import execute_dask_plan
 from fedot_ind.core.optimizer.evaluation.dask_stages import DaskStages, EvaluationStage
 from fedot_ind.core.optimizer.evaluation.executors import _invoke
@@ -20,7 +20,7 @@ from .staged import PreparedCandidate, _prepare_head, fit_heads
 from .training import LabelCodec
 from .tsc_cpu_packing import CpuBatch, CpuPackingPolicy, dispatch_counts, pack_cpu_work
 from .tsc_feature_prefix import fit_prefix, fit_prefix_head, quantile_prefix
-from .tsc_runtime_v3 import TscJob, _dag_prediction, linear_output, validate_job
+from .tsc_runtime_v3 import TscJob, _dag_prediction, classical_dag_output, linear_output, validate_job
 from .tsc_space_v3 import _component_key
 from .tsc_work_cache import ReuseCounts, fold_key, work_key
 
@@ -161,11 +161,19 @@ def _classical(payload, *, prefix_store=None):
                     prefix_store[prefix] = fit_prefix(first, unit.fold, codec, task.seed)
                 return _Outputs((fit_prefix_head(first, unit.fold, codec, task.seed, prefix_store[prefix]),))
             return _Outputs((linear_output(first.part, first.job, unit.fold, codec, task.seed),))
-        predictions, _ = evaluate_shared_dags(
-            tuple(member.part for member in unit.members), unit.fold, first.job.classes, task.seed,
-            settings=tuple(member.job.settings(member.part) for member in unit.members),
-        )
-    return _Outputs(tuple(_dag_prediction(prediction, unit.fold, codec) for prediction in predictions))
+        try:
+            predictions, _ = evaluate_shared_dags(
+                tuple(member.part for member in unit.members), unit.fold, first.job.classes, task.seed,
+                settings=tuple(member.job.settings(member.part) for member in unit.members),
+            )
+            return _Outputs(tuple(_dag_prediction(prediction, unit.fold, codec) for prediction in predictions))
+        except Exception:
+            if len(unit.members) == 1:
+                raise
+            # Retry isolated roots only after a failed shared run. One bad root need not block the rest.
+            results = tuple(_invoke(task, member, lambda item: classical_dag_output(
+                item.part, item.job, unit.fold, codec, task.seed)) for member in unit.members)
+            return _Outputs(tuple(row.value if row.status is ExecutionStatus.SUCCEEDED else row for row in results))
 
 
 def _classical_batch(payload):
@@ -197,8 +205,12 @@ def _neural(prepared, *, reserve, deterministic_cuda):
     return _Outputs(receipt.folds[0][0], receipt.peak_reserved_mib)
 
 
+def _references(candidate):
+    return tuple(dict.fromkeys(ref for group in candidate.groups for row in group.references for ref in row))
+
+
 def _dependencies(candidate):
-    return tuple(dict.fromkeys(ref.work_id for group in candidate.groups for row in group.references for ref in row))
+    return tuple(dict.fromkeys(ref.work_id for ref in _references(candidate)))
 
 
 def _assemble(candidate, results, elapsed):
@@ -212,6 +224,9 @@ def _assemble(candidate, results, elapsed):
     for group in candidate.groups:
         predictions = tuple(tuple(results[ref.work_id].value.items[ref.index] for ref in row)
                             for row in group.references)
+        failure = next((item for row in predictions for item in row if isinstance(item, ExecutionResult)), None)
+        if failure is not None:
+            return replace(failure, candidate_id=candidate.task.candidate_id, duration_seconds=elapsed)
         scores.append(score_group(candidate.job, codec, group.folds, predictions))
     peaks = (results[item].value.peak_reserved_mib for item in required)
     value = _evaluation_value(scores, regression=False)
@@ -219,23 +234,50 @@ def _assemble(candidate, results, elapsed):
     return ExecutionResult(candidate.task.candidate_id, ExecutionStatus.SUCCEEDED, elapsed, value)
 
 
-def _success_observer(candidates, publish, started):
-    finished, available, awaiting = {}, {}, {}
+def _timeout(task, started):
+    return ExecutionResult(task.candidate_id, ExecutionStatus.TIMED_OUT, monotonic() - started,
+                           error=ExecutionError('PacketDeadline', 'Shared TSC packet deadline elapsed'))
+
+
+def _finish(candidate, available, started, deadline):
+    now = monotonic()
+    if deadline is not None and now >= deadline:
+        return _timeout(candidate.task, started)
+    try:
+        result = _assemble(candidate, available, now - started)
+    except Exception as error:
+        return ExecutionResult(candidate.task.candidate_id, ExecutionStatus.FAILED, monotonic() - started,
+                               error=ExecutionError(type(error).__name__, str(error)))
+    if deadline is not None and monotonic() >= deadline:
+        return _timeout(candidate.task, started)
+    return replace(result, duration_seconds=monotonic() - started)
+
+
+def _success_observer(candidates, publish, started, deadline):
+    finished, available, references = {}, {}, {}
     by_work = defaultdict(list)
     for candidate in candidates:
         key = candidate.task.candidate_id
-        awaiting[key] = set(_dependencies(candidate))
-        for item in awaiting[key]:
+        references[key] = _references(candidate)
+        for item in _dependencies(candidate):
             by_work[item].append(candidate)
+
+    def pending(ref):
+        row = available.get(ref.work_id)
+        return row is None or (row.status is ExecutionStatus.SUCCEEDED and row.value.items[ref.index] is None)
 
     def receive(row):
         available[row.candidate_id] = row
         for candidate in by_work[row.candidate_id]:
             key = candidate.task.candidate_id
-            awaiting[key].discard(row.candidate_id)
-            if not awaiting[key] and key not in finished:
-                finished[key] = _assemble(candidate, available, monotonic() - started)
-                publish(finished[key])
+            if any(map(pending, references[key])):
+                continue
+            if key in finished and row.status is ExecutionStatus.SUCCEEDED:
+                continue
+            result = _finish(candidate, available, started, deadline)
+            if publish is not None and result.status is ExecutionStatus.SUCCEEDED:
+                publish(result)
+            finished[key] = result
 
     return receive, finished
 
@@ -245,19 +287,41 @@ class _CachedUnit:
     keys: tuple[str, ...]
     cached: tuple
 
-    def restore(self, fresh, cache):
+    def restore(self, fresh, cache=None):
         iterator = iter(fresh)
         outputs = []
         for key, prediction in zip(self.keys, self.cached, strict=True):
             if prediction is None:
                 item = next(iterator)
-                cache.put(key, item[0])
+                if cache is not None and not isinstance(item, ExecutionResult):
+                    cache.put(key, item[0])
             else:
                 item = (prediction, None, False)
             outputs.append(item)
         if next(iterator, None) is not None:
             raise ValueError('Too many results for the requested classical components')
         return _Outputs(tuple(outputs))
+
+    def complete(self, row):
+        if row.status is ExecutionStatus.SUCCEEDED:
+            return replace(row, value=self.restore(row.value.items))
+        if any(value is not None for value in self.cached):
+            missing = (row for value in self.cached if value is None)
+            return ExecutionResult(row.candidate_id, ExecutionStatus.SUCCEEDED, row.duration_seconds,
+                                   self.restore(missing))
+        return row
+
+    def ready(self, key):
+        if not any(value is not None for value in self.cached):
+            return None
+        values = tuple(None if value is None else (value, None, False) for value in self.cached)
+        return ExecutionResult(key, ExecutionStatus.SUCCEEDED, 0., _Outputs(values))
+
+    def remember(self, row, cache):
+        if row.status is ExecutionStatus.SUCCEEDED:
+            for key, previous, item in zip(self.keys, self.cached, row.value.items, strict=True):
+                if previous is None and not isinstance(item, ExecutionResult):
+                    cache.put(key, item[0])
 
 
 def _partition_reuse(units, cache):
@@ -313,6 +377,7 @@ def execute_tsc_work(plan, work, *, session, accelerator, on_stage=None, on_atte
         packing = CpuPackingPolicy.combined if optimize_cpu else CpuPackingPolicy.disabled
     packing = CpuPackingPolicy(packing)
     started = monotonic()
+    deadline = None if plan.total_timeout_seconds is None else started + plan.total_timeout_seconds
     units, cached, results, reuse = _partition_reuse(work.work, cache)
     if on_reuse is not None:
         on_reuse(reuse)
@@ -322,25 +387,25 @@ def execute_tsc_work(plan, work, *, session, accelerator, on_stage=None, on_atte
     if on_dispatch is not None:
         on_dispatch(dispatch_counts(units, scheduled))
     payloads = tuple((item.task, item) for item in scheduled)
-    derived = replace(plan, tasks=tuple(task for task, _ in payloads))
     reserve = accelerator.stage_mib
     fit = partial(_neural, reserve=reserve, deterministic_cuda=deterministic)
     chains = tuple((EvaluationStage('prepare', _prepare), EvaluationStage('neural', fit, reserve)) if item.neural
                    else (EvaluationStage('classical', _classical_batch if isinstance(item, CpuBatch) else _classical),)
                    for item in scheduled)
-    receive, published = (None, {}) if on_success is None else _success_observer(
-        work.candidates, on_success, started)
-    if receive is not None:
-        for row in results.values():
+    receive, published = _success_observer(work.candidates, on_success, started, deadline)
+    for row in results.values():
+        receive(row)
+    for key, entry in cached.items():
+        row = entry.ready(key)
+        if row is not None:
             receive(row)
 
     def complete(row):
         entry = cached.get(row.candidate_id)
-        if entry is not None and row.status is ExecutionStatus.SUCCEEDED:
-            row = replace(row, value=entry.restore(row.value.items, cache))
+        if entry is not None:
+            row = entry.complete(row)
         results[row.candidate_id] = row
-        if receive is not None and row.status is ExecutionStatus.SUCCEEDED:
-            receive(row)
+        receive(row)
 
     durations = defaultdict(float)
     observed = set()
@@ -358,7 +423,12 @@ def execute_tsc_work(plan, work, *, session, accelerator, on_stage=None, on_atte
         if on_stage is not None:
             on_stage(event)
 
-    if scheduled:
+    remaining = None if deadline is None else deadline - monotonic()
+    if scheduled and remaining is not None and remaining <= 0:
+        for item in scheduled:
+            received(_timeout(item.task, started))
+    elif scheduled:
+        derived = replace(plan, tasks=tuple(task for task, _ in payloads), total_timeout_seconds=remaining)
         rows = execute_dask_plan(derived, payloads, _classical, session=session, on_stage=observe,
                                  on_attempt=on_attempt, on_success=received,
                                  stages=DaskStages(chains, accelerator.budget))
@@ -373,6 +443,9 @@ def execute_tsc_work(plan, work, *, session, accelerator, on_stage=None, on_atte
                     for unit, result in zip(item.units, row.value, strict=True):
                         if result.status is ExecutionStatus.SUCCEEDED:
                             timings.observe(unit, result.duration_seconds)
-    elapsed = monotonic() - started
-    return tuple(published[candidate.task.candidate_id] if candidate.task.candidate_id in published
-                 else _assemble(candidate, results, elapsed) for candidate in work.candidates)
+    outcomes = tuple(published[candidate.task.candidate_id] if candidate.task.candidate_id in published
+                     else _finish(candidate, results, started, deadline) for candidate in work.candidates)
+    if deadline is None or monotonic() < deadline:
+        for key, entry in cached.items():
+            entry.remember(results[key], cache)
+    return outcomes
