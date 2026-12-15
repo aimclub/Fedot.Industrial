@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from enum import Enum
 
 from .data import canonical_bytes, digest
+from .tsc_riemann import RIEMANN_OPERATIONS
 
 
 class Kind(str, Enum):
@@ -26,6 +27,7 @@ _FEATURES = frozenset({Kind.FEATURES})
 OPERATIONS = {
     'input': Operation(frozenset(), Kind.PANEL, 0, 0),
     'recurrence_rqa': Operation(frozenset({Kind.PANEL}), Kind.FEATURES),
+    **{name: Operation(frozenset({Kind.PANEL}), Kind.FEATURES) for name in RIEMANN_OPERATIONS},
     'feature_scale': Operation(_FEATURES, Kind.FEATURES),
     'feature_join': Operation(_FEATURES, Kind.FEATURES, 2, 3),
     'logreg': Operation(_FEATURES, Kind.PROBABILITIES, tunable=True),
@@ -76,6 +78,8 @@ class SupervisedDag:
             raise ValueError('DAG root must be a prediction')
         if sum(node.operation == 'input' for node in order) != 1:
             raise ValueError('A DAG requires exactly one input panel')
+        if order[-1].kind is Kind.VALUES and any(node.operation == RIEMANN_OPERATIONS[1] for node in order):
+            raise ValueError('Class-centre Riemann features require a classification DAG')
 
     def topological(self):
         nodes = {node.key: node for node in self.nodes}
