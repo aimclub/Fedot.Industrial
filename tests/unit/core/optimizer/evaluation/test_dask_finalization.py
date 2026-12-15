@@ -87,6 +87,72 @@ def test_finalizer_failure_is_not_retried_and_outcomes_keep_plan_order(clock):
     assert [(a.candidate_id, a.number) for a in attempts] == [('second', 1), ('first', 1)]
 
 
+@pytest.mark.parametrize('coordinator', [False, True])
+@pytest.mark.parametrize('journal_fails', [False, True])
+def test_terminal_success_is_published_only_after_attempt_is_recorded(clock, coordinator, journal_fails):
+    session = _ControlledSession(1, set())
+    task = EvaluationTask('one')
+    plan = DaskEvaluationPlan((task,))
+    stages = None
+    expected = 'receipt'
+    if coordinator:
+        expected = 'RECEIPT'
+        _, stages = _plan(('one',), lambda _, receipt: receipt.upper(), 1)
+    events = []
+
+    def record(attempt):
+        events.append(('attempt', attempt.candidate_id, attempt.status))
+        if journal_fails:
+            raise OSError('attempt journal is unavailable')
+
+    def publish(result):
+        events.append(('success', result.candidate_id, result.status))
+
+    result, = module.execute_dask_plan(plan, ('receipt',), abs, session=session, stages=stages,
+                                       on_attempt=record, on_success=publish)
+
+    assert events[:1] == [('attempt', 'one', ExecutionStatus.SUCCEEDED)]
+    if journal_fails:
+        assert len(events) == 1
+        assert result.status is ExecutionStatus.WORKER_FAILED
+        assert result.error == ExecutionError('OSError', 'attempt journal is unavailable')
+    else:
+        assert events[1:] == [('success', 'one', ExecutionStatus.SUCCEEDED)]
+        assert result.status is ExecutionStatus.SUCCEEDED
+        assert result.value == expected
+
+
+@pytest.mark.parametrize('coordinator', [False, True])
+@pytest.mark.parametrize('stop', ['cancel', 'candidate', 'total'])
+def test_attempt_observer_cannot_publish_past_either_deadline(clock, coordinator, stop):
+    session = _ControlledSession(1, set())
+    token = executors.CancellationToken()
+    publish = Mock()
+    attempts = []
+    plan, staged = _plan(('one',), lambda _, receipt: receipt, 1,
+                         candidate_timeout_seconds=1. if stop == 'candidate' else 2.,
+                         total_timeout_seconds=1. if stop == 'total' else 2.)
+
+    def record(attempt):
+        attempts.append(attempt)
+        if stop == 'cancel':
+            token.cancel()
+        else:
+            clock.now = 1.
+
+    result, = module.execute_dask_plan(plan, ('receipt',), abs, session=session,
+                                       stages=staged if coordinator else None, cancellation=token,
+                                       on_attempt=record, on_success=publish)
+
+    assert len(attempts) == 1
+    assert attempts[0].status is ExecutionStatus.SUCCEEDED
+    assert result.status is (ExecutionStatus.CANCELLED if stop == 'cancel' else ExecutionStatus.TIMED_OUT)
+    assert result.candidate_id == 'one'
+    assert result.value is None
+    assert result.error is not None
+    publish.assert_not_called()
+
+
 def test_slow_finalizer_does_not_block_independent_candidate_deadlines(clock, monkeypatch):
     session = _ControlledSession(1, {'slow-worker'})
     started, interrupted = Event(), Event()
