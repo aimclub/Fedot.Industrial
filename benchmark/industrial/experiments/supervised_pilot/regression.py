@@ -8,7 +8,7 @@ import numpy as np
 from sklearn.model_selection import GroupKFold, GroupShuffleSplit, KFold, ShuffleSplit, TimeSeriesSplit
 from torch import nn
 
-from ...datasets.local_io import _ordered_axis, _parse_timestamped_dimension, _split_ts_dimension_parts, load_local_ts_cases
+from ...datasets.local_io import load_local_ts_cases
 from ...protocols.schema import ProtocolError
 from .data import DataSplits, InnerFold, Panel, _ids, _snapshot, digest
 from .training import NeuralClassifier
@@ -53,8 +53,7 @@ def _train_snapshot(root, name, asset):
     return _snapshot(root, asset)
 
 
-def _read_panel(path, content, name):
-    cases, target, metadata = load_local_ts_cases(path, content=content)
+def _regression_panel(name, cases, target, metadata):
     if metadata['target_type'] != 'regression' or not metadata['uniform_channel_layout']:
         raise ProtocolError('Expected a uniform time-series panel with a scalar regression target')
     features = np.asarray(cases, dtype=float)
@@ -64,7 +63,8 @@ def _read_panel(path, content, name):
 
 
 def load_regression_train(root, name, asset):
-    return _read_panel(*_train_snapshot(root, name, asset), name)
+    path, content = _train_snapshot(root, name, asset)
+    return _regression_panel(name, *load_local_ts_cases(path, content=content))
 
 
 def exact_series_evidence(panel, source):
@@ -78,25 +78,22 @@ def exact_series_evidence(panel, source):
 def observed_temporal_panel(root, name, asset):
     """Use absolute windows from TRAIN; overlapping or unaligned inputs require a separate design."""
     path, content = _train_snapshot(root, name, asset)
-    panel = _read_panel(path, content, name)
-    records = iter(content.decode('utf-8-sig').splitlines())
-    if not any(line.strip().lower() == '@data' for line in records):
+    cases, target, metadata, case_axes = load_local_ts_cases(path, content=content, return_axes=True)
+    panel = _regression_panel(name, cases, target, metadata)
+    if not metadata['exact_data_tag']:
         raise ProtocolError('Missing TRAIN observations')
+    if len(case_axes) != len(panel.rows):
+        raise ProtocolError('Absolute windows do not match the TRAIN object keys')
     bounds = []
-    for line in (row.strip() for row in records):
-        if not line or line.startswith('#'):
-            continue
-        dimensions = _split_ts_dimension_parts(line.rsplit(':', 1)[0], timestamps=True)
-        axes = [_ordered_axis(_parse_timestamped_dimension(row, path=path)[0]) for row in dimensions]
-        if (not axes or not axes[0] or axes[0][0] not in {'datetime_naive', 'datetime_utc'}
+    for axes in case_axes:
+        if (len(axes) != panel.features.shape[1] or axes[0] is None
+                or axes[0][0] not in {'datetime_naive', 'datetime_utc'}
                 or any(axis != axes[0] for axis in axes[1:])):
             raise ProtocolError('Expected one absolute aligned time grid for the case')
         _, dates = axes[0]
         if len(dates) != panel.features.shape[2] or any(right <= left for left, right in zip(dates, dates[1:])):
             raise ProtocolError('Expected strictly increasing sample times')
         bounds.append((dates[0], dates[-1]))
-    if len(bounds) != len(panel.rows):
-        raise ProtocolError('Absolute windows do not match the TRAIN object keys')
     ordered = sorted(bounds)
     if any(previous[1] >= current[0] for previous, current in zip(ordered, ordered[1:])):
         raise ProtocolError('Overlapping TSER windows require a separate verified split rule')

@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+from pathlib import Path
+from unittest.mock import patch
+
 import numpy as np
 import pytest
 
+from benchmark.industrial.datasets import local_io
 from benchmark.industrial.datasets.local_io import load_local_supervised_split, load_local_ts_cases
 
 
@@ -57,3 +61,40 @@ def test_timestamped_cases_keep_missing_values_and_channel_grid_when_reading_ver
     assert metadata["uniform_channel_layout"] is True
     assert metadata["aligned_channel_grid"] is aligned
     assert metadata.get("timestamp_cadence") == (("numeric", "1") if aligned else None)
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "cp1252"])
+def test_local_ts_axes_follow_cases_and_channels_in_one_pass(tmp_path, encoding):
+    path = tmp_path / "Sensor_TRAIN.ts"
+    # A late decoding failure must not replay already parsed rows.
+    text = (
+        "@timestamps true\n@dimension 2\n@targetlabel true\n@data\n"
+        "(1970-01-03,1):(1970-01-04,2):5\n"
+        "(1970-01-01,3):(1970-01-01,4):6\n"
+        "#" + " " * 16384 + "caf\xe9\n"
+    )
+    path.write_bytes(text.encode(encoding))
+    with (patch.object(Path, "open", autospec=True, side_effect=Path.open) as opened,
+          patch.object(local_io, "_parse_ts_value", wraps=local_io._parse_ts_value) as parsed):
+        cases, targets, metadata, axes = load_local_ts_cases(path, return_axes=True)
+
+    assert sum(call.args[0] == path for call in opened.call_args_list) == 1
+    assert parsed.call_count == 4
+    np.testing.assert_array_equal(cases, [[[1], [2]], [[3], [4]]])
+    np.testing.assert_array_equal(targets, [5, 6])
+    assert not metadata["aligned_channel_grid"]
+    day = 86_400_000_000_000
+    assert axes == (
+        (("datetime_naive", (2 * day,)), ("datetime_naive", (3 * day,))),
+        (("datetime_naive", (0,)), ("datetime_naive", (0,))),
+    )
+
+
+def test_legacy_ts_reader_does_not_buffer_the_file(tmp_path):
+    path = tmp_path / "Sensor_TRAIN.ts"
+    path.write_text("@timestamps false\n@targetlabel true\n@data\n1,2:3\n", encoding="utf-8")
+    with patch.object(Path, "read_bytes", side_effect=AssertionError("legacy reader must stream")):
+        cases, targets, metadata = load_local_ts_cases(path)
+    np.testing.assert_array_equal(cases, [[[1, 2]]])
+    np.testing.assert_array_equal(targets, [3])
+    assert metadata["target_type"] == "regression"
