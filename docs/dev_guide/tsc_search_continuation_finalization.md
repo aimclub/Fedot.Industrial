@@ -122,8 +122,12 @@ python <новая-копия>/benchmark/industrial/experiments/supervised_pilot
 только из записанного дерева, а незакоммиченные правки отклоняются.
 Идентичное дерево после squash проходит эту проверку; неизвестное
 содержимое, в том числе изменения автоформатирования после утверждения
-профиля, нет. Для нового дерева нужен отдельный просмотр изменений и
-проверка продолжения, затем явное добавление отпечатка в каталог.
+профиля, нет. Если в текущем `main` алгоритм оценки уже отличается,
+используйте чистую копию утверждённой ревизии. Текущий код проверит её
+отпечаток по своему каталогу и запустит планирование или продолжение
+в отдельном процессе с тем же интерпретатором Python. Исторический
+исполнитель повторно проверит окружение, снимок и `TRAIN`. Для допуска
+нового дерева по-прежнему нужны отдельная проверка и запись в каталоге.
 Переход сохраняет прежний режим оценки по целому кандидату. Его
 нельзя совмещать с переходом на другой режим Dask в рамках того же журнала.
 Отпечаток окружения, SHA-256 исходного TRAIN и проверка кандидатов
@@ -137,8 +141,10 @@ python <новая-копия>/benchmark/industrial/experiments/supervised_pilot
 что в первых 31 популяции все оценки взяты из исходной истории.
 
 ```console
-python -m benchmark.industrial.experiments.supervised_pilot.tsc_continuation plan --snapshot <prefix.json> --snapshot-sha256 <prefix-sha> --development <sealed-train/dataset/development> --development-sha256 <development-sha> --extra-generations 10
-python -m benchmark.industrial.experiments.supervised_pilot.tsc_continuation run --snapshot <prefix.json> --snapshot-sha256 <prefix-sha> --development <sealed-train/dataset/development> --development-sha256 <development-sha> --extra-generations 10 --output <continuation> --plan-sha256 <plan-sha>
+git fetch origin refs/pull/390/head
+git worktree add --detach <candidate-checkout> 02251a928b85388929c218a26624c4ba3482be47
+python -m benchmark.industrial.experiments.supervised_pilot.tsc_continuation plan --candidate-checkout <candidate-checkout> --snapshot <prefix.json> --snapshot-sha256 <prefix-sha> --development <sealed-train/dataset/development> --development-sha256 <development-sha> --extra-generations 10
+python -m benchmark.industrial.experiments.supervised_pilot.tsc_continuation run --candidate-checkout <candidate-checkout> --snapshot <prefix.json> --snapshot-sha256 <prefix-sha> --development <sealed-train/dataset/development> --development-sha256 <development-sha> --extra-generations 10 --output <continuation> --plan-sha256 <plan-sha>
 ```
 
 ### Парная проверка
@@ -169,7 +175,7 @@ python -m benchmark.industrial.experiments.supervised_pilot.tsc_followup plan --
 python -m benchmark.industrial.experiments.supervised_pilot.tsc_followup run --bundle <sealed-train> --output <experiment> --plan-sha256 <plan-sha>
 ```
 
-Технический план невозможно зафиксировать для `TEST`. Для подтверждающей проверки нужен отдельный манифест с `mode: confirmatory` и дополненным перечнем ранее просмотренных наборов. Первые 17 из промежуточного отчёта запрещены и без явного перечисления. Команда `freeze` не читает архив; только `score` принимает его путь и SHA-256 зафиксированных решений. Если итоговая оценка была прервана после отметки о начале, программа не запускает её повторно молча.
+Технический план нельзя зафиксировать для `TEST`. Для подтверждающей проверки нужны отдельный манифест с `mode: confirmatory` и утверждённый перечень наборов для конкретного SHA-256 архива. Каталог `APPROVED_CONFIRMATORY_COHORTS` пока пуст: известный список ранее просмотренных наборов неполон. Одним изменением манифеста открыть подтверждающую оценку нельзя. Команда `freeze` не читает архив; только `score` принимает его путь и SHA-256 зафиксированных решений. При повторном чтении готовой квитанции проверяется хеш соответствующего файла `TEST`. Если итоговая оценка была прервана после отметки о начале, программа не запускает её повторно молча.
 
 ```console
 python -m benchmark.industrial.experiments.supervised_pilot.tsc_followup freeze --bundle <sealed-train> --output <experiment> --plan-sha256 <plan-sha>

@@ -18,7 +18,7 @@ from .tsc_runtime_v3 import evaluate_tsc
 from .tsc_space_v3 import VERSION as GRAPH_VERSION, parse_tsc_graph
 from .tsc_tuning import GRID_VERSION, parse_tsc_recipe
 from .tsc_v3_official import _matches_budget, checked_dataset_method, compare_accuracy, score_locked
-from .tsc_v3_ucr import PREPROCESSING, VARIABLE_LENGTH, hash_archive, load_test
+from .tsc_v3_ucr import PREPROCESSING, VARIABLE_LENGTH, hash_archive, hash_test_member, load_test
 
 MANIFEST = 'tsc_followup_manifest@1'
 PLAN = 'tsc_followup_plan@1'
@@ -26,6 +26,9 @@ FREEZE = 'tsc_followup_freeze@1'
 KNOWN_SCORED = frozenset(
     'ACSF1 Adiac AllGestureWiimoteX AllGestureWiimoteY AllGestureWiimoteZ ArrowHead BME Beef BeetleFly '
     'BirdChicken CBF Car Chinatown ChlorineConcentration CinCECGTorso Coffee Computers'.split())
+# Admission requires a reviewed inventory of previous TEST access. The old
+# intermediate report is a lower bound, not proof that its complement is unused.
+APPROVED_CONFIRMATORY_COHORTS: dict[str, frozenset[str]] = {}
 VARIANTS = ('A', 'B', 'C', 'D')
 
 
@@ -90,6 +93,14 @@ def _check_seal(seal):
         raise ValueError('An official UCR TRAIN seal is required')
 
 
+def _check_confirmatory(archive_sha256, names, exclusions):
+    if names & (KNOWN_SCORED | set(exclusions)):
+        raise ValueError('A known TEST result cannot enter a confirmatory cohort')
+    reserved = APPROVED_CONFIRMATORY_COHORTS.get(archive_sha256, frozenset())
+    if not names or not names.issubset(reserved):
+        raise ValueError('An approved confirmatory cohort is required for this archive and these datasets')
+
+
 def build_plan(manifest, paths, seal, runtime):
     _check_seal(seal)
     if (type(manifest) is not dict or set(manifest) != {'version', 'mode', 'policy', 'cases', 'excluded_test_datasets'}
@@ -105,8 +116,10 @@ def build_plan(manifest, paths, seal, runtime):
     cases = tuple(_case(row, entries, Path(paths)) for row in rows)
     names = {case['entry']['dataset'] for case in cases}
     exclusions = KNOWN_SCORED | set(additional)
-    if len(names) != len(cases) or (manifest['mode'] == 'confirmatory' and names & exclusions):
-        raise ValueError('Duplicate dataset or known TEST result in the confirmatory cohort')
+    if len(names) != len(cases):
+        raise ValueError('Duplicate dataset in the follow-up cohort')
+    if manifest['mode'] == 'confirmatory':
+        _check_confirmatory(seal['archive_sha256'], names, exclusions)
     policy = TrialPolicy.from_record(manifest['policy'])
     return seal_record(dict(version=PLAN, mode=manifest['mode'], runtime=runtime, policy=asdict(policy),
                             grid=GRID_VERSION, train_seal_sha256=_key(seal), archive_sha256=seal['archive_sha256'],
@@ -170,6 +183,8 @@ def _verify_variant(item):
 def build_freeze(data, plan_sha256, output):
     if data['mode'] != 'confirmatory':
         raise ValueError('Technical runs cannot authorize any TEST access')
+    _check_confirmatory(data['archive_sha256'], {case['entry']['dataset'] for case in data['cases']},
+                        data['excluded_test_datasets'])
     decisions = []
     for case in data['cases']:
         name = case['entry']['dataset']
@@ -199,9 +214,12 @@ def _same_decision_score(path, signature):
     return row
 
 
-def _locked_score(path, signature, decision, panel, metadata, get_test, recipe, evaluator):
+def _locked_score(path, signature, decision, panel, metadata, get_test, recipe, evaluator, *, member_hash):
     if path.exists():
-        return _same_decision_score(path, signature)
+        row = _same_decision_score(path, signature)
+        if row['status'] == 'scored' and row.get('test_sha256') != member_hash():
+            raise ValueError('Cached score does not match the official TEST member')
+        return row
     write_record(path, dict(status='started', binding=signature))
 
     def apply_recipe(task, job):
@@ -232,13 +250,19 @@ def score_test(data, plan_sha256, frozen, expected, bundle, output, archive_path
         for case, assignment in zip(data['cases'], payload['decisions'], strict=True):
             entry, receipt = case['entry'], case['source']
             panel, meta = _read_train(bundle, case)
-            name, cached_test = entry['dataset'], None
+            name, cached_test, cached_hash = entry['dataset'], None, None
 
             def get_test():
                 nonlocal cached_test
                 if cached_test is None:
                     cached_test = load_test(archive, name, meta['raw_length'], len(panel.rows))
                 return cached_test
+
+            def member_hash():
+                nonlocal cached_hash
+                if cached_hash is None:
+                    cached_hash = hash_test_member(archive, name)
+                return cached_hash
 
             for label, variant in assignment['variants'].items():
                 graph, recipe = _verify_variant(variant)
@@ -247,7 +271,7 @@ def score_test(data, plan_sha256, frozen, expected, bundle, output, archive_path
                 choice = dict(graph=graph.record(), graph_sha256=graph.key, seed=receipt['seed'],
                               classes=receipt['classes'], recipes=receipt['recipes'], device=receipt['accelerator']['device'])
                 score = _locked_score(path, signature, dict(entry, choice=choice), panel, meta, get_test,
-                                      recipe, evaluator)
+                                      recipe, evaluator, member_hash=member_hash)
                 results.append(dict(score, variant=label, complexity=variant['complexity'],
                                     train_measurement=variant['train_measurement'], reason_selection=variant['kind']))
     return results

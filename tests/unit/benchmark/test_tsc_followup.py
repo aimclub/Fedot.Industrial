@@ -21,7 +21,7 @@ from fedot_ind.core.optimizer.evaluation.contracts import EvaluationTask
 
 
 @pytest.fixture
-def protocol(tmp_path):
+def protocol(tmp_path, monkeypatch):
     root = tmp_path / 'bundle'
     development = root / 'Fixture' / 'development'
     development.parent.mkdir(parents=True)
@@ -44,6 +44,7 @@ def protocol(tmp_path):
                 archive_sha256=hash_archive(archive_path), datasets=[dict(
                     dataset='Fixture', method='evolution', development=dev_hash, train_sha256=train_hash,
                     source_rows=len(keys))])
+    monkeypatch.setattr(followup, 'APPROVED_CONFIRMATORY_COHORTS', {seal['archive_sha256']: frozenset({'Fixture'})})
     receipt = dict(dataset='Fixture', seed=42, status='complete', official_test_used=False,
                    graph_version=VERSION, development_sha256=dev_hash, train_sha256=train_hash, generations=30,
                    runtime_sha256='e' * 64, classes=labels, accelerator={'device': 'cpu'}, recipes={},
@@ -125,7 +126,12 @@ def test_manifest_and_freeze_are_train_only_and_test_is_scored_once(protocol, tm
     assert contrasts['C', 'A']['log_loss_delta'] == pytest.approx(-.2)
     assert contrasts['B', 'A']['prediction_delta_objects_per_second'] == 200
     abandoned = next((output / 'official').glob('*.json'))
-    write_record(abandoned, dict(read_record(abandoned), status='started'))
+    saved = read_record(abandoned)
+    write_record(abandoned, dict(saved, test_sha256='a' * 64))
+    with pytest.raises(ValueError, match='official TEST member'):
+        score()
+    assert test_reads == ['Fixture'] and len(jobs) == 4
+    write_record(abandoned, dict(saved, status='started'))
     with pytest.raises(ValueError, match='attempt was interrupted'):
         score()
     assert test_reads == ['Fixture'] and len(jobs) == 4
@@ -140,6 +146,18 @@ def test_technical_cohort_cannot_be_frozen_and_exclusions_are_enforced(protocol,
     manifest['mode'], manifest['excluded_test_datasets'] = 'confirmatory', ['Fixture']
     with pytest.raises(ValueError, match='known TEST'):
         followup.build_plan(manifest, tmp_path, seal, 'f' * 64)
+
+
+def test_confirmatory_requires_release_admission_even_with_an_empty_exclusion_list(protocol, tmp_path, monkeypatch):
+    manifest, seal, _, output, _ = protocol
+    approved = followup.build_plan(manifest, tmp_path, seal, 'f' * 64)
+    monkeypatch.setattr(followup, 'APPROVED_CONFIRMATORY_COHORTS', {})
+    with pytest.raises(ValueError, match='approved confirmatory cohort'):
+        followup.build_plan(manifest, tmp_path, seal, 'f' * 64)
+    with pytest.raises(ValueError, match='approved confirmatory cohort'):
+        followup.build_freeze(approved['payload'], approved['sha256'], output)
+    manifest['mode'] = 'technical'
+    assert followup.build_plan(manifest, tmp_path, seal, 'f' * 64)['payload']['mode'] == 'technical'
 
 
 def test_trial_retry_preserves_success_and_retries_only_transient_failure(protocol, tmp_path):

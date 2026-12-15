@@ -1,6 +1,8 @@
 from copy import deepcopy
 from hashlib import sha256
+import os
 import subprocess
+from types import SimpleNamespace
 
 import pytest
 
@@ -196,3 +198,47 @@ def test_replay_catalogue_must_attest_the_pinned_source(replay_checkout):
     git('commit', '-qm', 'Invalid replay catalogue')
     with pytest.raises(ValueError, match='Invalid legacy continuation profile'):
         continuation.verify_replay_code(git)
+
+
+def test_candidate_checkout_uses_the_release_catalogue_and_absolute_paths(replay_checkout, tmp_path, monkeypatch):
+    git, source = replay_checkout
+    trusted = git('show', f'HEAD:{continuation.REPLAY_CATALOG}')
+    real_run = subprocess.run
+    calls = []
+
+    def observe(command, **kwargs):
+        if command[0] == 'git':
+            return real_run(command, **kwargs)
+        calls.append((command, kwargs))
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(subprocess, 'run', observe)
+    monkeypatch.chdir(tmp_path.parent)
+    args = SimpleNamespace(action='run', candidate_checkout=tmp_path, snapshot=source.relative_to(tmp_path.parent),
+                           snapshot_sha256=OLD, development=source.parent.relative_to(tmp_path.parent),
+                           development_sha256=NEW, extra_generations=2, output=tmp_path / 'output',
+                           plan_sha256=NEW)
+    assert continuation._run_candidate_checkout(args, catalogue_git=lambda *_: trusted) == 0
+    command, opts = calls[0]
+    assert opts['cwd'] == tmp_path.resolve()
+    assert opts['env']['PYTHONPATH'].split(os.pathsep)[0] == str(tmp_path.resolve())
+    assert command[command.index('--snapshot') + 1] == str(source.resolve())
+    assert '--candidate-checkout' not in command
+
+    shadow = tmp_path / 'fedot.py'
+    shadow.write_text('SHADOW = True\n', encoding='utf-8')
+    with pytest.raises(ValueError, match='clean Git worktree'):
+        continuation._run_candidate_checkout(args, catalogue_git=lambda *_: trusted)
+    shadow.unlink()
+
+    source.write_text('MODEL_THREADS = 7\n', encoding='utf-8')
+    git('add', '--', 'fedot_ind')
+    git('commit', '-qm', 'Modified runtime')
+    catalogue = tmp_path / continuation.REPLAY_CATALOG
+    write_record(catalogue, dict(legacy_commit=continuation.LEGACY_COMMIT,
+                                 candidate_trees={'unreviewed': continuation.replay_tree_sha256(git)}))
+    git('add', '--', continuation.REPLAY_CATALOG)
+    git('commit', '-qm', 'Self-attested runtime')
+    with pytest.raises(ValueError, match='does not support this runtime tree'):
+        continuation._run_candidate_checkout(args, catalogue_git=lambda *_: trusted)
+    assert len(calls) == 1
