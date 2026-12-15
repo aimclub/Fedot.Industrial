@@ -1,17 +1,20 @@
 from dataclasses import asdict, replace
 import json
+from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import pytest
 
+from benchmark.industrial.datasets import local_io
 from benchmark.industrial.experiments.supervised_pilot import assessment, execution
 from benchmark.industrial.experiments.supervised_pilot.data import Panel, _write_role, canonical_bytes, digest
 from benchmark.industrial.experiments.supervised_pilot.protocol import (
     TSER_SEARCH_SPACE_VERSION, TSER_VERSION, tsc_protocol,
 )
 from benchmark.industrial.experiments.supervised_pilot.regression import (
-    Sampling, SamplingEvidence, exact_series_evidence, observed_temporal_panel, regression_model_specs,
-    regression_splits, score_regression,
+    Sampling, SamplingEvidence, exact_series_evidence, load_regression_train, observed_temporal_panel,
+    regression_model_specs, regression_splits, score_regression,
 )
 from benchmark.industrial.experiments.supervised_pilot.recurrence import build_pilot_pipeline, recurrence_manifest
 from benchmark.industrial.experiments.supervised_pilot.space import MINIROCKET_RIDGE, Branch, initial
@@ -58,6 +61,55 @@ def test_temporal_splits_skip_the_overlap_and_reject_a_reordered_panel():
         regression_splits(replace(panel, rows=panel.rows[::-1]), evidence)
 
 
+@pytest.mark.parametrize('encoding', ['utf-8', 'cp1252'])
+def test_calendar_reads_verified_channels_once(tmp_path, encoding):
+    path = tmp_path / 'Sensor_TRAIN.ts'
+    payload = (
+        '@problemName Caf\xe9\n@timestamps true\n@dimension 2\n@targetlabel true\n@data\n'
+        '(1970-01-01 01:00:00+01:00,1),(1970-01-01 01:01:00+01:00,2):'
+        '(1970-01-01 00:00:00Z,3),(1970-01-01 00:01:00Z,4):5\n'
+    ).encode(encoding)
+    path.write_bytes(payload)
+    with (patch.object(Path, 'open', autospec=True, side_effect=Path.open) as opened,
+          patch.object(local_io, '_parse_ts_value', wraps=local_io._parse_ts_value) as parsed):
+        panel, evidence = observed_temporal_panel(tmp_path, 'Sensor', LocalAsset(path.name, digest(payload)))
+    assert sum(call.args[0] == path for call in opened.call_args_list) == 1
+    assert parsed.call_count == 4
+    np.testing.assert_array_equal(panel.features, [[[1, 2], [3, 4]]])
+    np.testing.assert_array_equal(panel.target, [5])
+    assert evidence.times == (0,)
+
+
+@pytest.mark.parametrize('row, message', [
+    ('(0,1),(1,2)', 'absolute aligned'),
+    ('(bad,1),(1970-01-02,2)', 'absolute aligned'),
+    ('(1970-01-01,1):(1970-01-02,2)', 'absolute aligned'),
+    ('(1970-01-01,1):(1970-01-01 00:00:00Z,2)', 'absolute aligned'),
+    ('(1970-01-01,1),(1970-01-01,2)', 'strictly increasing'),
+    ('(1970-01-02,1),(1970-01-01,2)', 'strictly increasing'),
+])
+def test_calendar_rejects_invalid_axes(tmp_path, row, message):
+    path = tmp_path / 'Sensor_TRAIN.ts'
+    payload = f'@timestamps true\n@targetlabel true\n@data\n{row}:5\n'.encode()
+    path.write_bytes(payload)
+    with pytest.raises(ProtocolError, match=message):
+        observed_temporal_panel(tmp_path, 'Sensor', LocalAsset(path.name, digest(payload)))
+
+
+@pytest.mark.parametrize('body, message', [
+    ('@timestamps false\n@data\n1,2:5', 'Absolute windows'),
+    ('@timestamps true\n@dataset\n(1970-01-01,1):5', 'Missing TRAIN observations'),
+])
+def test_calendar_requires_explicit_timestamps_and_data_tag(tmp_path, body, message):
+    path = tmp_path / 'Sensor_TRAIN.ts'
+    payload = f'@targetlabel true\n{body}\n'.encode()
+    path.write_bytes(payload)
+    asset = LocalAsset(path.name, digest(payload))
+    np.testing.assert_array_equal(load_regression_train(tmp_path, 'Sensor', asset).target, [5])
+    with pytest.raises(ProtocolError, match=message):
+        observed_temporal_panel(tmp_path, 'Sensor', asset)
+
+
 def test_calendar_preflight_restores_source_time_without_sorting_object_keys(tmp_path):
     header = '@problemName Sensor\n@timestamps true\n@univariate true\n@targetlabel true\n@data\n'
     rows = ('(2020-01-03 08:00:00,1),(2020-01-03 08:10:00,2):2',
@@ -73,6 +125,8 @@ def test_calendar_preflight_restores_source_time_without_sorting_object_keys(tmp
     assert tuple(panel.rows) == (0, 1) and evidence.times[0] > evidence.times[1]
     with pytest.raises(ProtocolError, match='Overlapping'):
         load((rows[0], rows[0]))
+    irregular = '(2020-01-03 08:10:00,3),(2020-01-03 08:11:00,4),(2020-01-03 08:15:00,5):3'
+    assert load((irregular,))[1].times == (1_578_039_000_000_000_000,)
 
 
 def test_seal_requires_all_sampling_evidence_before_opening_train(tmp_path, monkeypatch):

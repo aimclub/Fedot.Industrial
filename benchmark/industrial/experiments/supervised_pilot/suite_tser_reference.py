@@ -11,7 +11,7 @@ import numpy as np
 
 from .data import canonical_bytes, digest
 from .execution import read_record, write_record
-from .regression import _read_panel
+from .regression import parse_regression_panel
 from .suite_data import TSER
 
 ROOT = 'https://timeseriesclassification.com'
@@ -47,8 +47,8 @@ def collect(destination):
 
 
 def _same_ts(name, path, local, raw):
-    ours = _read_panel(path, local, name)
-    reference = _read_panel(path, raw, name)
+    ours = parse_regression_panel(path, local, name)
+    reference = parse_regression_panel(path, raw, name)
     return (np.array_equal(ours.features, reference.features) and np.array_equal(ours.target, reference.target))
 
 

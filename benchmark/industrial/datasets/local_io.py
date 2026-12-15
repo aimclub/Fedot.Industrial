@@ -150,25 +150,38 @@ def _load_tabular_split(path: Path, *, separator: str, content: bytes | None = N
     return features, target
 
 
-def load_local_ts_cases(path: Path, *, content: bytes | None = None):
-    """Read channel-preserving cases without requiring equal record lengths."""
-    return _load_ts_split(path, preserve_channels=True, content=content)
+def load_local_ts_cases(path: Path, *, content: bytes | None = None, return_axes: bool = False):
+    """Return variable-length cases, targets and metadata, optionally followed by axes.
+
+    With return_axes, metadata also records whether the data tag was exact.
+    Axes follow case/channel order: (kind, coordinates) in decimals or datetime
+    nanoseconds, or None for an invalid axis. Untimestamped files have no axes.
+    """
+    return _load_ts_split(path, preserve_channels=True, content=content, return_axes=return_axes)
 
 
-def _load_ts_split(path: Path, *, preserve_channels=False, content: bytes | None = None):
-    last_error: UnicodeDecodeError | None = None
+def _decode_ts(content: bytes) -> str:
+    for encoding in ('utf-8-sig', 'cp1252'):
+        try:
+            return content.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return content.decode('latin-1')
+
+
+def _load_ts_split(path: Path, *, preserve_channels=False, content: bytes | None = None, return_axes=False):
+    if content is not None or return_axes:
+        source = StringIO(_decode_ts(path.read_bytes() if content is None else content), newline=None)
+        return _parse_ts_stream(path, source, preserve_channels=preserve_channels, return_axes=return_axes)
     for encoding in ('utf-8', 'utf-8-sig', 'cp1252', 'latin-1'):
         try:
-            return _load_ts_split_with_encoding(
-                path, encoding=encoding, preserve_channels=preserve_channels, content=content)
-        except UnicodeDecodeError as error:
-            last_error = error
-    if last_error is not None:
-        raise LocalDatasetParseError(f'Could not decode .ts file with supported encodings: {path}') from last_error
-    raise LocalDatasetParseError(f'Could not parse .ts file: {path}')
+            return _parse_ts_stream(path, path.open('r', encoding=encoding), preserve_channels=preserve_channels)
+        except UnicodeDecodeError:
+            continue
+    raise LocalDatasetParseError(f'Could not decode .ts file with supported encodings: {path}')
 
 
-def _load_ts_split_with_encoding(path: Path, *, encoding: str, preserve_channels=False, content: bytes | None = None):
+def _parse_ts_stream(path, source_stream, *, preserve_channels, return_axes=False):
     timestamps = False
     target_label = False
     class_label = False
@@ -176,11 +189,11 @@ def _load_ts_split_with_encoding(path: Path, *, encoding: str, preserve_channels
     metadata: dict[str, Any] = {}
     data_started = False
     cases: list[tuple[np.ndarray, ...]] = []
+    case_axes = []
     channel_layouts: set[tuple[int, ...]] = set()
     cadences: set[tuple[str, str | None] | None] = set()
     targets: list[Any] = []
 
-    source_stream = path.open('r', encoding=encoding) if content is None else StringIO(content.decode(encoding))
     with source_stream as source:
         for raw_line in source:
             line = raw_line.strip()
@@ -211,6 +224,8 @@ def _load_ts_split_with_encoding(path: Path, *, encoding: str, preserve_channels
                 elif lower.startswith('@equallength'):
                     metadata['equal_length'] = _parse_boolean_tag(line)
                 elif lower.startswith('@data'):
+                    if return_axes:
+                        metadata['exact_data_tag'] = lower == '@data'
                     data_started = True
                 continue
 
@@ -243,7 +258,11 @@ def _load_ts_split_with_encoding(path: Path, *, encoding: str, preserve_channels
             cases.append(tuple(channels))
             channel_layouts.add(tuple(channel.size for channel in channels))
             if timestamps:
-                cadences.add(_shared_cadence(timestamp_axes))
+                first = _ordered_axis(timestamp_axes[0])
+                axes = tuple(first if axis == timestamp_axes[0] else _ordered_axis(axis) for axis in timestamp_axes)
+                cadences.add(_shared_cadence(axes))
+                if return_axes:
+                    case_axes.append(axes)
             if target_label:
                 targets.append(float(target_part))
             else:
@@ -262,6 +281,8 @@ def _load_ts_split_with_encoding(path: Path, *, encoding: str, preserve_channels
     metadata['target_type'] = 'regression' if target_label else 'classification'
     target_array = np.asarray(targets, dtype=float if target_label else object)
     if preserve_channels:
+        if return_axes:
+            return tuple(cases), target_array, metadata, tuple(case_axes)
         return tuple(cases), target_array, metadata
 
     case_vectors = [np.concatenate(case) for case in cases]
@@ -306,6 +327,8 @@ def _parse_ts_value(value: str) -> float:
 
 
 def _ordered_axis(stamps):
+    if not stamps:
+        return None
     try:
         coordinates = tuple(Decimal(stamp) for stamp in stamps)
     except DecimalException:
@@ -326,12 +349,9 @@ def _ordered_axis(stamps):
 
 def _shared_cadence(axes):
     """Panel methods need coincident channels; different records may have different origins."""
-    if not axes or not axes[0]:
+    if not axes or axes[0] is None or any(axis != axes[0] for axis in axes[1:]):
         return None
-    expected = _ordered_axis(axes[0])
-    if expected is None or any(axis != axes[0] and _ordered_axis(axis) != expected for axis in axes[1:]):
-        return None
-    kind, coordinates = expected
+    kind, coordinates = axes[0]
     if len(coordinates) == 1:
         return kind, None
     try:
