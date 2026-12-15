@@ -10,7 +10,7 @@ from benchmark.industrial.experiments.supervised_pilot.data import Panel, canoni
 from benchmark.industrial.experiments.supervised_pilot import suite_official, suite_report, suite_tser_reference
 from benchmark.industrial.experiments.supervised_pilot import fold_parallelism
 from benchmark.industrial.experiments.supervised_pilot.execution import read_record, write_record
-from benchmark.industrial.experiments.supervised_pilot.suite_data import combine_official_train
+from benchmark.industrial.experiments.supervised_pilot.suite_data import Case, combine_official_train, open_official_test
 from benchmark.industrial.experiments.supervised_pilot.suite_delivery import export_report, export_test
 from benchmark.industrial.experiments.supervised_pilot.suite_official import _read_freeze, _read_model
 from benchmark.industrial.experiments.supervised_pilot.suite_structure import _candidate, _proposal_order
@@ -89,6 +89,21 @@ def test_tser_reference_uses_the_named_default_resample_and_exact_dataset(tmp_pa
     assert {row['dataset']: row['rmse'] for row in result['rows']} == {
         'FloodModeling2': 0.12, 'BoronConcentration': 0.5,
     }
+
+
+def test_tser_scoring_and_reference_parse_the_same_regression_panel(tmp_path):
+    name = 'FloodModeling2'
+    path = tmp_path / name / f'{name}_TEST.ts'
+    path.parent.mkdir()
+    raw = b'@timestamps true\n@targetlabel true\n@data\n(1,2),(2,3):4.5\n(1,4),(2,5):6.5\n'
+    path.write_bytes(raw)
+    panel, source = open_official_test(Case(name, tmp_path, '', ''), tmp_path, (), offset=10)
+    assert source == digest(raw)
+    np.testing.assert_array_equal(panel.rows, [10, 11])
+    np.testing.assert_array_equal(panel.features, [[[2, 3]], [[4, 5]]])
+    np.testing.assert_array_equal(panel.target, [4.5, 6.5])
+    assert suite_tser_reference._same_ts(name, path, raw, raw)
+    assert not suite_tser_reference._same_ts(name, path, raw, raw.replace(b':4.5', b':9.5'))
 
 
 def test_frozen_strongest_branch_is_bound_to_the_actual_winner_and_holdout():

@@ -11,7 +11,7 @@ from ...protocols.assets import LocalAsset
 from .data import Panel, PreparedDataset, _require_new_bundle, _write_bundle, digest, tsc_splits
 from .execution import read_record
 from .protocol import TrainSource, tsc_protocol
-from .regression import _read_panel
+from .regression import parse_regression_panel
 
 TSC = ('ECG200', 'ArrowHead', 'BasicMotions', 'Coffee')
 TSER = ('FloodModeling2', 'BoronConcentration')
@@ -89,7 +89,7 @@ def open_official_test(case, root, classes, offset):
     if suffix == '.tsv':
         panel = _tsv_panel(raw, case.dataset, 'TEST')
     elif case.regression:
-        panel = _read_panel(Path(path), raw, case.dataset)
+        panel = parse_regression_panel(Path(path), raw, case.dataset)
     else:
         panel = _ts_classification(raw, Path(path), case.dataset)
     if classes and not set(panel.target).issubset(classes):
