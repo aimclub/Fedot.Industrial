@@ -186,6 +186,17 @@ class NeuralRegressor(NeuralClassifier):
         return self._outputs(features)[:, 0].numpy()
 
 
+_REGRESSION_FAMILIES = {
+    'cnn2d_regressor': 'cnn2d_classifier',
+    'tser_inception': 'tsc_inception',
+    'tser_resnet': 'tsc_resnet',
+}
+
+
+def neural_regressor(name, params):
+    return NeuralRegressor(_REGRESSION_FAMILIES[name], params)
+
+
 def regression_model_specs():
     from fedot.core.repository.dataset_types import DataTypesEnum as D
     from fedot.core.repository.tasks import TaskTypesEnum as T
@@ -194,11 +205,7 @@ def regression_model_specs():
     fields = ('batch_size', 'channels', 'device', 'epoch_validation', 'fit_rows', 'learning_rate',
               'length', 'partition_sha256', 'representation_sha256', 'seed')
     return tuple(ExternalModelSpec(
-        name, partial(NeuralRegressor, family),
+        name, partial(neural_regressor, name),
         ModelCapabilities((T.regression,), (data_type,), tags=('neural',), output_data_type=D.tabular),
         ModelHyperparamsSchema(required=fields),
-    ) for name, family, data_type in (
-        ('cnn2d_regressor', 'cnn2d_classifier', D.image),
-        ('tser_inception', 'tsc_inception', D.ts),
-        ('tser_resnet', 'tsc_resnet', D.ts),
-    ))
+    ) for name, data_type in (('cnn2d_regressor', D.image), ('tser_inception', D.ts), ('tser_resnet', D.ts)))
