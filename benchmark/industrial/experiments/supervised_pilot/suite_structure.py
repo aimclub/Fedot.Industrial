@@ -8,7 +8,7 @@ from time import monotonic, time
 from sklearn.metrics import accuracy_score, balanced_accuracy_score
 
 from fedot_ind.core.optimizer.evaluation.dask_config import DaskExecutionConfig
-from fedot_ind.core.optimizer.evaluation.dask_executor import DaskEvaluationSession
+from fedot_ind.core.optimizer.evaluation.dask_executor import DaskCleanupError, DaskEvaluationSession
 
 from .dag import parse_dag, shared_comparison_graph
 from .dag_mutations import add_feature_path
@@ -150,6 +150,8 @@ def compare_structure(cases, root, revision):
                 try:
                     _measure(case, target, revision, seed, mode)
                     print(f'{case.dataset}/{seed}/{mode}: measured', flush=True)
+                except DaskCleanupError:
+                    raise
                 except (ValueError, RuntimeError, TimeoutError, OSError) as exc:
                     write_record(target / 'failure.json', dict(kind=type(exc).__name__, detail=str(exc)))
                     print(f'{case.dataset}/{seed}/{mode}: {type(exc).__name__}: {exc}', flush=True)

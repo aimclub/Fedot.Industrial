@@ -3,7 +3,10 @@
 import argparse
 from collections import Counter
 from dataclasses import replace
+from math import isfinite
 from pathlib import Path
+
+import numpy as np
 
 from fedot_ind.core.optimizer.evaluation.dask_stages import AcceleratorBudget
 
@@ -24,9 +27,12 @@ def _summary(run):
     statuses = Counter(row['status'].value for row in rows)
     waits = [row['queue_seconds'] for row in run['stages'] if row['stage'] == 'classical']
     peaks = [(row['value'] or {}).get('peak_reserved_mib') for row in rows]
-    return dict(workers=run['workers'], seconds=run['seconds'], statuses=dict(statuses),
-                classical_queue_seconds=waits, gpu_peak_reserved_mib=max((p for p in peaks if p is not None),
-                                                                         default=None))
+    seconds = run['seconds']
+    return dict(workers=run['workers'], seconds=seconds,
+                total_seconds=run['startup_seconds'] + seconds + run['shutdown_seconds'], statuses=dict(statuses),
+                successful_per_minute=60 * statuses['succeeded'] / seconds if seconds > 0 else None,
+                classical_queue_seconds=waits, classical_queue_p90=float(np.quantile(waits, .9)) if waits else None,
+                gpu_peak_reserved_mib=max((p for p in peaks if p is not None), default=None))
 
 
 def main(argv=None):
@@ -39,7 +45,8 @@ def main(argv=None):
     parser.add_argument('--budget-seconds', type=float, default=90)
     args = parser.parse_args(argv)
     if (args.output.exists() or min(args.packet_repeats, args.budget_repeats) < 0
-            or args.packet_repeats + args.budget_repeats == 0):
+            or args.packet_repeats + args.budget_repeats == 0
+            or not isfinite(args.budget_seconds) or args.budget_seconds <= 0):
         parser.error('Use a new report and request at least one pair')
     panel, receipt = read_development(args.development, args.receipt_sha256)
     classes = tuple(receipt['classes'])

@@ -327,15 +327,11 @@ def render(root, report, reference, tser_reference=None, test_sources=None, aeon
         name, model = row['dataset'], row['model']
         spec = next((item for item in frozen_cases.get(name, {}).get('models', ()) if item['model'] == model), None)
         check_score_receipt(row['record'], spec, freeze.get('sha256'), test_assets.get(name, {}).get('sha256'))
-    report.mkdir(parents=True, exist_ok=True)
-    _csv(report / 'paired-train.csv', paired)
-    _csv(report / 'structures-train.csv', structures)
-    _csv(report / 'official-test.csv', official)
     coverage, comparison, sections = [], [], []
     tser_rank = []
     aeon_data = _read(aeon).get('rows', []) if aeon is not None else []
-    verified = _read(aeon_verification) if aeon_verification is not None else {}
-    if verified and (not freeze or verified['freeze_sha256'] != freeze['sha256']):
+    verified = read_record(aeon_verification) if aeon_verification is not None else {}
+    if aeon_verification is not None and (not freeze or verified.get('freeze_sha256') != freeze['sha256']):
         raise ValueError('TSER reference verification differs from the frozen cohort')
     comparable_tser = {row['dataset'] for row in verified.get('rows', []) if row['compatible']
                        and row.get('train_sha256') == frozen_cases.get(row['dataset'], {}).get('train_asset_sha256')
@@ -442,6 +438,10 @@ def render(root, report, reference, tser_reference=None, test_sources=None, aeon
             + '<section><h2>Точное совпадение: дерево и общий узел</h2>'
             + _structure_parity(root) + '</section>'
             + ''.join(sections))
+    report.mkdir(parents=True, exist_ok=True)
+    _csv(report / 'paired-train.csv', paired)
+    _csv(report / 'structures-train.csv', structures)
+    _csv(report / 'official-test.csv', official)
     (report / 'index.html').write_text(header + body + '</main></html>', encoding='utf-8')
 
 
