@@ -199,7 +199,7 @@ def test_locked_graph_reads_synthetic_test_once_and_compares_official_accuracy(t
     assert row['delta_best'] == pytest.approx(receipt['metrics']['accuracy'] - .8)
 
 
-def test_verified_archive_score_is_reused_without_reading_test_member_again(tmp_path, monkeypatch):
+def test_verified_archive_score_is_reused_without_parsing_test_again(tmp_path, monkeypatch):
     bundle = tmp_path / 'bundle'
     development = bundle / 'ECG200' / 'development'
     development.parent.mkdir(parents=True)
@@ -226,15 +226,22 @@ def test_verified_archive_score_is_reused_without_reading_test_member_again(tmp_
     assert result['status'] == 'scored'
 
     def unexpected(*args):
-        raise AssertionError('A completed score read TEST again')
+        raise AssertionError('A completed score parsed or evaluated TEST again')
 
     monkeypatch.setattr('benchmark.industrial.experiments.supervised_pilot.tsc_v3_official.load_test', unexpected)
     assert score_archive(bundle, tmp_path, path, lock, lock['sha256'], seal, REVISION) == [result]
+    cached = tmp_path / 'official_test' / 'ECG200.json'
+    substituted = {**result, 'test_sha256': digest(b'a different official TEST member')}
+    write_record(cached, substituted)
+    with pytest.raises(ValueError, match='TEST member'):
+        score_archive(bundle, tmp_path, path, lock, lock['sha256'], seal, REVISION)
+    assert json.loads(cached.read_text(encoding='utf-8')) == substituted
+
     monkeypatch.setattr('benchmark.industrial.experiments.supervised_pilot.tsc_v3_official.hash_archive', unexpected)
     for changed in (
         dict(seed=123), dict(graph_id='0' * 64), dict(method='1nn_euclidean'),
         dict(official_test_used=False), dict(metrics={'accuracy': 1.}),
     ):
-        write_record(tmp_path / 'official_test' / 'ECG200.json', {**result, **changed})
+        write_record(cached, {**result, **changed})
         with pytest.raises(ValueError, match='frozen winner'):
             score_archive(bundle, tmp_path, path, lock, lock['sha256'], seal, REVISION)

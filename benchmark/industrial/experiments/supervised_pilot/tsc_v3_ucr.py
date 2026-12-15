@@ -20,12 +20,16 @@ VARIABLE = frozenset((
 VARIABLE_LENGTH = 256
 
 
-def hash_archive(path):
+def _hash_stream(source):
     identity = sha256()
-    with path.open('rb') as source:
-        for block in iter(lambda: source.read(1024 * 1024), b''):
-            identity.update(block)
+    for block in iter(lambda: source.read(1024 * 1024), b''):
+        identity.update(block)
     return identity.hexdigest()
+
+
+def hash_archive(path):
+    with path.open('rb') as source:
+        return _hash_stream(source)
 
 
 def prepare_rows(features, dataset, expected_length):
@@ -48,15 +52,24 @@ def prepare_rows(features, dataset, expected_length):
     return output
 
 
-def load_test(archive: ZipFile, dataset, raw_length, offset):
+def _test_member(archive: ZipFile, dataset):
     if not re.fullmatch(r'[A-Za-z][A-Za-z0-9]*', dataset):
         raise ValueError('Invalid UCR dataset identifier')
     filename = f'{dataset}_TEST.ts'
     members = [entry for entry in archive.infolist() if _is_member(entry, dataset, filename)]
     if len(members) != 1 or members[0].file_size > 128 * 1024**2:
         raise ValueError(f'{dataset}: expected one eligible official TEST member')
-    raw = archive.read(members[0])
-    cases, labels, metadata = load_local_ts_cases(Path(filename), content=raw)
+    return members[0]
+
+
+def hash_test_member(archive: ZipFile, dataset):
+    with archive.open(_test_member(archive, dataset)) as source:
+        return _hash_stream(source)
+
+
+def load_test(archive: ZipFile, dataset, raw_length, offset):
+    raw = archive.read(_test_member(archive, dataset))
+    cases, labels, metadata = load_local_ts_cases(Path(f'{dataset}_TEST.ts'), content=raw)
     if (not cases or metadata['target_type'] != 'classification' or metadata['timestamps']
             or any(len(case) != 1 for case in cases) or
             any(label is None or label != label or not str(label).strip() for label in labels)):

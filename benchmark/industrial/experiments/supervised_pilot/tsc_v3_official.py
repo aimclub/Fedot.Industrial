@@ -20,7 +20,7 @@ from .search_journal import runtime_revision
 from .training import TrainingHyperparameters
 from .tsc_runtime_v3 import TscJob, evaluate_tsc
 from .tsc_space_v3 import ELITES, EVOLUTION_GENERATIONS, POPULATION, VERSION, parse_tsc_graph
-from .tsc_v3_ucr import FALLBACK, PREPROCESSING, VARIABLE_LENGTH, hash_archive, load_test
+from .tsc_v3_ucr import FALLBACK, PREPROCESSING, VARIABLE_LENGTH, hash_archive, hash_test_member, load_test
 
 SEEDS = (42, 123)
 FREEZE_VERSION = 'tsc_ucr_winners@3'
@@ -259,9 +259,14 @@ def score_archive(bundle, output, archive_path, record, expected, seal, runtime)
             pending.append((name, path, decision))
     if hash_archive(archive_path) != payload['archive_sha256']:
         raise ValueError('The archive differs from the sealed UCR release')
-    if pending:
-        test_output.mkdir(exist_ok=True)
+    cached = {name: row['test_sha256'] for name, row in results.items() if row['status'] == 'scored'}
+    if cached or pending:
         with ZipFile(archive_path) as archive:
+            for name, test_sha256 in cached.items():
+                if hash_test_member(archive, name) != test_sha256:
+                    raise ValueError(f'{name}: an existing evaluation differs from the official TEST member')
+            if pending:
+                test_output.mkdir(exist_ok=True)
             for name, path, decision in pending:
                 train, metadata = read_development(bundle / name / 'development', decision['development'])
                 row = score_locked(decision, train, metadata,
