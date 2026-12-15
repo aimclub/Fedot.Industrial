@@ -226,7 +226,6 @@ class MutationExecution:
 
     @property
     def parent_exhausted(self) -> bool:
-        # A different catalog offset can expose plans beyond this attempt's cap.
         return (self.status is MutationExecutionStatus.NO_ADMISSIBLE_PLAN
                 and (self.planning is None or not self.planning.truncated))
 
@@ -295,13 +294,13 @@ class PlannedMutation:
                               max_arity=self.operator.requirements.max_arity,
                               max_edits=self.policy.max_repair_edits if repair else 1)
 
-    def __call__(self, population):
+    def __call__(self, population, *, family_offset=0):
         parents = [population] if isinstance(population, Individual) else list(population)
-        candidates = [self._mutate(parent) for parent in parents]
+        candidates = [self._mutate(parent, family_offset) for parent in parents]
         results = [candidate for candidate in candidates if candidate is not None]
         return (results[0] if results else []) if len(parents) == 1 else results
 
-    def _mutate(self, parent):
+    def _mutate(self, parent, family_offset=0):
         before = project_for_mutation(parent.graph, self.graph_generation_params)
         repair = repair_graph(before, limits=self._limits(repair=True), raw_input=self.raw_input)
         if isinstance(repair, MutationRejection):
@@ -331,6 +330,9 @@ class PlannedMutation:
             _STRUCTURAL_KINDS[mutation_name(action)] for index, action in enumerate(actions)
             if mutation_name(action) in _STRUCTURAL_KINDS
             and (probabilities is None or probabilities[index] > 0)))
+        if enabled and family_offset:
+            start = family_offset % len(enabled)
+            enabled = enabled[start:] + enabled[:start]
         limits = replace(self._limits(), max_candidates=max(0, self.policy.max_candidates - repair.examined))
         enumeration = enumerate_validated_mutation_plans(prepared, operations, limits=limits, kinds=enabled,
                                                          raw_input=self.raw_input, catalog_offset=random.getrandbits(64))

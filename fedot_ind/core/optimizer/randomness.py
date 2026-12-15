@@ -67,13 +67,13 @@ class SeededOperator:
 class SeededMutation(SeededOperator):
     """Seed each candidate separately, including unsuccessful mutation attempts."""
 
-    def __call__(self, population):
+    def __call__(self, population, **kwargs):
         individuals = [population] if isinstance(population, Individual) else list(population)
         results = []
         for parent in individuals:
             address = self.next_randomness()
             with operator_random_scope(address.seed):
-                candidate = self.operator(parent)
+                candidate = self.operator(parent, **kwargs)
             # GOLEM may return the parent when mutation is skipped, or [] when
             # attempts are exhausted. Do not overwrite a parent's existing seed.
             if isinstance(candidate, Individual):

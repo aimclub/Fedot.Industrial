@@ -377,6 +377,41 @@ def test_truncated_catalog_stops_at_attempt_budget():
     assert all(e.examined == 1 and e.planning.truncated for e in executions)
 
 
+@pytest.mark.parametrize('drop_first', [False, True])
+def test_retry_reaches_a_valid_drop_with_one_candidate(drop_first):
+    actions = [MutationTypesEnum.single_change, MutationTypesEnum.single_drop]
+    if drop_first:
+        actions.reverse()
+    operator, parent = _planned(actions, policy=MutationPlanningPolicy(max_candidates=1))
+    operator.raw_input = RawInputSpec('tabular', True)
+    operations = {op.name: op for op in operator.catalog.capabilities}
+    operator.catalog = replace(operator.catalog, capabilities=(operations['scaling'], operations['ridge']))
+
+    population, executions = _extend(operator, parent, rounds=2, attempts=3)
+
+    assert len(population) == 2
+    assert len(executions) == (1 if drop_first else 2)
+    assert all(execution.examined == 1 for execution in executions)
+    assert executions[-1].action == 'single_drop'
+
+
+@pytest.mark.parametrize('cap', [4, 5])
+def test_exhausted_replacements_stop_after_one_attempt(cap):
+    operator, parent = _planned(
+        [MutationTypesEnum.single_change], policy=MutationPlanningPolicy(max_candidates=cap),
+    )
+    operator.raw_input = RawInputSpec('tabular', True)
+    operations = {op.name: op for op in operator.catalog.capabilities}
+    operator.catalog = replace(operator.catalog, capabilities=(operations['scaling'], operations['ridge']))
+
+    population, executions = _extend(operator, parent, rounds=2, attempts=3)
+
+    assert population == [parent]
+    assert executions[0].examined == 4
+    assert len(executions) == 1
+    assert executions[0].parent_exhausted
+
+
 def test_empty_complete_catalog_stops_after_one_attempt():
     operator, parent = _planned([MutationTypesEnum.single_change])
     operator.catalog = replace(operator.catalog, capabilities=())
