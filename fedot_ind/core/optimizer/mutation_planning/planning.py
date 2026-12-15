@@ -174,8 +174,8 @@ def _enumerate_mutation_plans(
     Nodes and edge locations share each family's budget by round robin. The
     caller can rotate the catalog with an explicit offset to avoid a permanent
     lexicographic prefix under small budgets. Repeated kinds and outcomes
-    are deduplicated, while edge/parent order is never permuted. Truncation is
-    conservative: reaching the cap means further candidates may exist.
+    are deduplicated, while edge/parent order is never permuted. A lookahead
+    checks for another proposal without validating it past the budget.
     ADD interleaves insertion and reuse of an existing edge as a branch. A
     confirmed raw_input enables primary DROP and is captured for plan replay.
     """
@@ -197,42 +197,32 @@ def _enumerate_mutation_plans(
             report), **metadata)
     if limits.max_edits == 0:
         return MutationCandidates((), 0, False, **metadata)
-    streams = [_proposals(spec, operations, kind, raw_input, catalog_offset) for kind in kinds]
+    proposals = _interleave([_proposals(spec, operations, kind, raw_input, catalog_offset) for kind in kinds])
     signature = graph_signature(spec)
     plans = []
     seen = {candidate_signature(spec)}
     examined = 0
     diagnostics = []
-    while streams and examined < limits.max_candidates:
-        remaining = []
-        for stream in streams:
-            if examined == limits.max_candidates:
-                remaining.append(stream)
-                continue
-            edit = next(stream, None)
-            if edit is None:
-                continue
-            remaining.append(stream)
-            examined += 1
-            plan = MutationPlan(signature, (edit,), raw_input)
-            # This enumeration already validated spec, budgets and raw_input.
-            # The public replay API still checks its source signature each time.
-            outcome = _apply_edits_to_valid_source(spec, plan.edits, limits=limits, raw_input=raw_input)
-            if isinstance(outcome, AppliedMutation):
-                key = candidate_signature(outcome.graph)
-                if key not in seen:
-                    seen.add(key)
-                    plans.append(plan)
-                    if _validated_outcomes is not None:
-                        _validated_outcomes.append((plan, outcome))
-                    diagnostics.append(CandidateDiagnostic(edit, CandidateStatus.ADMISSIBLE))
-                else:
-                    diagnostics.append(CandidateDiagnostic(edit, CandidateStatus.DUPLICATE, ("duplicate_graph",)))
+    for edit in islice(proposals, limits.max_candidates):
+        examined += 1
+        plan = MutationPlan(signature, (edit,), raw_input)
+        # This enumeration already validated spec, budgets and raw_input.
+        # The public replay API still checks its source signature each time.
+        outcome = _apply_edits_to_valid_source(spec, plan.edits, limits=limits, raw_input=raw_input)
+        if isinstance(outcome, AppliedMutation):
+            key = candidate_signature(outcome.graph)
+            if key not in seen:
+                seen.add(key)
+                plans.append(plan)
+                if _validated_outcomes is not None:
+                    _validated_outcomes.append((plan, outcome))
+                diagnostics.append(CandidateDiagnostic(edit, CandidateStatus.ADMISSIBLE))
             else:
-                codes = outcome.report.error_codes if outcome.report is not None else ()
-                diagnostics.append(CandidateDiagnostic(edit, CandidateStatus.REJECTED, codes or (outcome.code.value,)))
-        streams = remaining
-    return MutationCandidates(tuple(plans), examined, bool(streams),
+                diagnostics.append(CandidateDiagnostic(edit, CandidateStatus.DUPLICATE, ("duplicate_graph",)))
+        else:
+            codes = outcome.report.error_codes if outcome.report is not None else ()
+            diagnostics.append(CandidateDiagnostic(edit, CandidateStatus.REJECTED, codes or (outcome.code.value,)))
+    return MutationCandidates(tuple(plans), examined, next(proposals, None) is not None,
                               diagnostics=tuple(diagnostics), **metadata)
 
 
