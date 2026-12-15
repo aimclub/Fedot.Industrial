@@ -73,11 +73,16 @@ def _rmse(target, prediction):
     return float(np.sqrt(np.mean(np.square(target - prediction))))
 
 
+def probability_log_loss(target, probabilities, class_count):
+    p = np.asarray(probabilities, dtype=np.float64)
+    return float(log_loss(target, p / p.sum(axis=1, keepdims=True), labels=np.arange(class_count)))
+
+
 def _class_metrics(target, probabilities, classes):
     labels = probabilities.argmax(axis=1)
     return dict(accuracy=float(accuracy_score(target, labels)),
                 balanced_accuracy=float(balanced_accuracy_score(target, labels)),
-                log_loss=float(log_loss(target, probabilities, labels=np.arange(len(classes)))))
+                log_loss=probability_log_loss(target, probabilities, len(classes)))
 
 
 def _class_targets(panel, classes):
@@ -86,6 +91,44 @@ def _class_targets(panel, classes):
         return np.array([order[label] for label in panel.target])
     except KeyError as error:
         raise ValueError('A label is absent from the frozen class order') from error
+
+
+def combine_predictions(method, score, *, classes=(), train=None, target=None):
+    if method == 'mean':
+        return score.mean(axis=1), {}
+    if method == 'log_pool' and classes:
+        return softmax(np.log(np.maximum(score, 1e-12)).mean(axis=1), axis=1), dict(probability_floor=1e-12)
+    if train is None or target is None:
+        raise ValueError('A learned fusion requires out-of-fold predictions')
+    if method == 'weighted_mean':
+        def loss(weights):
+            prediction = np.einsum('nb...,b->n...', train, weights)
+            return (probability_log_loss(target, prediction, len(classes)) if classes
+                    else _rmse(target, prediction))
+
+        weights = min(_weights(train.shape[1]), key=lambda w: (loss(w), np.linalg.norm(w - 1 / train.shape[1])))
+        return np.einsum('nb...,b->n...', score, weights), dict(weights=weights.tolist())
+    if (method == 'logistic' and classes) or (method == 'ridge' and not classes):
+        model = LogisticRegression(C=1., max_iter=500) if classes else Ridge(alpha=1.)
+        model.fit(train.reshape(len(train), -1), target)
+        x = score.reshape(len(score), -1)
+        return (model.predict_proba(x), dict(C=1.)) if classes else (model.predict(x), dict(alpha=1.))
+    raise ValueError('Unknown fusion for the selected task')
+
+
+def combine_out_of_fold(method, folds, assessment, *, development, holdout):
+    classes = assessment[0].classes if assessment else ()
+    _, keys, train, score = _stack(folds, assessment, development=development, holdout=holdout, classes=classes)
+    if classes and set(keys) != set(development.rows):
+        raise ValueError('Learned classification fusion requires out-of-fold predictions for every fit object')
+    fit = development.take(keys)
+    if fit.target.shape != fit.rows.shape:
+        raise ValueError('Fusion requires one target per object')
+    target = _class_targets(fit, classes) if classes else fit.target.astype(float)
+    if not np.isfinite(target).all():
+        raise ValueError('Fusion targets must be finite')
+    prediction, params = combine_predictions(method, score, classes=classes, train=train, target=target)
+    return prediction, dict(tuning_keys=keys, selected_params=params)
 
 
 def evaluate_fusion(folds, assessment, *, development, holdout, classes):
@@ -109,9 +152,12 @@ def evaluate_fusion(folds, assessment, *, development, holdout, classes):
             return _class_metrics(score_y, outcome, classes)
         return dict(rmse=_rmse(score_y, outcome), mae=float(mean_absolute_error(score_y, outcome)))
 
-    def run(method, predict):
+    def run(method):
         started = perf_counter()
-        prediction, params = predict()
+        if method == 'best_single':
+            prediction, params = best_single()
+        else:
+            prediction, params = combine_predictions(method, score, classes=classes, train=train, target=train_y)
         duration = perf_counter() - started
         return dict(method=method, selected_params=params, seconds=duration, metrics=prepare(prediction),
                     predictions=prediction.tolist())
@@ -121,32 +167,14 @@ def evaluate_fusion(folds, assessment, *, development, holdout, classes):
             return float(log_loss(train_y, prediction, labels=np.arange(len(classes))))
         return _rmse(train_y, prediction)
 
-    def weighted():
-        def rank(weights):
-            loss = tuning_loss(np.einsum('nb...,b->n...', train, weights))
-            return loss, np.linalg.norm(weights - 1 / len(branches))
-
-        weights = min(_weights(len(branches)), key=rank)
-        return np.einsum('nb...,b->n...', score, weights), dict(weights=weights.tolist())
-
     def best_single():
         losses = [tuning_loss(train[:, index]) for index in range(len(branches))]
         index = int(np.argmin(losses))
         return score[:, index], dict(branch=branches[index], metric='log_loss' if classes else 'rmse',
                                      oof_loss=losses[index])
 
-    def fitted():
-        model = LogisticRegression(C=1., max_iter=500) if classes else Ridge(alpha=1.)
-        model.fit(train.reshape(len(train), -1), train_y)
-        x = score.reshape(len(score), -1)
-        return (model.predict_proba(x), dict(C=1.)) if classes else (model.predict(x), dict(alpha=1.))
-
-    results = [run('mean', lambda: (score.mean(axis=1), {})), run('weighted_mean', weighted)]
-    if classes:
-        results.append(run('log_pool', lambda: (softmax(np.log(np.maximum(score, 1e-12)).mean(axis=1), axis=1),
-                                                dict(probability_floor=1e-12))))
-    results.append(run('logistic' if classes else 'ridge', fitted))
-    results.append(run('best_single', best_single))
+    methods = ('mean', 'weighted_mean', 'log_pool', 'logistic') if classes else ('mean', 'weighted_mean', 'ridge')
+    results = [run(method) for method in (*methods, 'best_single')]
     baselines = {row['method']: row['metrics'] for row in (results[0], results[-1])}
     for row in results:
         row['metric_deltas'] = {

@@ -126,7 +126,7 @@ def test_staged_worker_submission_excludes_targets_and_preserves_receipt(device,
     score = Panel('Synthetic', np.array(keys), features, np.array([4., 1., 1.]).view(_CoordinatorTargets))
     classical, neural = Branch(('recurrence_rqa', 'pilot_ridge')), Branch(('tser_inception',))
     graph = Graph.of((classical, neural) if mixed else (classical,))
-    job = Job(graph, (ValidationFold(fit, score, (8,)),), (),
+    job = Job(graph, (ValidationFold(fit, score, (8,), (4, 2)),), (),
               {neural.head: training.TrainingHyperparameters(0.001, 8)}, device, 'test receipt')
     monkeypatch.setattr(runtime, '_CLASSICAL_PREDICTIONS', OrderedDict())
     monkeypatch.setattr(runtime, '_branch_predictions',
@@ -137,13 +137,13 @@ def test_staged_worker_submission_excludes_targets_and_preserves_receipt(device,
     def simulated_neural(prepared, *, reservation_mib):
         assert reservation_mib == (0 if device == 'cpu' else 64)
         if mixed:
-            head, = (item for item in prepared.folds[0] if isinstance(item, staged.PreparedHead))
+            head, = (item for item in prepared.folds[0][0] if isinstance(item, staged.PreparedHead))
             assert head.target.tolist() == [6., 2., 4.]
             assert head.params['fit_rows'] == [4, 8, 2] and head.params['epoch_validation'] == [8]
             assert head.params['device'] == device
         return staged.StagedReceipt(tuple(
-            tuple((item.score[:, 0, 0], trace, False) if isinstance(item, staged.PreparedHead) else item
-                  for item in fold) for fold in prepared.folds), peak)
+            tuple(tuple((item.score[:, 0, 0], trace, False) if isinstance(item, staged.PreparedHead) else item
+                        for item in fold) for fold in group) for group in prepared.folds), peak)
 
     monkeypatch.setattr(staged, 'fit_heads', simulated_neural)
     cleanup = Mock()
@@ -178,6 +178,7 @@ def test_staged_worker_submission_excludes_targets_and_preserves_receipt(device,
     assert worker_fold.score.rows.tolist() == keys
     assert worker_fold.fit.target.tolist() == [6., 2., 4.]
     assert worker_fold.epoch_validation == (8,)
+    assert worker_fold.epoch_fit == (4, 2)
     value = result.value
     assert value['folds'][0]['keys'] == keys
     assert value['folds'][0]['predictions'] == [3., 1., 2.]

@@ -52,6 +52,10 @@ def test_small_degenerate_mode_uses_the_global_model_explicitly():
     assert result['distortion']['zero_denominator']
     assert result['distortion']['global_error'] is None
     assert result['distortion']['between']['total_pairs'] == 0
+    shared = compare_charts(fold, ('a', 'b'), test_local=False)
+    assert set(shared['metrics']) == {'global', 'global_ensemble'}
+    assert shared['metrics']['global_ensemble'] == result['metrics']['global_ensemble']
+    assert shared['clusters'] == result['clusters']
 
 
 def _scalar_bank(values):

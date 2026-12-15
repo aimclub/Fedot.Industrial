@@ -62,9 +62,14 @@ def _regression_panel(name, cases, target, metadata):
     return Panel(name, np.arange(len(target)), features, target)
 
 
+def parse_regression_panel(path, content, name):
+    """Parse verified .ts bytes without reading a different split from disk."""
+    return _regression_panel(name, *load_local_ts_cases(path, content=content))
+
+
 def load_regression_train(root, name, asset):
     path, content = _train_snapshot(root, name, asset)
-    return _regression_panel(name, *load_local_ts_cases(path, content=content))
+    return parse_regression_panel(path, content, name)
 
 
 def exact_series_evidence(panel, source):

@@ -54,21 +54,9 @@ def _batch(session, jobs, budget, seed, deadline, evaluator, attempts, *, accele
                              session=session, on_attempt=attempts.append, on_success=on_success)
 
 
-def _history_graph(graph):
-    from golem.core.optimisers.graph import OptGraph, OptNode
-
-    roots = []
-    for branch in graph.branches:
-        nodes = []
-        for name in branch.operations:
-            nodes = [OptNode({'name': name, 'params': {'parameter_index': branch.parameter}
-                              if name == branch.head else {}}, nodes_from=nodes)]
-        roots.extend(nodes)
-    return OptGraph(roots[0] if len(roots) == 1 else OptNode('pilot_probability_mean', nodes_from=roots))
-
-
 def _folds(panel, receipt):
-    return tuple(ValidationFold(panel.take(fold['fit']), panel.take(fold['score']), tuple(fold['epoch_validation']))
+    return tuple(ValidationFold(panel.take(fold['fit']), panel.take(fold['score']), tuple(fold['epoch_validation']),
+                                tuple(fold.get('epoch_fit', ())))
                  for fold in receipt['inner'])
 
 
@@ -134,22 +122,23 @@ def calibrate(session, data, output, budget, seed, receipt_sha256, *, device='cu
 
 
 def search(session, data, output, budget, seed, receipt_sha256, recipe_decision, *,
-           device='cuda:0', evaluator=evaluate, regression=False, accelerator=None, journal=None, branch_cache=None):
+           device='cuda:0', evaluator=evaluate, regression=False, accelerator=None, journal=None, branch_cache=None,
+           expanded=False):
     from contextlib import nullcontext
 
     scheduler = asdict(session.config) if journal is not None else None
-    binding = dict(search_space=search_space_version(regression=regression), seed=seed, device=device,
+    binding = dict(search_space=search_space_version(regression=regression, expanded=expanded), seed=seed, device=device,
                    development_sha256=receipt_sha256, recipes=recipe_decision, budget=asdict(budget),
                    scheduler=scheduler, workers=session.max_workers if journal is not None else None,
                    accelerator=asdict(accelerator) if accelerator is not None else None)
     with nullcontext() if journal is None else journal.session(binding):
         return _search(session, data, output, budget, seed, receipt_sha256, recipe_decision,
                        device=device, evaluator=evaluator, regression=regression, accelerator=accelerator,
-                       journal=journal, branch_cache=branch_cache)
+                       journal=journal, branch_cache=branch_cache, expanded=expanded)
 
 
 def _search(session, data, output, budget, seed, receipt_sha256, recipe_decision, *,
-            device, evaluator, regression, accelerator, journal, branch_cache):
+            device, evaluator, regression, accelerator, journal, branch_cache, expanded):
     from golem.core.optimisers.fitness.fitness import SingleObjFitness
     from golem.core.optimisers.objective.objective import ObjectiveInfo
     from golem.core.optimisers.opt_history_objects.individual import Individual
@@ -174,8 +163,8 @@ def _search(session, data, output, budget, seed, receipt_sha256, recipe_decision
         kept = population[:budget.elites]
         sources = tuple(graph for graph, _ in rank(evaluated.items())) if tuning else tuple(g for g, _ in kept)
         expected = budget.population - len(kept)
-        graphs = (initial(regression=regression) if not generation
-                  else proposals(sources, seen, expected, tune=tuning, rng=rng, regression=regression))
+        graphs = (initial(regression=regression, expanded=expanded) if not generation else
+                  proposals(sources, seen, expected, tune=tuning, rng=rng, regression=regression, expanded=expanded))
         if len(graphs) != expected:
             generation_records.append(dict(index=generation, status='insufficient_unique_proposals'))
             break
@@ -199,7 +188,7 @@ def _search(session, data, output, budget, seed, receipt_sha256, recipe_decision
         current = tuple((graph, result.value['loss']) for graph, result in zip(graphs, results, strict=True)
                         if result.status.value == 'succeeded')
         for graph, loss in current:
-            native[graph] = Individual(_history_graph(graph), fitness=SingleObjFitness(loss), uid=graph.key)
+            native[graph] = Individual(graph.to_history_graph(), fitness=SingleObjFitness(loss), uid=graph.key)
         seen.update(graph.key for graph in graphs)
         evaluated.update(current)
         population = rank((*kept, *current))
@@ -219,7 +208,7 @@ def _search(session, data, output, budget, seed, receipt_sha256, recipe_decision
         graph, loss = rank(evaluated.items())[0]
         winner = dict(graph=asdict(graph), graph_sha256=graph.key, loss=loss)
     result = dict(status='complete' if complete else 'incomplete', dataset=panel.dataset, seed=seed,
-                  objective=objective, search_space=search_space_version(regression=regression),
+                  objective=objective, search_space=search_space_version(regression=regression, expanded=expanded),
                   official_test_used=False, development_sha256=receipt_sha256, generations=generation_records,
                   attempts=[asdict(item) for item in attempts], winner=winner,
                   stages=[asdict(item) for item in stages],

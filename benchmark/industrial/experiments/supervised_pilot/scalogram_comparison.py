@@ -14,21 +14,14 @@ from benchmark.industrial.experiments.supervised_pilot.data import read_developm
 from benchmark.industrial.experiments.supervised_pilot.execution import _folds, read_record, write_record
 from benchmark.industrial.experiments.supervised_pilot.protocol import TSC_VERSION
 from benchmark.industrial.experiments.supervised_pilot.recurrence import METRICS, RecurrenceTransform
+from benchmark.industrial.experiments.supervised_pilot.runtime import ValidationFold
 from benchmark.industrial.experiments.supervised_pilot.scalogram import (
-    ScalogramNormalization, ScalogramSpec, integer_keys, scalograms,
+    ScalogramClassifier, ScalogramSpec, cwt_inputs, default_cwt, integer_keys,
 )
 from benchmark.industrial.experiments.supervised_pilot.training import LabelCodec, NeuralClassifier, training_policy
 
 
 WAVELETS = ('morl', 'mexh', 'cmor1.5-1.0')
-
-
-class ScalogramClassifier(NeuralClassifier):
-    def _features(self, features):
-        x = np.asarray(features, dtype=np.float32)
-        if x.ndim != 4 or x.shape[1:] != tuple(self.params['image_shape']) or not np.isfinite(x).all():
-            raise ValueError('CNN expected the exact CWT image shape and finite inputs')
-        return np.ascontiguousarray(x)
 
 
 @dataclass(frozen=True)
@@ -46,12 +39,7 @@ def _images(fit_panel, score_panel, epoch_validation, spec, *, fit_target):
         fit = transform.transform(fit_data.features)
         score = transform.transform(score_data.features)
         return fit, score, transform.layout.image_shape
-    fit, score = scalograms(fit_panel, spec), scalograms(score_panel, spec)
-    if fit.rows != tuple(fit_panel.rows) or score.rows != tuple(score_panel.rows):
-        raise ValueError('The scalogram cannot change object order')
-    validation = set(epoch_validation)
-    normalizer = ScalogramNormalization.fit(fit, tuple(row for row in fit.rows if row not in validation))
-    return normalizer.transform(fit), normalizer.transform(score), fit.values.shape[1:]
+    return cwt_inputs(ValidationFold(fit_panel, score_panel, epoch_validation), spec)
 
 
 def _predict_branch(fit_panel, score_panel, epoch_validation, codec, spec, *, device, seed, learning_rate, batch_size):
@@ -213,7 +201,7 @@ def main(argv=None):
     if not classes:
         raise ValueError('The CWT image comparison currently requires classification')
     folds = _folds(panel, receipt)
-    frequencies = tuple(np.geomspace(.025, .25, num=12).tolist())
+    frequencies = default_cwt().frequencies
     policy = training_policy()
     rate, batch_size = policy.learning_rates[0], policy.batches[1]
     report = dict(dataset=panel.dataset, seed=args.seed, development_sha256=checksum, official_test_used=False,
