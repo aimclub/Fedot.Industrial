@@ -16,7 +16,7 @@ from .dag_runtime import evaluate_shared_dags
 from .data import canonical_bytes
 from .runtime import ValidationFold, _evaluation_value, _manifest, fold_groups, score_group
 from .space import LEARNED_FUSIONS, NEURAL, Branch
-from .staged import PreparedCandidate, _prepare_head, fit_heads
+from .staged import PreparedCandidate, _prepare_head, _release_cuda_cache, fit_heads, prediction_fold
 from .training import LabelCodec
 from .tsc_cpu_packing import CpuBatch, CpuPackingPolicy, dispatch_counts, pack_cpu_work
 from .tsc_feature_prefix import fit_prefix, fit_prefix_head, quantile_prefix
@@ -66,6 +66,14 @@ class _Work:
         cost = (100 if self.neural else 80 if isinstance(part, Branch) and
                 'quantile_extractor_torch' in part.operations else 1 + len(self.members))
         return cost * len(self.fold.fit.rows)
+
+
+def _worker_payload(payload):
+    task, item = payload
+    if isinstance(item, CpuBatch):
+        fold = prediction_fold(item.units[0].fold)
+        return task, replace(item, units=tuple(replace(unit, fold=fold) for unit in item.units))
+    return task, replace(item, fold=prediction_fold(item.fold))
 
 
 @dataclass(frozen=True)
@@ -389,9 +397,14 @@ def execute_tsc_work(plan, work, *, session, accelerator, on_stage=None, on_atte
     payloads = tuple((item.task, item) for item in scheduled)
     reserve = accelerator.stage_mib
     fit = partial(_neural, reserve=reserve, deterministic_cuda=deterministic)
-    chains = tuple((EvaluationStage('prepare', _prepare), EvaluationStage('neural', fit, reserve)) if item.neural
-                   else (EvaluationStage('classical', _classical_batch if isinstance(item, CpuBatch) else _classical),)
-                   for item in scheduled)
+
+    def stages_for(item):
+        if item.neural:
+            cleanup = partial(_release_cuda_cache, item.members[0].job.device)
+            return EvaluationStage('prepare', _prepare), EvaluationStage('neural', fit, reserve, cleanup)
+        return (EvaluationStage('classical', _classical_batch if isinstance(item, CpuBatch) else _classical),)
+
+    chains = tuple(map(stages_for, scheduled))
     receive, published = _success_observer(work.candidates, on_success, started, deadline)
     for row in results.values():
         receive(row)
@@ -431,7 +444,7 @@ def execute_tsc_work(plan, work, *, session, accelerator, on_stage=None, on_atte
         derived = replace(plan, tasks=tuple(task for task, _ in payloads), total_timeout_seconds=remaining)
         rows = execute_dask_plan(derived, payloads, _classical, session=session, on_stage=observe,
                                  on_attempt=on_attempt, on_success=received,
-                                 stages=DaskStages(chains, accelerator.budget))
+                                 stages=DaskStages(chains, accelerator.budget, worker_payload=_worker_payload))
         for row in rows:
             item = by_id[row.candidate_id]
             if row.candidate_id not in observed or row.status is not ExecutionStatus.SUCCEEDED:

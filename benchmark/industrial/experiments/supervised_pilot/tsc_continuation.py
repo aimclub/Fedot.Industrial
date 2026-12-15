@@ -4,9 +4,11 @@ import argparse
 from dataclasses import asdict, dataclass
 from importlib.metadata import distribution
 from math import isfinite
+import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 
 from filelock import FileLock
@@ -65,11 +67,11 @@ def replay_tree_sha256(git=_git, *, tree='HEAD'):
     return _sha([entry for entry in entries if entry and entry.partition('\t')[2] != REPLAY_CATALOG])
 
 
-def verify_replay_code(git=_git):
+def verify_replay_code(git=_git, *, catalogue_git=None):
     """Allow only reviewed code for the legacy candidate evaluator."""
     if git('status', '--porcelain', '--untracked-files=normal', '--', *REPLAY_SCOPE):
         raise ValueError('Legacy continuation requires committed runtime sources')
-    profiles = parse_protocol_json(git('show', f'HEAD:{REPLAY_CATALOG}'))
+    profiles = parse_protocol_json((catalogue_git or git)('show', f'HEAD:{REPLAY_CATALOG}'))
     if (not isinstance(profiles, dict) or set(profiles) != {'legacy_commit', 'candidate_trees'}
             or profiles['legacy_commit'] != LEGACY_COMMIT
             or not isinstance(profiles['candidate_trees'], dict) or not profiles['candidate_trees']
@@ -77,6 +79,31 @@ def verify_replay_code(git=_git):
         raise ValueError('Invalid legacy continuation profile catalogue')
     if replay_tree_sha256(git) not in profiles['candidate_trees'].values():
         raise ValueError('Legacy continuation does not support this runtime tree')
+
+
+def _run_candidate_checkout(args, *, catalogue_git=_git):
+    checkout = args.candidate_checkout.resolve(strict=True)
+
+    def git(*command):
+        return subprocess.check_output(('git', '-C', str(checkout), *command), encoding='utf-8').strip()
+
+    if (Path(git('rev-parse', '--show-toplevel')).resolve() != checkout
+            or git('status', '--porcelain', '--untracked-files=normal')):
+        raise ValueError('Candidate checkout must be the root of a clean Git worktree')
+    verify_replay_code(git, catalogue_git=catalogue_git)
+    command = [sys.executable, '-m', 'benchmark.industrial.experiments.supervised_pilot.tsc_continuation', args.action,
+               '--snapshot', str(args.snapshot.resolve()), '--snapshot-sha256', args.snapshot_sha256,
+               '--development', str(args.development.resolve()), '--development-sha256', args.development_sha256,
+               '--extra-generations', str(args.extra_generations)]
+    if args.action == 'run':
+        command.extend(('--output', str(args.output.resolve()), '--plan-sha256', args.plan_sha256))
+    env = os.environ.copy()
+    python_paths = [checkout, *(checkout / 'packages' / name / 'src' for name in
+                                ('industrial-neural', 'industrial-forecasting'))]
+    if env.get('PYTHONPATH'):
+        python_paths.extend(Path(path).resolve() for path in env['PYTHONPATH'].split(os.pathsep) if path)
+    env['PYTHONPATH'] = os.pathsep.join(map(str, python_paths))
+    return subprocess.run(command, cwd=checkout, env=env, check=False).returncode
 
 
 def _profile(receipt):
@@ -293,6 +320,8 @@ def main(argv=None):
                         help='PyWavelets version from the original search environment record')
     for name in ('plan', 'run'):
         command = commands.add_parser(name)
+        command.add_argument('--candidate-checkout', type=Path,
+                             help='Run in a clean, previously verified candidate checkout')
         command.add_argument('--snapshot', required=True, type=Path)
         command.add_argument('--snapshot-sha256', required=True)
         command.add_argument('--development', required=True, type=Path)
@@ -302,6 +331,8 @@ def main(argv=None):
             command.add_argument('--output', required=True, type=Path)
             command.add_argument('--plan-sha256', required=True)
     args = parser.parse_args(argv)
+    if args.action != 'export' and args.candidate_checkout is not None:
+        return _run_candidate_checkout(args)
     runtime = search_journal.runtime_revision()
     if args.action == 'export':
         if args.snapshot.resolve().is_relative_to(args.source.resolve()):

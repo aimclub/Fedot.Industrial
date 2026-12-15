@@ -56,9 +56,14 @@ def test_work_shares_nested_and_outer_components_but_preserves_output_order(pack
         assert simple.references[0] == weighted.references[-1]
         assert weighted.references == logistic.references
         assert len({ref.work_id for row in weighted.references for ref in row}) == 6
-    results = {unit.task.candidate_id: ExecutionResult(
-        unit.task.candidate_id, ExecutionStatus.SUCCEEDED, 0., _classical((unit.task, unit)))
-        for unit in plan.work}
+    results = {}
+    for unit in plan.work:
+        payload = tsc_work_dispatch._worker_payload((unit.task, unit))
+        assert not hasattr(payload[1].fold.score, 'target')
+        assert payload[1].fold.epoch_fit == unit.fold.epoch_fit
+        assert payload[1].fold.epoch_validation == unit.fold.epoch_validation
+        results[unit.task.candidate_id] = ExecutionResult(
+            unit.task.candidate_id, ExecutionStatus.SUCCEEDED, 0., _classical(payload))
     for row in plan.candidates:
         expected = evaluate_tsc(row.task, row.job)
         actual = _assemble(row, results, 0.).value
@@ -135,6 +140,8 @@ def test_shared_cuda_marks_neural_stages_as_deterministic(monkeypatch, packet):
             assert prepare.accelerator_mib == 0
             assert neural.accelerator_mib == 100
             assert neural.evaluate.keywords == {'reserve': 100, 'deterministic_cuda': True}
+            assert neural.cleanup.args == ('cuda:0',)
+        assert stages.worker_payload is tsc_work_dispatch._worker_payload
         return tuple(ExecutionResult(item.candidate_id, ExecutionStatus.TIMED_OUT, 0.,
                                      error=ExecutionError('Timeout', 'injected')) for item in inner.tasks)
 
@@ -343,7 +350,7 @@ def test_historical_stage_cost_can_change_dispatch_order_without_reordering_cand
 def _run_stages_locally(plan, payloads, _evaluate, *, stages, on_success, **kwargs):
     from fedot_ind.core.optimizer.evaluation.executors import _invoke
 
-    results = [_invoke(task, (task, item), chain[0].evaluate)
+    results = [_invoke(task, stages.worker_payload((task, item)), chain[0].evaluate)
                for (task, item), chain in zip(payloads, stages.chains, strict=True)]
     for row in results:
         if row.status is ExecutionStatus.SUCCEEDED:
@@ -384,7 +391,10 @@ def test_identical_quantile_prefix_runs_once_per_fold_and_preserves_probabilitie
     accelerator = PilotAccelerator(AcceleratorBudget(2, 200), 100)
     (result,) = execute_tsc_work(DaskEvaluationPlan((task,)), work, session=None, accelerator=accelerator,
                                  optimize_cpu=True, on_dispatch=counts.append)
-    assert fitted == [job.folds[0]]
+    projected, = fitted
+    assert projected.fit is job.folds[0].fit
+    assert not hasattr(projected.score, 'target')
+    np.testing.assert_array_equal(projected.score.rows, job.folds[0].score.rows)
     for unit, values in zip(work.work, evaluated, strict=True):
         np.testing.assert_array_equal(values, expected_components[unit.task.candidate_id])
     assert result.value['folds'] == expected['folds']
@@ -453,16 +463,23 @@ def test_measured_short_batch_isolates_failed_logical_task(monkeypatch, packet):
 
 
 @pytest.mark.parametrize('shared', [False, True])
-def test_search_uses_opt_in_mode_and_binds_its_checkpoint(monkeypatch, tmp_path, packet, shared):
+@pytest.mark.parametrize('unbounded', [False, True])
+def test_search_uses_opt_in_mode_and_binds_its_checkpoint(monkeypatch, tmp_path, packet, shared, unbounded):
     task, job = packet[0][0]
-    config = GpuAdmission('cuda:0', 3, 2, 200, 100, 900, 1200)
+    deadlines = (None, None) if unbounded else (900, 1200)
+    config = GpuAdmission('cuda:0', 3, 2, 200, 100, *deadlines)
     mode = TscDaskMode.SHARED_CUDA_DETERMINISTIC
     panel = job.folds[0].fit
     monkeypatch.setattr(tsc_v3_search, 'read_development', lambda *_: (
         panel, {'classes': job.classes, 'train_sha256': 'train-digest'}))
     monkeypatch.setattr(tsc_v3_search, '_folds', lambda *_: job.folds)
     monkeypatch.setattr(tsc_v3_search, 'runtime_revision', lambda: 'runtime-digest')
-    monkeypatch.setattr(tsc_v3_search, 'DaskEvaluationSession', lambda *_: nullcontext('mock-session'))
+
+    def session(*_, startup_timeout):
+        assert startup_timeout == 60
+        return nullcontext('mock-session')
+
+    monkeypatch.setattr(tsc_v3_search, 'DaskEvaluationSession', session)
 
     def fake_search(space, output, journal, *, seed, binding, batch, budget):
         assert binding.get('dask_mode') == (mode.value if shared else None)
@@ -472,13 +489,16 @@ def test_search_uses_opt_in_mode_and_binds_its_checkpoint(monkeypatch, tmp_path,
     def candidate_executor(plan, jobs, *, session, **kwargs):
         assert not shared and session == 'mock-session'
         assert plan.tasks == (task,)
-        assert plan.candidate_timeout_seconds == 900 < plan.total_timeout_seconds <= 1200
+        if unbounded:
+            assert plan.candidate_timeout_seconds is plan.total_timeout_seconds is None
+        else:
+            assert plan.candidate_timeout_seconds == 900 < plan.total_timeout_seconds <= 1200
         return 'candidate'
 
     def shared_executor(plan, work, *, session, **kwargs):
         assert shared and session == 'mock-session'
         assert plan.tasks == (task,)
-        assert plan.candidate_timeout_seconds == plan.total_timeout_seconds == 900
+        assert plan.candidate_timeout_seconds == plan.total_timeout_seconds == deadlines[0]
         assert work.candidates[0].task == task
         assert kwargs['mode'] is mode
         return mode.value

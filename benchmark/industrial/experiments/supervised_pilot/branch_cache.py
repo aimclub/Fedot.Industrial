@@ -38,6 +38,8 @@ class BranchCache:
         destination = directory / (key + '.npz')
         # The OS releases this per-key lock if a worker is terminated.
         with FileLock(str(destination) + '.lock'):
+            for orphan in directory.glob(f'{key}.*.partial'):
+                orphan.unlink(missing_ok=True)
             if destination.exists():
                 with np.load(destination, allow_pickle=False) as archive:
                     if archive['key'].item() != key:
@@ -46,7 +48,7 @@ class BranchCache:
             prediction = validate(compute())
             temporary = None
             try:
-                with NamedTemporaryFile(dir=directory, suffix='.partial', delete=False) as file:
+                with NamedTemporaryFile(dir=directory, prefix=f'{key}.', suffix='.partial', delete=False) as file:
                     temporary = Path(file.name)
                     np.savez(file, key=key, prediction=prediction)
                     file.flush()

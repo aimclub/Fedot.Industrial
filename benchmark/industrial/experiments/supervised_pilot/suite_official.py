@@ -4,6 +4,7 @@ from dataclasses import asdict, replace
 from time import monotonic
 
 from fedot_ind.core.optimizer.evaluation.contracts import EvaluationTask, ExecutionStatus
+from fedot_ind.core.optimizer.evaluation.dask_executor import DaskCleanupError
 
 from .dag import parse_dag
 from .data import canonical_bytes, digest, read_assessment, read_development
@@ -174,6 +175,8 @@ def _score_models(case, row, test_root, root, freeze_hash, test_identity):
             else:
                 report = evaluated(model_jobs(case, train, description, test, ((label, model),)), spec['seed'])
                 result, = report['results']
+        except DaskCleanupError:
+            raise
         except (ValueError, RuntimeError, TimeoutError, OSError) as exc:
             result = dict(status='failed', error=dict(error_type=type(exc).__name__, message=str(exc)))
         write_record(root / f'{label}.json', dict(**spec, result=result, official_test_used=True,
@@ -194,6 +197,8 @@ def score_official(cases, root, test_root, revision):
         target.mkdir(parents=True, exist_ok=True)
         try:
             _score_models(case, row, test_root, target, record['sha256'], test_receipt['assets'][case.dataset])
+        except DaskCleanupError:
+            raise
         except (ValueError, RuntimeError, TimeoutError, OSError) as exc:
             write_record(target / 'failure.json', dict(kind=type(exc).__name__, detail=str(exc)))
             print(f'{case.dataset}: official data unavailable: {exc}', flush=True)

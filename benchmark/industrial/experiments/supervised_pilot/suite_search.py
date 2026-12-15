@@ -4,7 +4,7 @@ from dataclasses import asdict, replace
 from time import monotonic, time
 
 from fedot_ind.core.optimizer.evaluation.dask_config import DaskExecutionConfig
-from fedot_ind.core.optimizer.evaluation.dask_executor import DaskEvaluationSession
+from fedot_ind.core.optimizer.evaluation.dask_executor import DaskCleanupError, DaskEvaluationSession
 from fedot_ind.core.optimizer.evaluation.dask_stages import AcceleratorBudget
 
 from .branch_cache import BranchCache
@@ -125,6 +125,8 @@ def evaluate_train(cases, root, revision):
                     result = search_one(case, path, arm, seed, revision)
                     assess_one(case, path, result)
                     print(f'{case.dataset}/{seed}/{arm}: {result["status"]}', flush=True)
+                except DaskCleanupError:
+                    raise
                 except (ValueError, RuntimeError, TimeoutError, OSError) as exc:
                     path.mkdir(parents=True, exist_ok=True)
                     write_record(path / 'failure.json', dict(kind=type(exc).__name__, detail=str(exc)))

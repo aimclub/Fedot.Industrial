@@ -206,6 +206,7 @@ def advisor_allows_plan(before: GraphSpec, after: GraphSpec, graph, advisor) -> 
 class MutationExecutionStatus(str, Enum):
     ACCEPTED = "accepted"
     SKIPPED = "skipped"
+    NO_PLAN_FOR_ACTION = "no_plan_for_action"
     NO_ADMISSIBLE_PLAN = "no_admissible_plan"
     REJECTED = "rejected"
     UNSUPPORTED_ACTION = "unsupported_action"
@@ -222,6 +223,11 @@ class MutationExecution:
     message: str = ""
     planning: MutationCandidates | None = None
     unavailable_operations: tuple[str, ...] = ()
+
+    @property
+    def parent_exhausted(self) -> bool:
+        return (self.status is MutationExecutionStatus.NO_ADMISSIBLE_PLAN
+                and (self.planning is None or not self.planning.truncated))
 
     def to_record(self):
         return {"schema_version": "industrial_mutation_execution@1", "status": self.status.value,
@@ -288,13 +294,13 @@ class PlannedMutation:
                               max_arity=self.operator.requirements.max_arity,
                               max_edits=self.policy.max_repair_edits if repair else 1)
 
-    def __call__(self, population):
+    def __call__(self, population, *, family_offset=0):
         parents = [population] if isinstance(population, Individual) else list(population)
-        candidates = [self._mutate(parent) for parent in parents]
+        candidates = [self._mutate(parent, family_offset) for parent in parents]
         results = [candidate for candidate in candidates if candidate is not None]
         return (results[0] if results else []) if len(parents) == 1 else results
 
-    def _mutate(self, parent):
+    def _mutate(self, parent, family_offset=0):
         before = project_for_mutation(parent.graph, self.graph_generation_params)
         repair = repair_graph(before, limits=self._limits(repair=True), raw_input=self.raw_input)
         if isinstance(repair, MutationRejection):
@@ -324,6 +330,9 @@ class PlannedMutation:
             _STRUCTURAL_KINDS[mutation_name(action)] for index, action in enumerate(actions)
             if mutation_name(action) in _STRUCTURAL_KINDS
             and (probabilities is None or probabilities[index] > 0)))
+        if enabled and family_offset:
+            start = family_offset % len(enabled)
+            enabled = enabled[start:] + enabled[:start]
         limits = replace(self._limits(), max_candidates=max(0, self.policy.max_candidates - repair.examined))
         enumeration = enumerate_validated_mutation_plans(prepared, operations, limits=limits, kinds=enabled,
                                                          raw_input=self.raw_input, catalog_offset=random.getrandbits(64))
@@ -364,7 +373,7 @@ class PlannedMutation:
                 self._record(MutationExecution(MutationExecutionStatus.NO_ADMISSIBLE_PLAN,
                              examined=examined,
                              planning=candidates, unavailable_operations=self.catalog.unavailable,
-                             message="No configured positive-weight action has an admissible proposal"))
+                             message="No admissible positive-weight action found within the planning budget"))
                 return None
             action = random.choices([item[0] for item in viable], [item[1] for item in viable], k=1)[0]
         else:
@@ -380,8 +389,12 @@ class PlannedMutation:
             plan = select_mutation_plan(pool, random.getrandbits(64))
             if plan is None:
                 self.operator.agent_experience.collect_experience(parent, action, reward=-1.0)
-                self._record(MutationExecution(MutationExecutionStatus.NO_ADMISSIBLE_PLAN, action=name,
-                                               examined=examined, planning=candidates))
+                # The agent can choose another structural family or a callback next time.
+                alternatives = any(plans_by_kind.values()) or any(
+                    callable(other) and mutation_name(other) not in _STRUCTURAL_KINDS for other in actions)
+                status = (MutationExecutionStatus.NO_PLAN_FOR_ACTION if alternatives
+                          else MutationExecutionStatus.NO_ADMISSIBLE_PLAN)
+                self._record(MutationExecution(status, action=name, examined=examined, planning=candidates))
                 return None
             outcome = enumeration.outcome_for(plan, prepared, self._limits(), self.raw_input)
             if outcome is None:

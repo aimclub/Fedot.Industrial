@@ -10,7 +10,7 @@ from time import monotonic
 
 import numpy as np
 
-from fedot_ind.core.optimizer.evaluation.contracts import EvaluationTask, ExecutionStatus
+from fedot_ind.core.optimizer.evaluation.contracts import EvaluationTask, ExecutionError, ExecutionResult, ExecutionStatus
 from fedot_ind.core.optimizer.evaluation.dask_config import DaskEvaluationPlan, DaskExecutionConfig
 from fedot_ind.core.optimizer.evaluation.dask_executor import DaskEvaluationSession
 from fedot_ind.core.optimizer.evaluation.dask_stages import AcceleratorBudget
@@ -183,16 +183,32 @@ def run_on_development(development, receipt, output, config, seed, generations, 
     with ExitStack() as resources:
         session = None
 
+        def expired(tasks):
+            return tuple(ExecutionResult(task.candidate_id, ExecutionStatus.TIMED_OUT, 0.,
+                                         error=ExecutionError('AttemptExpired', 'Search attempt budget elapsed'))
+                         for task in tasks)
+
         def batch(graphs, persist):
             nonlocal session
             tasks = tuple(EvaluationTask(graph.key, seed) for graph in graphs)
             remaining = None if deadline is None else deadline - monotonic()
             if remaining is not None and remaining <= 0:
-                from fedot_ind.core.optimizer.evaluation.contracts import ExecutionError, ExecutionResult
-
-                return tuple(ExecutionResult(task.candidate_id, ExecutionStatus.TIMED_OUT, 0.,
-                                             error=ExecutionError('AttemptExpired', 'Search attempt budget elapsed'))
-                             for task in tasks)
+                return expired(tasks)
+            if session is None:
+                settings = DaskExecutionConfig()
+                startup = settings.startup_timeout_seconds
+                if remaining is not None:
+                    startup = min(remaining, startup)
+                try:
+                    session = resources.enter_context(
+                        DaskEvaluationSession(config.workers, settings, startup_timeout=startup))
+                except TimeoutError:
+                    if deadline is not None and monotonic() >= deadline:
+                        return expired(tasks)
+                    raise
+                remaining = None if deadline is None else deadline - monotonic()
+                if remaining is not None and remaining <= 0:
+                    return expired(tasks)
             packet_seconds = remaining
             if shared and remaining is not None:
                 packet_seconds = min(remaining, config.candidate_seconds)
@@ -200,8 +216,6 @@ def run_on_development(development, receipt, output, config, seed, generations, 
                                       candidate_timeout_seconds=config.candidate_seconds)
             jobs = tuple((task, TscJob(graph, folds, classes, recipes, config.device))
                          for task, graph in zip(tasks, graphs, strict=True))
-            if session is None:
-                session = resources.enter_context(DaskEvaluationSession(config.workers, DaskExecutionConfig()))
             events = output / 'dask-events.jsonl'
             observers = dict(on_success=persist,
                              on_attempt=lambda item: _append_event(events, 'attempt', item),
