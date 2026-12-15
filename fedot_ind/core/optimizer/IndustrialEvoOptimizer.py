@@ -53,10 +53,10 @@ from fedot_ind.core.optimizer.observability import (
 from fedot_ind.core.optimizer.mutation import mutation_weights, without_resample_mutations
 from fedot_ind.core.optimizer.search_policy.cyclic import CyclicSearchPolicy
 from fedot_ind.core.optimizer.randomness import (
-    CandidateRandomness, SeededOperator, install_seeded_operators, operator_random_scope,
+    CandidateRandomness, SeededMutation, SeededOperator, install_seeded_operators, operator_random_scope,
 )
 from fedot_ind.core.optimizer.mutation_runtime import (
-    MutationExecutionStatus, PlannedMutation, install_extension_aware_advisor, install_planned_mutation,
+    PlannedMutation, install_extension_aware_advisor, install_planned_mutation,
 )
 from fedot_ind.integration.fedot.evaluation import confirmed_input_from_objective
 from fedot_ind.core.optimizer.graph_validation.adapters import infer_forecast_horizon
@@ -375,6 +375,9 @@ class IndustrialEvoOptimizer(EvoGraphOptimizer):
         run_seed = getattr(self, 'evolution_config', EvolutionConfig()).random_seed
         pop_graphs = [ind.graph for ind in new_population]
         exhausted_parents = set()
+        family_offsets = {}
+        mutation = self.mutation
+        planned = isinstance(mutation.operator if isinstance(mutation, SeededMutation) else mutation, PlannedMutation)
         timer = getattr(self, 'timer', None)
         for _ in range(self.graph_generation_attempts):
             available_parents = [parent for parent in pop if id(parent) not in exhausted_parents]
@@ -397,14 +400,17 @@ class IndustrialEvoOptimizer(EvoGraphOptimizer):
                     individual_id=str(getattr(random_ind, 'uid', '')) or None,
                     graph_id=graph_identity(random_ind.graph),
                 )
-                new_ind = self.mutation(random_ind)
+                parent_id = id(random_ind)
+                offset = family_offsets.get(parent_id, 0)
+                new_ind = mutation(random_ind, family_offset=offset) if planned else mutation(random_ind)
                 if isinstance(new_ind, Individual):
                     break
-                execution = getattr(self.mutation, 'last_execution', None)
-                if execution is not None and execution.status is MutationExecutionStatus.NO_ADMISSIBLE_PLAN:
-                    # Repeating RNG draws cannot change an empty deterministic plan pool.
-                    exhausted_parents.add(id(random_ind))
+                execution = getattr(mutation, 'last_execution', None)
+                if execution is not None and execution.parent_exhausted:
+                    exhausted_parents.add(parent_id)
                     break
+                if planned and execution is not None and execution.planning is not None and execution.planning.truncated:
+                    family_offsets[parent_id] = offset + 1
             if not isinstance(new_ind, Individual):
                 failure = classify_candidate_failure(
                     is_individual=False,

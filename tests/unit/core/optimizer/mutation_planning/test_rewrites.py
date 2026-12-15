@@ -7,7 +7,8 @@ from fedot_ind.core.optimizer.graph_validation import (
     GraphNodeSpec, GraphSpec, OperationCapabilities, OperationKind, validate_graph)
 from fedot_ind.core.optimizer.mutation_planning import (
     AppliedMutation, ForkFeatureBranch, MutationKind, MutationLimits, MutationPlan, MutationRejection,
-    PruneFeatureBranch, RawInputSpec, RewriteChain, apply_mutation_plan, enumerate_mutation_plans, graph_signature)
+    MutationRejectionCode, PruneFeatureBranch, RawInputSpec, RewriteChain, apply_mutation_plan,
+    enumerate_mutation_plans, graph_signature)
 
 
 def transform(name, source='tabular', output='tabular'):
@@ -65,6 +66,25 @@ def test_fork_and_whole_branch_pruning_restore_the_original_graph():
     pruned = apply(forked.graph, PruneFeatureBranch('m', root.parent_ids[-1]))
     assert isinstance(pruned, AppliedMutation)
     assert pruned.graph == original
+
+
+@pytest.mark.parametrize('max_nodes', [2, 1])
+def test_single_prune_checks_node_budget_on_the_remaining_graph(max_nodes):
+    original = chain(1)
+    forked = apply(original, ForkFeatureBranch('m', None, (transform('b'), transform('c')))).graph
+    before = forked.to_record()
+    root = next(node for node in forked.nodes if node.node_id == 'm')
+    limits = replace(LIMITS, max_edits=1, max_nodes=max_nodes)
+
+    result = apply(forked, PruneFeatureBranch('m', root.parent_ids[-1]), limits=limits)
+
+    assert forked.to_record() == before
+    if max_nodes == 2:
+        assert isinstance(result, AppliedMutation)
+        assert result.graph == original
+    else:
+        assert isinstance(result, MutationRejection)
+        assert result.code is MutationRejectionCode.BUDGET_EXCEEDED
 
 
 def test_pruning_keeps_a_shared_prefix():
