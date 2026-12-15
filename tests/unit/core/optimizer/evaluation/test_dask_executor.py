@@ -221,8 +221,10 @@ def test_bootstrap_rejects_mismatched_manifest_without_touching_registry():
     with pytest.raises(ValueError, match="catalog differs"):
         IndustrialWorkerBootstrap(json.dumps(value)).setup(worker)
     assert not hasattr(worker, "_industrial_evaluation_manifest")
+    assert worker._industrial_evaluation_bootstrap_error.startswith("ValueError:")
     IndustrialWorkerBootstrap(payload).setup(worker)
     assert worker._industrial_evaluation_manifest == digest
+    assert worker._industrial_evaluation_bootstrap_error is None
 
 
 def test_private_session_never_closes_an_ambient_client():
@@ -252,6 +254,41 @@ def test_startup_failure_closes_partially_created_resources(monkeypatch):
     client.close.assert_called_once()
     cluster.close.assert_called_once()
     assert session.client is session.cluster is None
+
+
+@pytest.mark.parametrize(
+    ("second_digest", "bootstrap_error", "message"),
+    [
+        ("expected", None, None),
+        ("incorrect", None, "Worker resources or manifest"),
+        (None, "ImportError: missing runtime", "Worker bootstrap failed: ImportError"),
+    ],
+)
+def test_worker_registration_does_not_replace_bootstrap_verification(
+    monkeypatch, second_digest, bootstrap_error, message,
+):
+    from unittest.mock import Mock
+
+    session = DaskEvaluationSession(1, DaskExecutionConfig())
+    session.digest = "expected"
+    session.client = Mock()
+    session.client.scheduler_info.return_value = {"workers": {"worker": {"nanny": "nanny"}}}
+    resources = {"pid": 42, "create_time": 1.0, "threads": 1, "memory_limit": 1024}
+    session.client.run.side_effect = [
+        {"worker": {**resources, "digest": None}},
+        {"worker": {**resources, "digest": second_digest, "bootstrap_error": bootstrap_error}},
+    ]
+    monkeypatch.setattr(
+        "fedot_ind.core.optimizer.evaluation.dask_executor._worker_process_alive", lambda identity: True)
+
+    assert session.available_workers(()) == []
+    assert not session.worker_processes
+    if message:
+        with pytest.raises(ValueError, match=message):
+            session.available_workers(())
+        return
+    assert session.available_workers(()) == ["worker"]
+    assert session.worker_processes == {"worker": (42, 1.0)}
 
 
 def test_unconfirmed_cleanup_is_not_silently_returned_as_batch_success(monkeypatch):
@@ -370,7 +407,7 @@ def test_receive_never_gathers_a_lost_computed_value(tmp_path):
     future = MagicMock(status="pending")
     future.result.side_effect = AssertionError("Would block waiting for lost Dask data")
     result = _receive(SimpleNamespace(task=EvaluationTask("a"), future=future,
-                                      result_path=path, started=monotonic()))
+                                      result_path=path, started=monotonic(), work=SimpleNamespace(final=True)))
     assert result.value == 13
     future.result.assert_not_called()
     future.exception.assert_not_called()

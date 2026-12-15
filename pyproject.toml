@@ -24,6 +24,7 @@ dependencies = [
     "dask[array,dataframe]==2024.4.2",
     "distributed==2024.4.2",
     "cloudpickle>=2.2,<4",
+    "filelock>=3.13,<4",
     "dask-ml==2024.4.4",
     "spacy>=3.5,<3.6",
     "torch>=2.6,<2.7",
