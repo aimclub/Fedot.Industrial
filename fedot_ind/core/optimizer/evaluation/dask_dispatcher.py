@@ -12,6 +12,7 @@ from .dask_config import DaskEvaluationPlan, DaskLifecycle
 from .dask_executor import DaskCleanupError, DaskEvaluationSession, execute_dask_plan, _failed
 from .contracts import ExecutionStatus
 from .dispatcher import LocalEvaluationDispatcher, _GraphEvaluator
+from .executors import _stop_reason
 from dataclasses import dataclass
 
 
@@ -85,21 +86,27 @@ class DaskEvaluationDispatcher(LocalEvaluationDispatcher):
     def _execute_plan(self, plan, jobs):
         attempts = []
         started = monotonic()
+        deadline = None if plan.total_timeout_seconds is None else started + plan.total_timeout_seconds
+
+        def terminal_results(reason):
+            return tuple(_failed(task, reason[0], started, *reason[1:]) for task in plan.tasks)
+
         try:
+            reason = _stop_reason(self.cancellation, deadline)
+            if reason:
+                return terminal_results(reason)
             try:
                 session = self._search_session(plan)
             except DaskCleanupError:
                 raise
             except Exception as error:
-                expired = plan.total_timeout_seconds is not None and monotonic() - started >= plan.total_timeout_seconds
-                return tuple(_failed(task, ExecutionStatus.TIMED_OUT if expired else ExecutionStatus.WORKER_FAILED,
-                                     started, type(error).__name__, str(error)) for task in plan.tasks)
-            if plan.total_timeout_seconds is not None:
-                remaining = plan.total_timeout_seconds - (monotonic() - started)
-                if remaining <= 0:
-                    return tuple(_failed(task, ExecutionStatus.TIMED_OUT, started,
-                                         'EvaluationTimeout', 'Session startup consumed the evaluation budget')
-                                 for task in plan.tasks)
+                reason = _stop_reason(self.cancellation, deadline)
+                return terminal_results(reason or (ExecutionStatus.WORKER_FAILED, type(error).__name__, str(error)))
+            remaining = None if deadline is None else deadline - monotonic()
+            reason = _stop_reason(self.cancellation, deadline)
+            if reason:
+                return terminal_results(reason)
+            if remaining is not None:
                 plan = replace(plan, total_timeout_seconds=remaining)
             return execute_dask_plan(
                 plan, jobs,
