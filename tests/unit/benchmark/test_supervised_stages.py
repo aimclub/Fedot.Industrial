@@ -134,8 +134,9 @@ def test_staged_worker_submission_excludes_targets_and_preserves_receipt(device,
     peak = 42. if device != 'cpu' else None
     trace = {'device': device, 'optimizer_steps': 1, 'route': 'fresh'}
 
-    def simulated_neural(prepared, *, reservation_mib):
+    def simulated_neural(prepared, *, reservation_mib, deterministic_cuda):
         assert reservation_mib == (0 if device == 'cpu' else 64)
+        assert deterministic_cuda is False
         if mixed:
             head, = (item for item in prepared.folds[0][0] if isinstance(item, staged.PreparedHead))
             assert head.target.tolist() == [6., 2., 4.]

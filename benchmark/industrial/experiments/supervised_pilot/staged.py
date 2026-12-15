@@ -1,5 +1,6 @@
 """Split pilot evaluation without changing the branch models or score."""
 
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from functools import partial
 
@@ -21,7 +22,7 @@ from benchmark.industrial.experiments.supervised_pilot.runtime import (
 from benchmark.industrial.experiments.supervised_pilot.space import CWT_CNN, NEURAL, Branch
 from benchmark.industrial.experiments.supervised_pilot.training import LabelCodec, NeuralClassifier
 from benchmark.industrial.experiments.supervised_pilot.tsc_runtime_v3 import (
-    TscJob, classical_dag_output, evaluate_tsc, linear_output, validate_job,
+    TscJob, classical_dag_outputs, evaluate_tsc, linear_output, validate_job,
 )
 from benchmark.industrial.experiments.supervised_pilot.tsc_tuning import scalogram_spec, training_recipe
 
@@ -76,12 +77,14 @@ class _PredictionFold:
     epoch_fit: tuple[int, ...]
 
 
+def prediction_fold(fold):
+    return _PredictionFold(fold.fit, _ScoreInputs(fold.score.rows, fold.score.features),
+                           fold.epoch_validation, fold.epoch_fit)
+
+
 def _worker_payload(payload):
     task, job = payload
-    folds = tuple(_PredictionFold(fold.fit, _ScoreInputs(fold.score.rows, fold.score.features),
-                                  fold.epoch_validation, fold.epoch_fit)
-                  for fold in job.folds)
-    return task, replace(job, folds=folds)
+    return task, replace(job, folds=tuple(map(prediction_fold, job.folds)))
 
 
 def _codec(job):
@@ -123,12 +126,13 @@ def prepare_candidate(payload: tuple[EvaluationTask, Job[_PredictionFold]]):
     classical = tuple(branch for branch in job.branches if isinstance(branch, Branch) and branch.head not in NEURAL)
 
     def prepare_fold(fold):
+        dag_outputs = iter(classical_dag_outputs(job, fold, codec, task.seed)) if extended else iter(())
         predictions = ((linear_output(part, job, fold, codec, task.seed) for part in classical) if extended else
                        iter(_evaluate_branches(task, job, fold, codec, scope, classical)))
         outputs = []
         for branch in job.branches:
             if isinstance(branch, SupervisedDag):
-                outputs.append(classical_dag_output(branch, job, fold, codec, task.seed))
+                outputs.append(next(dag_outputs))
             elif branch.head in NEURAL:
                 outputs.append(_prepare_head(branch, fold, codec, job, task.seed))
             else:
@@ -156,14 +160,35 @@ def _fit_head(head, regression):
     return result, _training_trace(model.trace, head.params['device']), False
 
 
-def fit_heads(prepared, *, reservation_mib=0):
+@contextmanager
+def _deterministic_cuda_scope():
+    cudnn = torch.backends.cudnn
+    if not cudnn.is_available() or not cudnn.enabled:
+        raise RuntimeError('Deterministic CUDA stages require enabled cuDNN')
+    deterministic, tf32 = cudnn.deterministic, cudnn.allow_tf32
+    precision = torch.get_float32_matmul_precision()
+    try:
+        cudnn.deterministic = True
+        cudnn.allow_tf32 = False
+        torch.set_float32_matmul_precision('highest')
+        yield
+    finally:
+        torch.set_float32_matmul_precision(precision)
+        cudnn.allow_tf32 = tf32
+        cudnn.deterministic = deterministic
+
+
+def fit_heads(prepared, *, reservation_mib=0, deterministic_cuda=False):
     def run():
         return tuple(tuple(tuple(_fit_head(item, prepared.regression) if isinstance(item, PreparedHead) else item
                                  for item in fold) for fold in group) for group in prepared.folds)
 
     if prepared.device == 'cpu':
+        if deterministic_cuda:
+            raise ValueError('Deterministic CUDA stages require a CUDA device')
         return StagedReceipt(run(), None)
-    with torch.cuda.device(prepared.device):
+    precision = _deterministic_cuda_scope() if deterministic_cuda else nullcontext()
+    with torch.cuda.device(prepared.device), precision:
         torch.cuda.reset_peak_memory_stats()
         folds = run()
         torch.cuda.synchronize()
@@ -178,7 +203,7 @@ def _release_cuda_cache(device):
         torch.cuda.empty_cache()
 
 
-def finish_candidate(job: Job[ValidationFold], receipt: StagedReceipt, *, seed=None):
+def finish_candidate(job: Job[ValidationFold] | TscJob, receipt: StagedReceipt, *, seed=None):
     codec = _codec(job)
     rows = []
     hits = 0
@@ -194,7 +219,8 @@ def finish_candidate(job: Job[ValidationFold], receipt: StagedReceipt, *, seed=N
         rows.append(score_group(job, codec, folds, outputs))
     value = _evaluation_value(rows, codec is None)
     has_neural = any(isinstance(branch, Branch) and branch.head in NEURAL for branch in job.branches)
-    if isinstance(job, Job) and job.reuse_scope is not None and (codec is None or has_neural or job.branch_cache):
+    if isinstance(job, Job) and job.reuse_scope is not None and (
+            codec is None or has_neural or job.branch_cache is not None):
         value['minirocket_reuse'] = {}
         value['classical_prediction_reuse'] = hits
     if has_neural:
@@ -212,7 +238,8 @@ def _finalize(payload, value):
     return finish_candidate(job, value, seed=task.seed)
 
 
-def execute_pilot_stages(plan, payloads, *, session, accelerator, on_attempt=None, on_stage=None, on_success=None):
+def execute_pilot_stages(plan, payloads, *, session, accelerator, on_attempt=None, on_stage=None, on_success=None,
+                         deterministic_cuda=False):
     chains = []
     for _, job in payloads:
         linear = tuple(branch for branch in job.branches if isinstance(branch, Branch))
@@ -225,8 +252,9 @@ def execute_pilot_stages(plan, payloads, *, session, accelerator, on_attempt=Non
         else:
             reserve = 0 if job.device == 'cpu' else accelerator.stage_mib
             cleanup = partial(_release_cuda_cache, job.device) if reserve else None
+            fit = partial(fit_heads, reservation_mib=reserve, deterministic_cuda=deterministic_cuda)
             chains.append((EvaluationStage('prepare', prepare_candidate),
-                           EvaluationStage('neural', partial(fit_heads, reservation_mib=reserve), reserve, cleanup)))
+                           EvaluationStage('neural', fit, reserve, cleanup)))
     return execute_dask_plan(plan, payloads, _evaluate, session=session, on_attempt=on_attempt,
                              stages=DaskStages(tuple(chains), accelerator.budget, _finalize, _worker_payload),
                              on_stage=on_stage, on_success=on_success)

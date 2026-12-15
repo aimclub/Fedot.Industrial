@@ -373,6 +373,19 @@ def test_unserializable_input_does_not_cancel_healthy_neighbors():
     assert "serialize" in results[1].error.message.lower()
 
 
+def test_failed_attempt_log_does_not_publish_success():
+    successes = []
+
+    def broken_log(_):
+        raise OSError('attempt log unavailable')
+
+    task = EvaluationTask('logged')
+    (result,) = execute_dask_plan(DaskEvaluationPlan((task,)), [0.], _draw, on_attempt=broken_log,
+                                  on_success=successes.append)
+    assert result.status is ExecutionStatus.WORKER_FAILED
+    assert not successes
+
+
 def test_completed_result_survives_worker_death_before_receipt(tmp_path, monkeypatch):
     import fedot_ind.core.optimizer.evaluation.dask_bootstrap as bootstrap
     monkeypatch.setattr(bootstrap, "evaluate_on_worker", _persist_then_exit)

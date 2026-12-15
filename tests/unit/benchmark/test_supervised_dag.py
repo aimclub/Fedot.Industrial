@@ -10,7 +10,9 @@ from benchmark.industrial.experiments.supervised_pilot import dag_comparison, da
 from benchmark.industrial.experiments.supervised_pilot.dag import (
     DagNode, SupervisedDag, parse_dag, read_supervised_graph, shared_comparison_graph,
 )
-from benchmark.industrial.experiments.supervised_pilot.dag_runtime import DagEvaluation, NodeValue, evaluate_dag
+from benchmark.industrial.experiments.supervised_pilot.dag_runtime import (
+    DagEvaluation, NodeValue, evaluate_dag, evaluate_shared_dags,
+)
 from benchmark.industrial.experiments.supervised_pilot.dag_repeats import paired_reports, peak_python_bytes
 from benchmark.industrial.experiments.supervised_pilot.data import Panel, _write_role, canonical_bytes, digest
 from benchmark.industrial.experiments.supervised_pilot.runtime import Job, ValidationFold, evaluate
@@ -198,6 +200,39 @@ def test_paired_repeats_alternate_order_and_never_hide_mismatching_predictions()
     assert orders == [('copied', 'shared'), ('shared', 'copied'), ('copied', 'shared')]
     assert [pair['equivalent'] for pair in pairs] == [True, False, False]
     assert summary['shared'] == dict(median_seconds=2., min_seconds=1., max_seconds=3.)
+
+
+def test_execution_interns_nodes_across_roots_without_changing_parent_multiplicity():
+    duplicated = SupervisedDag((
+        DagNode('in', 'input'),
+        DagNode('a', 'recurrence_rqa', ('in',)),
+        DagNode('b', 'recurrence_rqa', ('in',)),
+        DagNode('one', 'logreg', ('a',)),
+        DagNode('two', 'logreg', ('b',)),
+        DagNode('three', 'pilot_rf', ('b',)),
+        DagNode('out', 'pilot_probability_mean', ('one', 'two', 'three')),
+    ), 'out')
+    linear = SupervisedDag((
+        DagNode('input', 'input'), DagNode('features', 'recurrence_rqa', ('input',)),
+        DagNode('head', 'pilot_rf', ('features',)),
+    ), 'head')
+    features = np.random.default_rng(42).standard_normal((16, 1, 96))
+    panel = Panel('Synthetic', np.arange(len(features)), features, np.array(['a', 'b'] * 8))
+    fold = ValidationFold(panel.take(tuple(range(12))), panel.take((14, 13, 12, 15)), (8, 9, 10, 11))
+    classes = ('a', 'b')
+    graphs = (duplicated, linear)
+    original = tuple(evaluate_dag(graph, fold, classes, 42) for graph in graphs)
+    results, visits = evaluate_shared_dags(graphs, fold, classes, 42, settings=({}, {}))
+    assert len(visits) == 9
+    for prediction, old in zip(results, original, strict=True):
+        assert prediction.rows == old.prediction.rows == (14, 13, 12, 15)
+        np.testing.assert_array_equal(prediction.data, old.prediction.data)
+
+    changed = {2: {'n_estimators': 16}}
+    results, visits = evaluate_shared_dags(graphs, fold, classes, 42, settings=({}, changed))
+    assert len(visits) == 11
+    expected = evaluate_dag(linear, fold, classes, 42, settings=changed)
+    np.testing.assert_array_equal(results[1].data, expected.prediction.data)
 
 
 @pytest.mark.parametrize(('nodes', 'root', 'message'), [

@@ -7,7 +7,8 @@ import numpy as np
 from scipy.special import softmax
 from sklearn.preprocessing import StandardScaler
 
-from .dag import Kind, SupervisedDag
+from .dag import DagNode, Kind, SupervisedDag
+from .data import canonical_bytes
 from .recurrence import RecurrenceTransform, _logreg_factory
 from .runtime import _forest_factory, _regression_forest, _ridge_factory
 from .training import LabelCodec
@@ -32,6 +33,29 @@ class DagEvaluation:
     visits: tuple[tuple[str, str, float], ...]
 
 
+@dataclass(frozen=True)
+class _Step:
+    node: DagNode
+    inputs: tuple[int, ...]
+    settings: dict | None
+
+
+def _compile_dags(graphs, settings, *, reuse):
+    steps, roots, interned = [], [], {}
+    for graph, overrides in zip(graphs, settings, strict=True):
+        indexes = {}
+        for index, node in enumerate(graph.topological()):
+            inputs = tuple(indexes[parent] for parent in node.parents)
+            params = overrides.get(index)
+            identity = node.operation, node.parameter, inputs, canonical_bytes(params or {})
+            if not reuse or identity not in interned:
+                interned[identity] = len(steps)
+                steps.append(_Step(node, inputs, params))
+            indexes[node.key] = interned[identity]
+        roots.append(indexes[graph.root])
+    return tuple(steps), tuple(roots)
+
+
 def _head(node, seed, settings=None):
     settings = settings or {}
     parameter = (1., .1, 10., 100.)[node.parameter]
@@ -45,46 +69,57 @@ def _head(node, seed, settings=None):
 
 
 def evaluate_dag(graph: SupervisedDag, fold, classes, seed, *, settings=None, measure=None):
-    if graph.regression != (not classes):
+    """Evaluate one graph independently, retaining the per-node visit contract."""
+    outputs, visits = _evaluate_dags((graph,), fold, classes, seed, (settings or {},), measure, reuse=False)
+    return DagEvaluation(outputs[0], visits)
+
+
+def evaluate_shared_dags(graphs, fold, classes, seed, *, settings, measure=None):
+    """Evaluate shared nodes once per phase, only within this fold."""
+    return _evaluate_dags(graphs, fold, classes, seed, settings, measure, reuse=True)
+
+
+def _evaluate_dags(graphs, fold, classes, seed, settings, measure, *, reuse):
+    if not graphs or any(graph.regression != (not classes) for graph in graphs):
         raise ValueError('Graph task does not match the data task')
     if not set(fold.fit.rows).isdisjoint(fold.score.rows):
         raise ValueError('Fit and score DAG objects must be disjoint')
-    codec = None if graph.regression else LabelCodec(classes)
+    codec = LabelCodec(classes) if classes else None
     target = np.asarray(fold.fit.target).reshape(-1) if codec is None else codec.encode(fold.fit.target)
     states, visits = {}, []
-    order = graph.topological()
-    settings = settings or {}
+    steps, roots = _compile_dags(graphs, settings, reuse=reuse)
 
     def execute(panel, fitting):
         values = {}
         rows = tuple(map(int, panel.rows))
         phase = 'fit' if fitting else 'score'
-        for index, node in enumerate(order):
+        for index, step in enumerate(steps):
+            node = step.node
             started = perf_counter()
             name = node.operation
             merge = name in ('pilot_probability_mean', 'pilot_prediction_mean', 'pilot_probability_log_pool')
             if fitting and merge:
                 continue
-            parents = tuple(values[key] for key in node.parents)
+            parents = tuple(values[key] for key in step.inputs)
             if any(parent.rows != rows for parent in parents):
                 raise ValueError('DAG edge changed the object order')
             if name == 'input':
                 data = panel.features
             elif name == 'recurrence_rqa':
                 if fitting:
-                    states[node.key] = RecurrenceTransform()
-                data = states[node.key].transform(parents[0].data)
+                    states[index] = RecurrenceTransform()
+                data = states[index].transform(parents[0].data)
             elif name in RIEMANN_OPERATIONS:
                 values_in = parents[0].data
                 if fitting:
-                    states[node.key] = TscRiemannTransform(name, values_in.shape[1:])
-                    data = states[node.key].fit_transform(values_in, target)
+                    states[index] = TscRiemannTransform(name, values_in.shape[1:])
+                    data = states[index].fit_transform(values_in, target)
                 else:
-                    data = states[node.key].transform(values_in)
+                    data = states[index].transform(values_in)
             elif name == 'feature_scale':
                 if fitting:
-                    states[node.key] = StandardScaler().fit(parents[0].data)
-                data = states[node.key].transform(parents[0].data)
+                    states[index] = StandardScaler().fit(parents[0].data)
+                data = states[index].transform(parents[0].data)
             elif name == 'feature_join':
                 if any(parent.data.ndim != 2 for parent in parents):
                     raise ValueError('Feature joins require one table per parent')
@@ -96,24 +131,25 @@ def evaluate_dag(graph: SupervisedDag, fold, classes, seed, *, settings=None, me
                 data = np.mean(tuple(parent.data for parent in parents), axis=0)
             else:
                 if fitting:
-                    states[node.key] = _head(node, seed, settings.get(index)).fit(parents[0].data, target)
+                    states[index] = _head(node, seed, step.settings).fit(parents[0].data, target)
                     visits.append((node.key, phase, perf_counter() - started))
                     continue
-                model = states[node.key]
+                model = states[index]
                 if node.kind is Kind.PROBABILITIES:
                     if not np.array_equal(model.classes_, np.arange(len(classes))):
                         raise ValueError('Classifier changed the class order')
                     data = model.predict_proba(parents[0].data)
                 else:
                     data = model.predict(parents[0].data).reshape(-1)
-            values[node.key] = NodeValue(rows, np.asarray(data))
+            values[index] = NodeValue(rows, np.asarray(data))
             visits.append((node.key, phase, perf_counter() - started))
         return values
 
     execute(fold.fit, True)
 
     def predict():
-        return execute(fold.score, False)[graph.root]
+        values = execute(fold.score, False)
+        return tuple(values[root] for root in roots)
 
-    prediction = predict() if measure is None else measure(predict)
-    return DagEvaluation(prediction, tuple(visits))
+    predictions = predict() if measure is None else measure(predict)
+    return predictions, tuple(visits)

@@ -4,7 +4,7 @@ from dataclasses import dataclass
 import re
 
 from .dag import SupervisedDag
-from .dag_runtime import evaluate_dag
+from .dag_runtime import evaluate_dag, evaluate_shared_dags
 from .runtime import (
     ValidationFold, _branch_predictions, _evaluation_value, _manifest, _validate_prediction, fold_groups, score_group,
 )
@@ -35,11 +35,24 @@ class TscJob:
 
 
 def classical_dag_output(part, job, fold, codec, seed, *, measure=None):
-    expected = tuple(map(int, fold.score.rows))
     output = evaluate_dag(part, fold, job.classes, seed, settings=job.settings(part), measure=measure)
-    if output.prediction.rows != expected:
+    return _dag_prediction(output.prediction, fold, codec)
+
+
+def _dag_prediction(prediction, fold, codec):
+    expected = tuple(map(int, fold.score.rows))
+    if prediction.rows != expected:
         raise ValueError('Classical DAG outputs changed score object order')
-    return _validate_prediction(output.prediction.data, len(expected), codec), None, False
+    return _validate_prediction(prediction.data, len(expected), codec), None, False
+
+
+def classical_dag_outputs(job, fold, codec, seed, *, measure=None):
+    parts = tuple(part for part in job.branches if isinstance(part, SupervisedDag))
+    if not parts:
+        return ()
+    predictions, _ = evaluate_shared_dags(parts, fold, job.classes, seed,
+                                          settings=tuple(map(job.settings, parts)), measure=measure)
+    return tuple(_dag_prediction(prediction, fold, codec) for prediction in predictions)
 
 
 def linear_output(part, job, fold, codec, seed, *, measure=None):
@@ -49,9 +62,10 @@ def linear_output(part, job, fold, codec, seed, *, measure=None):
 
 
 def _component_outputs(job, fold, codec, seed, *, measure=None):
+    dag_outputs = iter(classical_dag_outputs(job, fold, codec, seed, measure=measure))
     for part in job.graph.components:
         if isinstance(part, SupervisedDag):
-            yield classical_dag_output(part, job, fold, codec, seed, measure=measure)
+            yield next(dag_outputs)
         else:
             yield linear_output(part, job, fold, codec, seed, measure=measure)
 

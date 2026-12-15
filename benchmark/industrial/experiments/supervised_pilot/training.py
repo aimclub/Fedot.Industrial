@@ -129,6 +129,14 @@ def _seed_training(seed, cuda_device):
             torch.cuda.manual_seed(seed)
 
 
+def _training_numerics(device):
+    if device.type != 'cuda':
+        return ()
+    cudnn = torch.backends.cudnn
+    return (cudnn.enabled, cudnn.benchmark, cudnn.deterministic, cudnn.allow_tf32,
+            torch.get_float32_matmul_precision(), torch.are_deterministic_algorithms_enabled())
+
+
 class NeuralClassifier:
     def __init__(self, family, params, policy=None):
         self.family = family
@@ -208,7 +216,8 @@ class NeuralClassifier:
         score = np.isin(rows, selected)
         identity = digest(canonical_bytes([type(self).__name__, self.family, self.params, asdict(self.policy),
                                            str(torch.__version__),
-                                           digest(x.tobytes()), digest(y.tobytes())]))
+                                           digest(x.tobytes()), digest(y.tobytes()),
+                                           *_training_numerics(self.device)]))
         cuda_device = None
         if self.device.type == 'cuda':
             cuda_device = self.device.index if self.device.index is not None else torch.cuda.current_device()
