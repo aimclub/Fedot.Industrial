@@ -189,6 +189,11 @@ def score_locked(decision, train, metadata, read_test, *, evaluate=evaluate_tsc)
         if row['keys'] != test.rows.tolist():
             raise ValueError('The prediction keys differ from the official test order')
         metrics = {key: row[key] for key in _METRICS}
+        if 'log_loss' in row:
+            loss = row['log_loss']
+            if not isfinite(loss) or loss < 0:
+                raise ValueError('The evaluation returned an invalid log loss')
+            metrics['log_loss'] = float(loss)
         training = row['training']
     return dict(dataset=train.dataset, status='scored', official_test_used=True, test_sha256=test_digest,
                 test_objects=len(test.rows), method=method, graph_id=None if graph is None else graph.key,
@@ -239,10 +244,12 @@ def _checked_score(row, decision, freeze_hash):
               and _is_digest(row.get('test_sha256')) and type(row.get('test_objects')) is int
               and row['test_objects'] > 0):
             metrics = row.get('metrics')
-            if (isinstance(metrics, dict) and set(metrics) == set(_METRICS)
-                    and all(type(value) in (int, float) and isfinite(value) and 0 <= value <= 1
-                            for value in metrics.values())):
-                return row
+            if isinstance(metrics, dict) and set(metrics).difference(('log_loss',)) == set(_METRICS):
+                loss = metrics.get('log_loss', 0.)
+                if (type(loss) in (int, float) and isfinite(loss) and loss >= 0
+                        and all(type(metrics[key]) in (int, float) and isfinite(metrics[key])
+                                and 0 <= metrics[key] <= 1 for key in _METRICS)):
+                    return row
     raise ValueError('An existing evaluation differs from the frozen winner')
 
 
