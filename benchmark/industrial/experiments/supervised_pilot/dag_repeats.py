@@ -17,12 +17,18 @@ def paired_reports(evaluate, alternatives, repeats):
         order = labels if index % 2 == 0 else labels[::-1]
         rows = evaluate(order)
         a, b = rows['copied'], rows['shared']
-        equivalent = bool(a['keys'] == b['keys'] and np.array_equal(a['predictions'], b['predictions']))
+        equivalent = None
+        if a.get('status') != 'failed' and b.get('status') != 'failed':
+            equivalent = bool(a['keys'] == b['keys'] and np.array_equal(a['predictions'], b['predictions']))
         pairs.append(dict(index=index, order=order, equivalent=equivalent, results=rows))
     summary = {}
     for name in labels:
-        times = [pair['results'][name]['seconds'] for pair in pairs]
-        summary[name] = dict(median_seconds=median(times), min_seconds=min(times), max_seconds=max(times))
+        rows = [pair['results'][name] for pair in pairs]
+        times = [row['seconds'] for row in rows if row.get('status') != 'failed']
+        summary[name] = dict(median_seconds=median(times) if times else None,
+                             min_seconds=min(times, default=None), max_seconds=max(times, default=None))
+        if len(times) != repeats:
+            summary[name]['failed_repeats'] = repeats - len(times)
     return pairs, summary
 
 

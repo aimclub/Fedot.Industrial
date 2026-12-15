@@ -26,11 +26,14 @@ _FEATURES = frozenset({Kind.FEATURES})
 OPERATIONS = {
     'input': Operation(frozenset(), Kind.PANEL, 0, 0),
     'recurrence_rqa': Operation(frozenset({Kind.PANEL}), Kind.FEATURES),
+    'feature_scale': Operation(_FEATURES, Kind.FEATURES),
+    'feature_join': Operation(_FEATURES, Kind.FEATURES, 2, 3),
     'logreg': Operation(_FEATURES, Kind.PROBABILITIES, tunable=True),
     'pilot_rf': Operation(_FEATURES, Kind.PROBABILITIES, tunable=True),
     'pilot_ridge': Operation(_FEATURES, Kind.VALUES, tunable=True),
     'pilot_regression_forest': Operation(_FEATURES, Kind.VALUES, tunable=True),
     'pilot_probability_mean': Operation(frozenset({Kind.PROBABILITIES}), Kind.PROBABILITIES, 2, 3),
+    'pilot_probability_log_pool': Operation(frozenset({Kind.PROBABILITIES}), Kind.PROBABILITIES, 2, 3),
     'pilot_prediction_mean': Operation(frozenset({Kind.VALUES}), Kind.VALUES, 2, 3),
 }
 
