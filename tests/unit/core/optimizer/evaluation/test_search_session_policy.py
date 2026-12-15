@@ -3,10 +3,12 @@ from contextlib import contextmanager
 
 import pytest
 
+from fedot_ind.core.optimizer.evaluation import dask_dispatcher as module, executors
 from fedot_ind.core.optimizer.evaluation.configuration import EvaluationBackend, EvaluationExecutionConfig
 from fedot_ind.core.optimizer.evaluation.dask_config import DaskExecutionConfig, DaskLifecycle, DaskEvaluationPlan, parse_dask_config
 from fedot_ind.core.optimizer.evaluation.dask_dispatcher import DaskEvaluationDispatcher, dask_session_scope
-from fedot_ind.core.optimizer.evaluation.contracts import EvaluationTask
+from fedot_ind.core.optimizer.evaluation.contracts import EvaluationTask, ExecutionStatus
+from fedot_ind.core.optimizer.evaluation.dask_executor import DaskCleanupError
 from fedot_ind.core.optimizer.evaluation.executors import CancellationToken
 
 
@@ -63,8 +65,7 @@ def test_public_optimizer_owns_scope_even_when_search_raises():
     assert events == ['enter', 'search', 'close']
 
 
-def test_lazy_startup_cannot_receive_an_extra_batch_budget(monkeypatch, tmp_path):
-    import fedot_ind.core.optimizer.evaluation.dask_dispatcher as module
+def test_lazy_startup_cannot_receive_an_extra_batch_budget(monkeypatch):
     clock, closed = [0.], []
 
     class Session:
@@ -80,6 +81,7 @@ def test_lazy_startup_cannot_receive_an_extra_batch_budget(monkeypatch, tmp_path
 
     monkeypatch.setattr(module, 'DaskEvaluationSession', Session)
     monkeypatch.setattr(module, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(executors, 'monotonic', lambda: clock[0])
     monkeypatch.setattr(module, 'execute_dask_plan', lambda *a, **k: pytest.fail('expired budget executed'))
     dispatcher = DaskEvaluationDispatcher.__new__(DaskEvaluationDispatcher)
     dispatcher.config = EvaluationExecutionConfig(EvaluationBackend.DASK,
@@ -88,6 +90,98 @@ def test_lazy_startup_cannot_receive_an_extra_batch_budget(monkeypatch, tmp_path
     with dispatcher.search_scope():
         result, = dispatcher._execute_plan(DaskEvaluationPlan((EvaluationTask('one'),), total_timeout_seconds=4), [1])
     assert result.status.value == 'timed_out' and closed == [True]
+
+
+@pytest.mark.parametrize(('scenario', 'expected', 'error_type'), [
+    ('before', ExecutionStatus.CANCELLED, 'Cancelled'),
+    ('during', ExecutionStatus.CANCELLED, 'Cancelled'),
+    ('cancel_and_timeout', ExecutionStatus.CANCELLED, 'Cancelled'),
+    ('startup_returns_after_cancel', ExecutionStatus.CANCELLED, 'Cancelled'),
+    ('timeout', ExecutionStatus.TIMED_OUT, 'EvaluationTimeout'),
+    ('worker_failed', ExecutionStatus.WORKER_FAILED, 'RuntimeError'),
+])
+def test_search_startup_preserves_stop_reason_without_dispatch(monkeypatch, scenario, expected, error_type):
+    clock = [0.]
+    launches = []
+    closed = []
+    token = CancellationToken()
+    if scenario == 'before':
+        token.cancel()
+
+    @contextmanager
+    def session(*args, **kwargs):
+        launches.append(kwargs['startup_timeout'])
+        if scenario in ('cancel_and_timeout', 'timeout'):
+            clock[0] = 4.
+        if scenario in ('during', 'cancel_and_timeout', 'startup_returns_after_cancel'):
+            token.cancel()
+        if scenario in ('during', 'cancel_and_timeout'):
+            raise InterruptedError('Dask startup cancelled')
+        if scenario in ('worker_failed', 'timeout'):
+            raise RuntimeError('Dask could not start')
+        yield object()
+        closed.append(True)
+
+    monkeypatch.setattr(module, 'DaskEvaluationSession', session)
+    monkeypatch.setattr(module, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(executors, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(module, 'execute_dask_plan', lambda *a, **k: pytest.fail('stopped plan was submitted'))
+    dispatcher = DaskEvaluationDispatcher.__new__(DaskEvaluationDispatcher)
+    dispatcher.config = EvaluationExecutionConfig(EvaluationBackend.DASK,
+                                                  dask=DaskExecutionConfig(lifecycle=DaskLifecycle.SEARCH))
+    dispatcher.cancellation = token
+    plan = DaskEvaluationPlan(tuple(EvaluationTask(uid) for uid in ('one', 'two')), total_timeout_seconds=4.)
+
+    with dispatcher.search_scope():
+        results = dispatcher._execute_plan(plan, (1, 2))
+        assert dispatcher.last_dask_attempts == ()
+
+    assert tuple(row.candidate_id for row in results) == ('one', 'two')
+    assert all(row.status is expected and row.error.error_type == error_type for row in results)
+    assert launches == ([] if scenario == 'before' else [4.])
+    assert closed == ([True] if scenario == 'startup_returns_after_cancel' else [])
+
+
+def test_search_startup_passes_remaining_budget_and_keeps_cleanup_failure_fatal(monkeypatch):
+    clock = [0.]
+    closed = []
+    token = CancellationToken()
+
+    @contextmanager
+    def session(*args, **kwargs):
+        clock[0] += 1.5
+        yield 'search session'
+        closed.append(True)
+
+    def execute(plan, jobs, evaluator, *, session, **kwargs):
+        assert plan.total_timeout_seconds == 2.5
+        assert plan.candidate_timeout_seconds == 3.
+        assert jobs == (1,)
+        assert session == 'search session'
+        return ('executed',)
+
+    monkeypatch.setattr(module, 'DaskEvaluationSession', session)
+    monkeypatch.setattr(module, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(executors, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(module, 'execute_dask_plan', execute)
+    monkeypatch.setattr(module, '_GraphEvaluator', lambda *a: None)
+    dispatcher = DaskEvaluationDispatcher.__new__(DaskEvaluationDispatcher)
+    dispatcher.config = EvaluationExecutionConfig(EvaluationBackend.DASK,
+                                                  dask=DaskExecutionConfig(lifecycle=DaskLifecycle.SEARCH))
+    dispatcher.cancellation = token
+    dispatcher._adapter = dispatcher._objective_eval = dispatcher._cleanup = dispatcher._post_eval_callback = None
+    plan = DaskEvaluationPlan((EvaluationTask('one'),), total_timeout_seconds=4., candidate_timeout_seconds=3.)
+    with dispatcher.search_scope():
+        assert dispatcher._execute_plan(plan, (1,)) == ('executed',)
+    assert closed == [True]
+
+    def fail_cleanup(*args, **kwargs):
+        token.cancel()
+        raise DaskCleanupError('Dask shutdown could not be confirmed')
+
+    monkeypatch.setattr(module, 'DaskEvaluationSession', fail_cleanup)
+    with dispatcher.search_scope(), pytest.raises(DaskCleanupError, match='shutdown could not be confirmed'):
+        dispatcher._execute_plan(plan, (1,))
 
 
 @pytest.mark.parametrize('fail', [False, True])
