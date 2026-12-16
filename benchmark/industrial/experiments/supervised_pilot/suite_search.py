@@ -10,7 +10,8 @@ from fedot_ind.core.optimizer.evaluation.dask_stages import AcceleratorBudget
 from .branch_cache import BranchCache
 from .data import canonical_bytes, digest, read_assessment, read_development
 from .execution import _batch, _folds, read_record, search, write_record
-from .protocol import tsc_protocol
+from .protocol import search_space_version, tsc_protocol
+from .receipt_binding import require_binding, search_receipt_status
 from .runtime import Job, ValidationFold, evaluate
 from .search_journal import SearchJournal
 from .space import NEURAL, parse_graph
@@ -67,12 +68,20 @@ def strongest_branch(graph, report):
 
 
 def search_one(case, path, arm, seed, revision, *, cache=True):
+    """Reuse completed searches and keep incomplete attempts as terminal evidence."""
     path.mkdir(parents=True, exist_ok=True)
     result_path = path / 'search.json'
-    if result_path.exists():
-        return read_record(result_path)
     start = monotonic()
     decision = recipes(case)
+    if result_path.exists():
+        row = read_record(result_path)
+        expected = dict(dataset=case.dataset, seed=seed, development_sha256=case.development,
+                        recipes_sha256=digest(canonical_bytes(decision)), official_test_used=False,
+                        search_space=search_space_version(regression=case.regression, expanded=arm == 'expanded'))
+        message = 'Saved search does not match the requested run'
+        require_binding(row, expected, message)
+        search_receipt_status(row, message)
+        return row
     write_record(path / 'recipes.json', decision)
     with DaskEvaluationSession(WORKERS, DaskExecutionConfig()) as session:
         row = search(session, case.path('development'), path, budget(), seed, case.development, decision,
@@ -84,17 +93,20 @@ def search_one(case, path, arm, seed, revision, *, cache=True):
 
 
 def assess_one(case, path, result):
-    destination = path / 'assessment.json'
-    if destination.exists():
-        return read_record(destination)
-    if result['status'] != 'complete':
+    if search_receipt_status(result, 'Assessment requires a terminal search receipt') != 'complete':
         return None
+    destination = path / 'assessment.json'
     if result['recipes_sha256'] != digest(canonical_bytes(recipes(case))) or (
             result['development_sha256'] != case.development or result['official_test_used'] is not False):
         raise ValueError('Assessment inputs differ from the frozen search')
     graph = parse_graph(result['winner']['graph'])
     if graph.key != result['winner']['graph_sha256']:
         raise ValueError('Assessment graph fingerprint differs from the frozen winner')
+    if destination.exists():
+        archived = read_record(destination)
+        expected = dict(official_test_used=False, heldout_train_sha256=case.assessment, graph_sha256=graph.key)
+        require_binding(archived, expected, 'Saved assessment differs from the frozen search or TRAIN holdout')
+        return archived
     panel, receipt = read_development(case.path('development'), case.development)
     branch_path = path / 'branch-selection.json'
     measured = read_record(branch_path) if branch_path.exists() else branch_scores(case, panel, receipt, graph,

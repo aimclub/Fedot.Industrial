@@ -11,6 +11,7 @@ from fedot_ind.core.optimizer.evaluation.dask_stages import AcceleratorBudget
 
 from .data import canonical_bytes, digest
 from .execution import read_record, write_record
+from .receipt_binding import require_binding, search_receipt_status
 from .search_journal import runtime_revision
 from .staged import PilotAccelerator
 from .tsc_space_v3 import ELITES, VERSION, parse_tsc_graph
@@ -50,11 +51,10 @@ def _source_receipt(path, job, source, entry):
     result = read_record(path)
     expected = dict(**job, train_sha256=entry['train_sha256'], runtime_sha256=source['runtime_sha256'],
                     accelerator=source['gpu'], generations=source['generations'], population=source['population'],
-                    graph_version=VERSION, elites=ELITES)
-    if (any(result.get(key) != value for key, value in expected.items())
-            or result['official_test_used'] is not False or result['status'] not in ('complete', 'incomplete')):
-        raise ValueError(f'{path} does not match the sealed source search')
-    if result['status'] == 'complete':
+                    graph_version=VERSION, elites=ELITES, official_test_used=False)
+    message = f'{path} does not match the sealed source search'
+    require_binding(result, expected, message)
+    if search_receipt_status(result, message) == 'complete':
         winner = result['winner']
         if (not _matches_budget(result) or parse_tsc_graph(winner['graph']).key != winner['graph_sha256']
                 or type(winner['loss']) not in (int, float) or not isfinite(winner['loss'])
