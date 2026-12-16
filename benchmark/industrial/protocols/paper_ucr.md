@@ -31,5 +31,5 @@ python -m benchmark.industrial.protocols.paper_ucr check-freeze --seal TRAIN_SEA
 byte digests. For `FREEZE_PIN` use the independently recorded digest of
 the payload, as in the existing scorer. JSON output records all dataset
 states and both denominators. No seeds, resource budgets, graph rules or
-evaluation metrics are changed here. Baseline comparisons and inference
-belong to PAPER-01B.
+evaluation metrics are changed here. See [PAPER-01B](paper_tsc_report.md)
+for pinned controls, coverage and paired reporting.
