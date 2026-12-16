@@ -62,6 +62,11 @@ def test_direct_seed_override_is_branch_only(branch_params):
     assert _head(DagNode('head', 'pilot_rf', ('features',)), 42, settings).random_state == 42
 
 
+def test_non_head_operation_is_not_interpreted_as_a_forest():
+    with pytest.raises(ValueError, match='Unsupported classical head'):
+        head_params('feature_scale', 0, 42)
+
+
 @pytest.mark.parametrize('operation', ['pilot_rf', 'pilot_regression_forest'])
 def test_missing_seed_preserves_evaluation_task_default(branch_params, operation):
     node = DagNode('head', operation, ('features',))
