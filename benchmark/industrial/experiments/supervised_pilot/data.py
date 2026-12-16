@@ -15,6 +15,7 @@ from benchmark.industrial.datasets.local_io import _load_tabular_split, load_loc
 from benchmark.industrial.experiments.supervised_pilot.protocol import PilotProtocol, SplitProfile, TrainSource
 from benchmark.industrial.protocols.assets import AssetIncompatible, LocalAsset, local_root, read_checked_asset
 from benchmark.industrial.protocols.schema import ProtocolError
+from .split_keys import disjoint_keys, object_keys
 
 
 def canonical_bytes(value):
@@ -112,7 +113,11 @@ def _holdout(profile, rows, target, seed):
 
 
 def _partition_pair(left, right, complete):
-    if set(left) & set(right) or sorted((*left, *right)) != sorted(complete):
+    try:
+        left, right = disjoint_keys(left, right)
+    except ProtocolError as exc:
+        raise ProtocolError('Split roles overlap, omit or repeat object keys') from exc
+    if set((*left, *right)) != set(object_keys(complete)):
         raise ProtocolError('Split roles overlap, omit or repeat object keys')
 
 
