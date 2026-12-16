@@ -70,3 +70,6 @@ receipt around it is not proof of its provenance. Only the local TRAIN
 snapshot is read; the TEST member name is used to check the declared
 pair, not to find or read the file. The existing original-19 loader
 and pilot assessment remain unchanged.
+
+See [PAPER-02B](paper_tser_report.md) for frozen controls and the paired
+report over already exported score receipts.
