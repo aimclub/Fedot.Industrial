@@ -1,0 +1,99 @@
+import csv
+from hashlib import sha256
+
+import pytest
+
+from benchmark.industrial.protocols.paper import LOCK_VERSION, PLAN_VERSION, RECEIPT_VERSION, audit, identity, main
+from benchmark.industrial.protocols.paper_archive import read_historical_ucr
+from benchmark.industrial.protocols.schema import ProtocolError
+
+
+@pytest.fixture
+def protocol():
+    trial = dict(id='one', task='tsc', dataset='Synthetic', source='fixture', release='v1', train_sha256='1' * 64,
+                 split_sha256='2' * 64, exposure='unseen', exposure_evidence='fixture is generated',
+                 method='typed-dag', method_revision='v1', method_kind='graph', config_sha256='3' * 64,
+                 environment_sha256='4' * 64, seed=42, budget={'candidate_limit': 10, 'search_seconds': None})
+    plan = dict(version=PLAN_VERSION, cohort='confirmatory', score_role='official_test', trials=[trial])
+    return plan, identity(plan)
+
+
+@pytest.fixture
+def score(protocol):
+    plan, fingerprint = protocol
+    lock = dict(decision_sha256='5' * 64, graph_sha256='6' * 64, score_source_sha256='7' * 64)
+    locks = dict(version=LOCK_VERSION, plan_sha256=fingerprint, decisions={'one': lock})
+    row = dict(version=RECEIPT_VERSION, trial_id='one', plan_sha256=fingerprint,
+               trial_sha256=identity(plan['trials'][0]), status='scored', **lock,
+               score_role='official_test', predictions_sha256='8' * 64, metrics={'accuracy': 0.75})
+    return row, locks
+
+
+def test_missing_timeout_and_success_are_distinct(protocol, score):
+    plan, fingerprint = protocol
+    row, locks = score
+    assert audit(plan, fingerprint)['coverage']['missing'] == 1
+    timed_out = {k: row[k] for k in ('version', 'trial_id', 'plan_sha256', 'trial_sha256')}
+    timed_out.update(status='timed_out', reason='candidate budget exhausted')
+    assert audit(plan, fingerprint, [timed_out])['coverage']['timed_out'] == 1
+    result = audit(plan, fingerprint, [row], locks=locks, locks_sha256=identity(locks))
+    assert result['trials'] == {'one': 'scored'}
+    assert result['coverage']['scored'] == 1
+
+
+@pytest.mark.parametrize('key,wrong,pattern', [
+    ('decision_sha256', 'a' * 64, 'locked decision'), ('graph_sha256', 'a' * 64, 'locked decision'),
+    ('score_source_sha256', 'a' * 64, 'score source'), ('trial_sha256', 'a' * 64, 'trial binding'),
+    ('score_role', 'train_holdout', 'score role'), ('plan_sha256', 'a' * 64, 'receipt version or plan'),
+    ('predictions_sha256', None, 'predictions_sha256'), ('metrics', {'accuracy': True}, 'finite and numeric'),
+])
+def test_refuses_a_mismatched_score(protocol, score, key, wrong, pattern):
+    plan, fingerprint = protocol
+    row, locks = score
+    with pytest.raises(ProtocolError, match=pattern):
+        audit(plan, fingerprint, [{**row, key: wrong}], locks=locks, locks_sha256=identity(locks))
+
+
+def test_requires_independent_pins_and_unique_receipts(protocol, score):
+    plan, fingerprint = protocol
+    row, locks = score
+    with pytest.raises(ProtocolError, match='locked decision'):
+        audit(plan, fingerprint, [row])
+    with pytest.raises(ProtocolError, match='trusted digest'):
+        audit(plan, fingerprint, [row], locks=locks, locks_sha256='0' * 64)
+    with pytest.raises(ProtocolError, match='repeated trial'):
+        audit(plan, fingerprint, [row, row], locks=locks, locks_sha256=identity(locks))
+
+
+@pytest.mark.parametrize('exposure', ['seen', 'unknown'])
+def test_confirmatory_panel_cannot_upgrade_exposure(protocol, exposure):
+    plan, _ = protocol
+    plan['trials'][0]['exposure'] = exposure
+    with pytest.raises(ProtocolError, match='confirmatory'):
+        audit(plan, identity(plan))
+
+
+def test_repeated_trial_with_new_id_is_not_new_evidence(protocol):
+    plan, _ = protocol
+    plan['trials'].append(dict(plan['trials'][0], id='renamed'))
+    with pytest.raises(ProtocolError, match='Duplicate trial'):
+        audit(plan, identity(plan))
+
+
+def test_two_historical_contexts_are_read_without_any_data_loader(tmp_path, capsys):
+    path = tmp_path / 'report.csv'
+    with path.open('w', encoding='utf-8', newline='') as file:
+        writer = csv.writer(file)
+        writer.writerow(['dataset', 'split', 'accuracy', 'test_objects', 'test_source', 'graph_sha256', 'test_sha256'])
+        for n in range(78):
+            writer.writerow([f'Synthetic{n}', 'official_TEST', 0.75, 12, 'prior' if n < 20 else 'new',
+                             '1' * 64, '2' * 64])
+    expected = sha256(path.read_bytes()).hexdigest()
+
+    main(['archive', str(path), '--sha256', expected])
+
+    assert '"prior": 20' in capsys.readouterr().out
+    assert len(read_historical_ucr(path, expected)) == 78
+    path.write_bytes(path.read_bytes().replace(b'0.75', b'0.76', 1))
+    with pytest.raises(ProtocolError, match='trusted digest'):
+        read_historical_ucr(path, expected)
