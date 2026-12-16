@@ -93,3 +93,6 @@ a self-authored receipt, unzip Naive2, read TEST, or compute an experiment.
 The official metadata audit verified 100,000 entries at the pinned
 revision. OWA tests use synthetic error exports; no official OWA or new
 model result was computed here.
+
+See [PAPER-03B](paper_m4_controls.md) for frozen control recipes and
+training-access rules.
