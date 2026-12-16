@@ -80,6 +80,28 @@ def test_repeated_trial_with_new_id_is_not_new_evidence(protocol):
         audit(plan, identity(plan))
 
 
+def test_unscored_receipt_cannot_contribute_metrics(protocol, score):
+    plan, fingerprint = protocol
+    row, _ = score
+    failed = {key: row[key] for key in ('version', 'trial_id', 'plan_sha256', 'trial_sha256')}
+    failed.update(status='failed')
+    with pytest.raises(ProtocolError, match='reason'):
+        audit(plan, fingerprint, [failed])
+    failed.update(reason='synthetic failure', metrics={'accuracy': 0.75})
+    with pytest.raises(ProtocolError, match='cannot contribute metrics'):
+        audit(plan, fingerprint, [failed])
+
+
+def test_archive_rejects_duplicate_rows_even_with_a_trusted_file_digest(tmp_path):
+    path = tmp_path / 'report.csv'
+    header = 'dataset,split,accuracy,test_objects,test_source,graph_sha256,test_sha256\n'
+    row = f"Synthetic,official_TEST,0.75,12,prior,{'1' * 64},{'2' * 64}\n"
+    payload = (header + row + row).encode()
+    path.write_bytes(payload)
+    with pytest.raises(ProtocolError, match='unique dataset rows'):
+        read_historical_ucr(path, sha256(payload).hexdigest())
+
+
 def test_two_historical_contexts_are_read_without_any_data_loader(tmp_path, capsys):
     path = tmp_path / 'report.csv'
     with path.open('w', encoding='utf-8', newline='') as file:
