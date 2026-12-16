@@ -15,8 +15,11 @@ def branch_params(monkeypatch):
     from fedot.core.pipelines.pipeline_builder import PipelineBuilder
 
     captured = {}
-    monkeypatch.setattr(PipelineBuilder, 'add_node', lambda self, operation,
-                        params: captured.update({operation: params}))
+
+    def record_node(_builder, operation, params):
+        captured[operation] = params
+
+    monkeypatch.setattr(PipelineBuilder, 'add_node', record_node)
     monkeypatch.setattr(runtime, 'build_pilot_pipeline', lambda builder, regression: captured)
     fold = SimpleNamespace(fit=SimpleNamespace(features=np.empty((2, 1, 8))))
 
