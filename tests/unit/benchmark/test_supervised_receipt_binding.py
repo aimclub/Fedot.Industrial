@@ -4,7 +4,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from benchmark.industrial.experiments.supervised_pilot import suite_official, suite_search
+from benchmark.industrial.experiments.supervised_pilot import suite_official, suite_report, suite_search
 from benchmark.industrial.experiments.supervised_pilot.data import canonical_bytes, digest
 from benchmark.industrial.experiments.supervised_pilot.execution import write_record
 from benchmark.industrial.experiments.supervised_pilot.protocol import search_space_version
@@ -26,6 +26,11 @@ def test_binding_rejects_mismatches_without_coercion(bad):
 def test_binding_accepts_json_round_trip_and_extra_fields():
     require_binding({'graph': {'ops': ['ridge']}, 'status': 'complete'},
                     {'graph': {'ops': ('ridge',)}}, 'not bound')
+
+
+def test_binding_rejects_non_finite_data():
+    with pytest.raises(ValueError, match='not bound'):
+        require_binding({'config': {'C': float('nan')}}, {'config': {'C': 1.0}}, 'not bound')
 
 
 @pytest.fixture
@@ -67,6 +72,25 @@ def test_incomplete_search_does_not_reuse_an_old_assessment(tmp_path):
     assert suite_search.assess_one(None, tmp_path, {'status': 'incomplete'}) is None
 
 
+@pytest.mark.parametrize('status,expected_score', [('incomplete', None), ('complete', 0.75)])
+def test_report_uses_holdout_assessment_only_for_a_complete_search(tmp_path, status, expected_score, monkeypatch):
+    monkeypatch.setattr(suite_report, 'DATASETS', ('synthetic',))
+    path = tmp_path / 'quality' / 'synthetic' / '42' / 'control'
+    path.mkdir(parents=True)
+    write_record(path / 'search.json', {'status': status, 'generations': [{'evaluated': 3}]})
+    write_record(path / 'assessment.json', {
+        'results': [{'candidate_id': 'winner', 'status': 'succeeded',
+                     'value': {'folds': [{'balanced_accuracy': 0.75, 'log_loss': 0.25}]}}],
+    })
+
+    paired, _, _ = suite_report._experiment(tmp_path)
+    row, = (item for item in paired if (item['seed'], item['arm']) == (42, 'control'))
+    assert row['status'] == status
+    assert row['evaluated'] == 3
+    assert row['heldout_metric'] == expected_score
+    assert row['heldout_secondary'] == (None if expected_score is None else 0.25)
+
+
 def test_cached_assessment_is_bound_to_winner_and_holdout(tmp_path, suite_receipt):
     case, receipt = suite_receipt
     case.assessment = 'frozen-holdout'
@@ -91,3 +115,5 @@ def test_official_failed_result_is_terminal_but_must_match_test_and_graph():
                     dict(row, graph={'operations': ['rf']})):
         with pytest.raises(ValueError, match='Official result'):
             suite_official.check_score_receipt(changed, spec, 'freeze', 'test')
+    with pytest.raises(ValueError, match='Official result'):
+        suite_official.check_score_receipt(row, None, 'freeze', 'test')
