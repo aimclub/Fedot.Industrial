@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from benchmark.industrial.experiments.supervised_pilot.data import Panel, canonical_bytes, digest
+from benchmark.industrial.experiments.supervised_pilot.data import Panel, _partition_pair, canonical_bytes, digest
 from benchmark.industrial.experiments.supervised_pilot.execution import _folds
 from benchmark.industrial.experiments.supervised_pilot.late_fusion import BranchView
 from benchmark.industrial.protocols.schema import ProtocolError
@@ -24,7 +24,7 @@ def test_restoring_fold_preserves_panel_order_and_receipt(dataset):
 
 @pytest.mark.parametrize('fit,score,message', [
     ([0, 0], [1], 'unique'), ([0], [0, 1], 'disjoint'),
-    ([False], [1], 'integer'), ([0.0], [1], 'integer'), ('0', [1], 'integer'),
+    ([False], [1], 'integer'), ([0.0], [1], 'integer'), ('0', [1], 'integer'), (0, [1], 'integer'),
     ([0], [], 'nonempty'),
 ])
 def test_fold_and_fusion_reject_the_same_invalid_roles(fit, score, message):
@@ -33,6 +33,14 @@ def test_fold_and_fusion_reject_the_same_invalid_roles(fit, score, message):
         _folds(panel, {'inner': [{'fit': fit, 'score': score, 'epoch_validation': []}]})
     with pytest.raises(ProtocolError, match=message):
         BranchView('ridge', (), fit, score, np.zeros(len(score)))
+
+
+@pytest.mark.parametrize('fit,score', [
+    ([0, 1], [1, 2]), ([0, 1], [3]),
+])
+def test_generated_partition_cannot_overlap_or_replace_a_key(fit, score):
+    with pytest.raises(ProtocolError, match='overlap, omit or repeat'):
+        _partition_pair(fit, score, np.arange(3))
 
 
 def test_legacy_fold_without_epoch_fit_is_still_supported():
