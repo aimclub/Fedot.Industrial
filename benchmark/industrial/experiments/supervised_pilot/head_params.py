@@ -28,6 +28,6 @@ def head_params(operation, index, seed, settings=None):
         return {name: value}
     if isinstance(value, bool) or not isinstance(value, Integral) or value <= 0:
         raise ValueError('n_estimators must be a positive integer')
-    if isinstance(seed, bool) or not isinstance(seed, Integral) or not 0 <= seed < 2**32:
+    if seed is not None and (isinstance(seed, bool) or not isinstance(seed, Integral) or not 0 <= seed < 2**32):
         raise ValueError('Invalid forest seed')
     return {name: value, 'random_state': seed}

@@ -58,6 +58,13 @@ def test_direct_seed_override_is_branch_only(branch_params):
     assert _head(DagNode('head', 'pilot_rf', ('features',)), 42, settings).random_state == 42
 
 
+@pytest.mark.parametrize('operation', ['pilot_rf', 'pilot_regression_forest'])
+def test_missing_seed_preserves_evaluation_task_default(branch_params, operation):
+    node = DagNode('head', operation, ('features',))
+    assert branch_params(operation, 0, None, {})['random_state'] is None
+    assert _head(node, None).random_state is None
+
+
 @pytest.mark.parametrize('index', [-1, 4, True, 1., '1'])
 def test_invalid_index_cannot_select_a_default(index):
     with pytest.raises(ValueError):
