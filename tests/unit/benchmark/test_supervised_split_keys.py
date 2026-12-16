@@ -50,6 +50,6 @@ def test_legacy_fold_without_epoch_fit_is_still_supported():
 ])
 def test_restored_epochs_cannot_include_score_rows_or_unordered_keys(epoch_fit, epoch_validation, message):
     panel = Panel('synthetic', np.arange(3), np.zeros((3, 1)), np.arange(3))
+    inner = dict(fit=[1, 0], score=[2], epoch_fit=epoch_fit, epoch_validation=epoch_validation)
     with pytest.raises(ProtocolError, match=message):
-        _folds(panel, {'inner': [{'fit': [1, 0], 'score': [2],
-                                  'epoch_fit': epoch_fit, 'epoch_validation': epoch_validation}]})
+        _folds(panel, {'inner': [inner]})
