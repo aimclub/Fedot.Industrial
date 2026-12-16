@@ -6,6 +6,7 @@ from math import isfinite
 
 from .dag import SupervisedDag
 from .data import canonical_bytes, digest
+from .head_params import HEAD_PARAMS
 from .space import NEURAL
 from .training import TrainingHyperparameters, learning_rate_batch_grid, training_policy
 from .tsc_pruning import EvaluationFailure
@@ -13,7 +14,6 @@ from .tsc_space_v3 import _component_key
 
 VERSION = 'tsc_node_recipe@1'
 GRID_VERSION = 'tsc_finalization_grid@1'
-HEAD_PARAMS = {'logreg': ('C', (1., .1, 10., 100.)), 'pilot_rf': ('n_estimators', (100, 32, 64, 128))}
 
 
 @dataclass(frozen=True, order=True)

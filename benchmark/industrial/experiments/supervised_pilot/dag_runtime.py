@@ -9,6 +9,7 @@ from sklearn.preprocessing import StandardScaler
 
 from .dag import DagNode, Kind, SupervisedDag
 from .data import canonical_bytes
+from .head_params import head_params
 from .recurrence import RecurrenceTransform, _logreg_factory
 from .runtime import _forest_factory, _regression_forest, _ridge_factory
 from .training import LabelCodec
@@ -57,15 +58,13 @@ def _compile_dags(graphs, settings, *, reuse):
 
 
 def _head(node, seed, settings=None):
-    settings = settings or {}
-    parameter = (1., .1, 10., 100.)[node.parameter]
+    params = head_params(node.operation, node.parameter, seed, settings)
     if node.operation == 'logreg':
-        return _logreg_factory(dict(C=settings.get('C', parameter)))
+        return _logreg_factory(params)
     if node.operation == 'pilot_ridge':
-        return _ridge_factory(dict(alpha=parameter))
+        return _ridge_factory(params)
     factory = _forest_factory if node.operation == 'pilot_rf' else _regression_forest
-    count = settings.get('n_estimators', (100, 32, 64, 128)[node.parameter])
-    return factory(dict(n_estimators=count, random_state=seed))
+    return factory(params)
 
 
 def evaluate_dag(graph: SupervisedDag, fold, classes, seed, *, settings=None, measure=None):
