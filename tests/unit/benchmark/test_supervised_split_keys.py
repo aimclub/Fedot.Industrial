@@ -52,4 +52,4 @@ def test_restored_epochs_cannot_include_score_rows_or_unordered_keys(epoch_fit, 
     panel = Panel('synthetic', np.arange(3), np.zeros((3, 1)), np.arange(3))
     with pytest.raises(ProtocolError, match=message):
         _folds(panel, {'inner': [{'fit': [1, 0], 'score': [2],
-                                   'epoch_fit': epoch_fit, 'epoch_validation': epoch_validation}]})
+                                  'epoch_fit': epoch_fit, 'epoch_validation': epoch_validation}]})
