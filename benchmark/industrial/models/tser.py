@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass
 from importlib import import_module
+from os import sep
+from tempfile import TemporaryDirectory
 
 import numpy as np
 
@@ -14,8 +16,12 @@ AEON_TYPES = {
     "drcif_regressor": ("aeon.regression.interval_based", "DrCIFRegressor", ()),
     "dtw_1nn_regressor": ("aeon.regression.distance_based", "KNeighborsTimeSeriesRegressor", ()),
     "rocket_ridge_regressor": ("aeon.transformations.collection.convolution_based", "Rocket", ()),
+    "minirocket_ridge_regressor": ("aeon.transformations.collection.convolution_based", "MiniRocket", ()),
+    "multirocket_ridge_regressor": ("aeon.transformations.collection.convolution_based", "MultiRocket", ()),
+    "inceptiontime_regressor": ("aeon.regression.deep_learning", "InceptionTimeRegressor", ("tensorflow",)),
 }
 TSER_ADAPTERS = frozenset(AEON_TYPES) | {"ed_1nn_regressor", "flat_forest_regressor"}
+_FIXED_RIDGE_TRANSFORMS = {"minirocket_ridge_regressor", "multirocket_ridge_regressor"}
 
 
 def restore_tser_panel(matrix, dimensions, *, metadata=None):
@@ -50,14 +56,19 @@ class TSERRegressor:
         module, name, dependencies = AEON_TYPES[self.adapter]
         for dependency in dependencies:
             import_module(dependency)
-        return getattr(import_module(module), name)
+        library = import_module(module)
+        try:
+            return getattr(library, name)
+        except AttributeError as error:
+            raise ImportError(f"{module} does not export {name}") from error
 
     def availability(self):
         if self.optional:
             try:
                 self._external_type()
-            except ImportError as error:
-                return RunStatus.NOT_AVAILABLE, f"Install fedot-ind[tser]: {error}"
+            except (ImportError, OSError) as error:
+                extra = " and the optional TensorFlow runtime" if self.adapter == "inceptiontime_regressor" else ""
+                return RunStatus.NOT_AVAILABLE, f"Install fedot-ind[tser]{extra}: {error}"
         return RunStatus.SUCCESS, "ready"
 
     def _estimator(self):
@@ -76,6 +87,13 @@ class TSERRegressor:
             from sklearn.pipeline import make_pipeline
             alphas = tuple(params.pop("alphas", (.1, 1., 10.)))
             return make_pipeline(estimator(**({"random_state": 0, "n_jobs": 1} | params)), RidgeCV(alphas=alphas))
+        if self.adapter in _FIXED_RIDGE_TRANSFORMS:
+            from sklearn.linear_model import Ridge
+            from sklearn.pipeline import make_pipeline
+            alpha = params.pop("alpha", 1.0)
+            return make_pipeline(estimator(**({"random_state": 0, "n_jobs": 1} | params)), Ridge(alpha=alpha))
+        if self.adapter == "inceptiontime_regressor":
+            return estimator(**({"random_state": 0} | params))
         return estimator(**({"random_state": 0, "n_jobs": 1} | params))
 
     @staticmethod
@@ -89,7 +107,14 @@ class TSERRegressor:
         x, y = self._validate(features), np.asarray(target, dtype=float)
         if y.shape != (len(x),) or not np.isfinite(y).all():
             raise BenchmarkRegressionError("TSER requires one finite target per record.")
-        self.estimator_ = self._estimator().fit(x, y)
+        estimator = self._estimator()
+        if self.adapter == "inceptiontime_regressor":
+            # aeon writes a transient checkpoint even with persistent saving disabled.
+            with TemporaryDirectory(prefix="tser-inception-") as directory:
+                estimator.set_params(file_path=directory + sep)
+                self.estimator_ = estimator.fit(x, y)
+        else:
+            self.estimator_ = estimator.fit(x, y)
 
     def predict(self, features):
         if self.estimator_ is None:
