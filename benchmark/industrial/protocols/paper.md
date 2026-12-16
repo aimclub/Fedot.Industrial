@@ -46,3 +46,6 @@ them as one execution or counting the archive as a confirmatory panel.
 It does not read predictions, labels or historical model state. Comparison
 with published baselines and evaluation of new graphs belong to their
 respective task protocols.
+
+The [paper UCR matrix](paper_ucr.md) fixes the cohort, accounts for missing
+or incomplete frozen decisions, and does not authorize TEST access.
