@@ -1,5 +1,6 @@
 import csv
 from hashlib import sha256
+import json
 
 import pytest
 
@@ -80,6 +81,70 @@ def test_repeated_trial_with_new_id_is_not_new_evidence(protocol):
         audit(plan, identity(plan))
 
 
+@pytest.mark.parametrize('trial_changes,match', [
+    ({'task': 'detection'}, 'plan.trials.*task'),
+    ({'task': 'tser', 'method_kind': 'fallback_1nn'}, 'classification procedure'),
+    ({'budget': {'candidate_limit': 10, 'search_seconds': 0}}, 'search_seconds must be positive'),
+    ({'budget': {'candidate_limit': None, 'search_seconds': None}}, 'requires a declared budget'),
+])
+def test_rejects_incompatible_trial_contract(protocol, trial_changes, match):
+    plan, _ = protocol
+    plan['trials'][0].update(trial_changes)
+    with pytest.raises(ProtocolError, match=match):
+        audit(plan, identity(plan))
+
+
+def test_rejects_paired_methods_on_different_splits(protocol):
+    plan, _ = protocol
+    other = dict(plan['trials'][0], id='two', method='control', split_sha256='9' * 64)
+    plan['trials'].append(other)
+    with pytest.raises(ProtocolError, match='Inconsistent dataset binding'):
+        audit(plan, identity(plan))
+
+
+@pytest.mark.parametrize('lock_change,message', [
+    ({'plan_sha256': '0' * 64}, 'do not belong'),
+    ({'decisions': {'unknown': {}}}, 'Lock for unknown trial'),
+])
+def test_pinned_locks_cannot_change_plan_or_trial(protocol, score, lock_change, message):
+    plan, fingerprint = protocol
+    row, locks = score
+    locks.update(lock_change)
+    with pytest.raises(ProtocolError, match=message):
+        audit(plan, fingerprint, [row], locks=locks, locks_sha256=identity(locks))
+
+
+def test_baseline_requires_explicit_null_graph(protocol, score):
+    plan, _ = protocol
+    plan['trials'][0]['method_kind'] = 'baseline'
+    fingerprint = identity(plan)
+    row, locks = score
+    locks['plan_sha256'] = fingerprint
+    locks['decisions']['one']['graph_sha256'] = None
+    row.update(plan_sha256=fingerprint, trial_sha256=identity(plan['trials'][0]))
+    del row['graph_sha256']
+    with pytest.raises(ProtocolError, match='must be explicit'):
+        audit(plan, fingerprint, [row], locks=locks, locks_sha256=identity(locks))
+    row['graph_sha256'] = None
+    assert audit(plan, fingerprint, [row], locks=locks, locks_sha256=identity(locks))['coverage']['scored'] == 1
+
+
+def test_cli_checks_pinned_plan_and_refuses_changed_bytes(tmp_path, protocol, capsys):
+    plan, fingerprint = protocol
+    path = tmp_path / 'plan.json'
+    path.write_text(json.dumps(plan), encoding='utf-8')
+    args = ['check', str(path), '--plan-sha256', fingerprint]
+    main(args)
+    assert json.loads(capsys.readouterr().out)['trials'] == {'one': 'missing'}
+
+    plan['trials'][0]['seed'] = 123
+    path.write_text(json.dumps(plan), encoding='utf-8')
+    with pytest.raises(SystemExit) as error:
+        main(args)
+    assert error.value.code == 2
+    assert 'trusted digest' in capsys.readouterr().err
+
+
 def test_unscored_receipt_cannot_contribute_metrics(protocol, score):
     plan, fingerprint = protocol
     row, _ = score
@@ -90,6 +155,27 @@ def test_unscored_receipt_cannot_contribute_metrics(protocol, score):
     failed.update(reason='synthetic failure', metrics={'accuracy': 0.75})
     with pytest.raises(ProtocolError, match='cannot contribute metrics'):
         audit(plan, fingerprint, [failed])
+
+
+@pytest.mark.parametrize('index,value,match', [
+    (0, 'not a dataset ID', 'dataset ID'),
+    (1, 'TRAIN', 'split or receipt origin'),
+    (2, 'n/a', 'accuracy or object count'),
+    (2, 'NaN', 'accuracy or object count'),
+    (3, '0', 'accuracy or object count'),
+    (4, 'unknown', 'split or receipt origin'),
+    (5, 'not a digest', 'fingerprint'),
+    (6, '', 'missing or surplus field'),
+])
+def test_archive_rejects_invalid_rows_even_when_file_is_pinned(tmp_path, index, value, match):
+    path = tmp_path / 'report.csv'
+    row = ['Synthetic', 'official_TEST', '0.75', '12', 'prior', '1' * 64, '2' * 64]
+    row[index] = value
+    header = 'dataset,split,accuracy,test_objects,test_source,graph_sha256,test_sha256\n'
+    payload = (header + ','.join(row) + '\n').encode()
+    path.write_bytes(payload)
+    with pytest.raises(ProtocolError, match=match):
+        read_historical_ucr(path, sha256(payload).hexdigest())
 
 
 def test_archive_rejects_duplicate_rows_even_with_a_trusted_file_digest(tmp_path):
