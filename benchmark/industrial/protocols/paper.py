@@ -82,7 +82,7 @@ def check_plan(value):
         dataset = (row['task'], row['dataset'])
         key = (*dataset, row['method'], row['seed'])
         source = tuple(row[name] for name in ('source', 'release', 'train_sha256', 'split_sha256',
-                                               'exposure', 'exposure_evidence'))
+                                              'exposure', 'exposure_evidence'))
         if sources.setdefault(dataset, source) != source:
             raise ProtocolError(f'Inconsistent dataset binding for {dataset}')
         if row['id'] in trials or key in seen:
