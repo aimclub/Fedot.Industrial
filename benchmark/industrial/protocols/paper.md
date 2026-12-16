@@ -46,3 +46,6 @@ them as one execution or counting the archive as a confirmatory panel.
 It does not read predictions, labels or historical model state. Comparison
 with published baselines and evaluation of new graphs belong to their
 respective task protocols.
+
+The [TSER v2 protocol](paper_tser.md) adds an official member inventory
+and an isolated TRAIN input for the regression comparison.
