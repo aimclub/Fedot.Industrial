@@ -4,6 +4,9 @@ The paper protocol verifies recorded evidence and replays exported scores.
 It does not open a dataset, freeze a candidate, configure Dask or start a search.
 Keep the plan, decisions and receipts as separate artifacts.
 
+The [M4 protocol](paper_m4.md) describes the fixed 600-series panel and a
+separate official OWA gate for the full archive.
+
 1. **Plan before search.** The `industrial_paper_plan@1` document has
    `cohort` (`exploratory` or `confirmatory`), a `score_role`
    (`train_holdout` or `official_test`), and a list of `trials`. Each
