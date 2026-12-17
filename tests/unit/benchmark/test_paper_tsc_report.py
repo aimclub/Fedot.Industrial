@@ -1,6 +1,7 @@
 import csv
 from hashlib import sha256
 import json
+from math import log
 
 import pytest
 
@@ -43,7 +44,7 @@ def _trial(name, method, seed=42):
 def _envelope(trials, values, *, class_order=('1', '10', '2'), tamper_lock=None):
     plan = dict(version=PLAN_VERSION, cohort='exploratory', score_role='official_test', trials=trials)
     plan_pin = identity(plan)
-    locks, rows = {}, []
+    locks, rows, evidence = {}, [], {}
     for trial, value in zip(trials, values, strict=True):
         trial_id = trial['id']
         if value is None:
@@ -54,15 +55,22 @@ def _envelope(trials, values, *, class_order=('1', '10', '2'), tamper_lock=None)
             rows.append(dict(receipt=dict(receipt, status='timed_out', reason='fixed budget'), classes=None))
             continue
         graph_sha = '6' * 64 if trial['method_kind'] == 'graph' else None
-        lock = dict(graph_sha256=graph_sha, decision_sha256='5' * 64, score_source_sha256='7' * 64)
-        if tamper_lock is not None:
-            lock.update(tamper_lock(trial))
-        locks[trial_id] = lock
         metrics = value if isinstance(value, dict) else {'accuracy': value}
+        offset = tamper_lock(trial) if tamper_lock else 0
+        keys = list(range(offset, offset + 10))
+        targets = [0] * 8 + [1, 2]
+        source = dict(keys=keys, classes=list(class_order), values=[class_order[i] for i in targets])
+        guesses = [label if i < round(10 * metrics['accuracy']) else (label + 1) % 3
+                   for i, label in enumerate(targets)]
+        prediction = dict(keys=keys, classes=list(class_order),
+                          values=[[.8 if i == guess else .1 for i in range(3)] for guess in guesses])
+        evidence[trial_id] = dict(source=source, prediction=prediction)
+        lock = dict(graph_sha256=graph_sha, decision_sha256='5' * 64, score_source_sha256=identity(source))
+        locks[trial_id] = lock
         rows.append(dict(receipt=dict(receipt, **lock, score_role='official_test',
-                                      predictions_sha256='8' * 64, metrics=metrics), classes=list(class_order)))
+                                      predictions_sha256=identity(prediction), metrics=metrics), classes=list(class_order)))
     return dict(version=EVIDENCE_VERSION, plan=plan, locks=dict(version=LOCK_VERSION, plan_sha256=plan_pin,
-                                                                decisions=locks), rows=rows)
+                                                                decisions=locks), rows=rows, evidence=evidence)
 
 
 def _report(seal, envelope=None, *, historical=None):
@@ -83,8 +91,10 @@ def test_published_mantis_does_not_substitute_local_reproduction(seal):
 
 def test_pair_equal_weights_and_distinct_secondary_metrics(seal):
     trials = [_trial(name, method) for name in ('ACSF1', 'Adiac') for method in (GRAPH, LOCAL_MANTIS)]
-    envelope = _envelope(trials, [{'accuracy': .9, 'balanced_accuracy': .7, 'log_loss': .4},
-                                  {'accuracy': .8, 'balanced_accuracy': .6, 'log_loss': .5}, .3, .5])
+    envelope = _envelope(trials, [{'accuracy': .9, 'balanced_accuracy': 2 / 3, 'log_loss': -.9 * log(.8) - .1 * log(.1)},
+                                  {'accuracy': .8, 'balanced_accuracy': 1 / 3,
+                                      'log_loss': -.8 * log(.8) - .2 * log(.1)},
+                                  .3, .5])
     report = _report(seal, envelope)['procedures']['graph_only']
     local = report['local_controls'][LOCAL_MANTIS]
     assert report[PUBLISHED_MANTIS]['mean_delta'] == pytest.approx(-15)
@@ -130,7 +140,7 @@ def test_rejects_mismatched_trials(seal, trial_changes, match):
 
 @pytest.mark.parametrize('order,tamper,match', [
     (('1', '2', '10'), None, 'class order'),
-    (('1', '10', '2'), lambda row: {'score_source_sha256': identity(row['method'])}, 'evaluation sources'),
+    (('1', '10', '2'), lambda row: int(row['method'] == GRAPH), 'evaluation sources'),
 ])
 def test_rejects_incompatible_score_sources(seal, order, tamper, match):
     trials = [_trial('ACSF1', GRAPH), _trial('ACSF1', LOCAL_MANTIS)]
@@ -157,9 +167,9 @@ def test_local_evidence_uses_independent_pins(seal, which):
 
 
 @pytest.mark.parametrize('metrics,match', [
-    ({'accuracy': 1.1}, 'invalid graph binding or accuracy'),
-    ({'accuracy': .9, 'balanced_accuracy': -0.1}, 'invalid secondary metric'),
-    ({'accuracy': .9, 'log_loss': -0.1}, 'invalid secondary metric'),
+    ({'accuracy': 1.1}, 'accuracy differs from recomputed'),
+    ({'accuracy': .9, 'balanced_accuracy': -0.1}, 'balanced_accuracy differs from recomputed'),
+    ({'accuracy': .9, 'log_loss': -0.1}, 'log_loss differs from recomputed'),
 ])
 def test_invalid_metric_ranges_fail_admission(seal, metrics, match):
     with pytest.raises(ProtocolError, match=match):
@@ -174,6 +184,13 @@ def test_historical_pair_does_not_change_fresh_coverage(seal):
     assert result['procedures']['graph_only'][PUBLISHED_MANTIS]['industrial_covered'] == 0
     with pytest.raises(ProtocolError, match='exposure inventory'):
         _report(seal, historical=historical[:-1])
+
+
+def test_edited_score_cannot_enter_a_comparison_even_in_a_repinned_envelope(seal):
+    envelope = _envelope([_trial('Adiac', GRAPH), _trial('Adiac', LOCAL_MANTIS)], [.7, .8])
+    envelope['rows'][0]['receipt']['metrics']['accuracy'] = .9
+    with pytest.raises(ProtocolError, match='recomputed'):
+        _report(seal, envelope)
 
 
 @pytest.fixture

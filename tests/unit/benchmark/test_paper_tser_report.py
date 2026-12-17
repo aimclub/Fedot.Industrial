@@ -34,11 +34,13 @@ def _trial(dataset, method, seed=42, **changes):
 def _evidence(trials, values, *, score_source=None, baseline_graph=None, role='official_test'):
     plan = dict(version=PLAN_VERSION, cohort='exploratory', score_role=role, trials=trials)
     plan_sha = identity(plan)
-    decisions, receipts = {}, []
+    decisions, receipts, evidence = {}, [], {}
     for trial, value in zip(trials, values, strict=True):
         trial_id = trial['id']
+        keys = [0 if score_source is None else score_source(trial)]
+        source = dict(keys=keys, values=[0])
         lock = dict(graph_sha256='6' * 64 if trial['method'] == GRAPH else baseline_graph,
-                    decision_sha256='5' * 64, score_source_sha256='7' * 64 if score_source is None else score_source(trial))
+                    decision_sha256='5' * 64, score_source_sha256=identity(source))
         decisions[trial_id] = lock
         if value is None:
             continue
@@ -47,10 +49,12 @@ def _evidence(trials, values, *, score_source=None, baseline_graph=None, role='o
             receipts.append(dict(row, status=value, reason='synthetic failure'))
         else:
             metrics = value if isinstance(value, dict) else {'rmse': value}
+            prediction = dict(keys=keys, values=[metrics.get('rmse', 0)])
+            evidence[trial_id] = dict(source=source, prediction=prediction)
             receipts.append(dict(row, **lock, status='scored', score_role=role,
-                            predictions_sha256='8' * 64, metrics=metrics))
+                            predictions_sha256=identity(prediction), metrics=metrics))
     locks = dict(version=LOCK_VERSION, plan_sha256=plan_sha, decisions=decisions)
-    return plan, plan_sha, locks, identity(locks), receipts
+    return plan, plan_sha, locks, identity(locks), receipts, evidence, identity(dict(receipts=receipts, evidence=evidence))
 
 
 def test_score_rmse_validates_order_and_handles_large_or_small_scales():
@@ -140,7 +144,7 @@ def test_report_rejects_different_splits_score_sources_eligibility_and_bindings(
     with pytest.raises(ProtocolError, match='Inconsistent dataset binding'):
         build_report(*_evidence([graph, dict(control, split_sha256='e' * 64)], [1, 2]))
     with pytest.raises(ProtocolError, match='different locked evaluation sources'):
-        build_report(*_evidence([graph, control], [1, 2], score_source=lambda row: identity(row['method'])))
+        build_report(*_evidence([graph, control], [1, 2], score_source=lambda row: int(row['method'] == GRAPH)))
     with pytest.raises(ProtocolError, match='control must not have a graph binding'):
         build_report(*_evidence([graph, control], [1, 2], baseline_graph='f' * 64))
     with pytest.raises(ProtocolError, match='official-score plan'):
@@ -152,14 +156,14 @@ def test_report_rejects_different_splits_score_sources_eligibility_and_bindings(
 
 @pytest.mark.parametrize('value', [-1, {'mae': 1.0}])
 def test_report_rejects_scored_receipt_without_valid_rmse(value):
-    with pytest.raises(ProtocolError, match='nonnegative RMSE'):
+    with pytest.raises(ProtocolError, match='recomputed'):
         build_report(*_evidence([_trial('AppliancesEnergy', GRAPH)], [value]))
 
 
-def test_report_cli_reads_metadata_only_and_rejects_an_invalid_pin(tmp_path, capsys):
-    plan, plan_sha, locks, locks_sha, receipts = _evidence([_trial('AppliancesEnergy', GRAPH)], [3])
-    arguments = []
-    for name, value in dict(plan=plan, locks=locks, receipts=receipts).items():
+def test_report_cli_replays_export_and_rejects_an_invalid_pin(tmp_path, capsys):
+    plan, plan_sha, locks, locks_sha, receipts, evidence, pin = _evidence([_trial('AppliancesEnergy', GRAPH)], [3])
+    arguments = ['--results-sha256', pin]
+    for name, value in dict(plan=plan, locks=locks, receipts=receipts, evidence=evidence).items():
         path = tmp_path / f'{name}.json'
         path.write_text(json.dumps(value), encoding='utf-8')
         arguments += [f'--{name}', str(path)]

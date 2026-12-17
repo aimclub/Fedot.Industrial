@@ -1,4 +1,4 @@
-"""Pair already exported TSC scores; never read observations or run models."""
+"""Pair verified TSC exports without loading datasets or running models."""
 
 import argparse
 from collections import defaultdict
@@ -20,7 +20,7 @@ from .schema import ProtocolError, array, fields
 
 
 VERSION = 'industrial_paper_tsc_report@1'
-EVIDENCE_VERSION = 'industrial_paper_tsc_scores@1'
+EVIDENCE_VERSION = 'industrial_paper_tsc_scores@2'
 PUBLISHED_SHA256 = '92996083c89206a753a8bdfc168e1fb4d8a347954c0e592dfa6d635876523978'
 METRICS = ('accuracy', 'balanced_accuracy', 'log_loss')
 
@@ -85,13 +85,16 @@ def _local_scores(evidence, pins, cases, classes, controls):
     pins = fields(pins, ('evidence', 'plan', 'locks'), 'local pins')
     if identity(evidence) != pins['evidence']:
         raise ProtocolError('Local score envelope differs from its trusted digest')
-    envelope = fields(evidence, ('version', 'plan', 'locks', 'rows'), 'local scores')
+    envelope = fields(evidence, ('version', 'plan', 'locks', 'rows', 'evidence'), 'local scores')
     if envelope['version'] != EVIDENCE_VERSION:
         raise ProtocolError('Unknown local score envelope version')
     rows = [fields(row, ('receipt', 'classes'), 'score row') for row in array(envelope['rows'], 'score rows')]
     plan = envelope['plan']
-    checked = audit(plan, pins['plan'], [row['receipt'] for row in rows],
-                    locks=envelope['locks'], locks_sha256=pins['locks'])
+    receipts = [row['receipt'] for row in rows]
+    # The independent envelope pin above covers both fields of this projection.
+    vectors = envelope['evidence']
+    checked = audit(plan, pins['plan'], receipts, locks=envelope['locks'], locks_sha256=pins['locks'],
+                    evidence=vectors, results_sha256=identity(dict(receipts=receipts, evidence=vectors)))
     if plan['score_role'] != 'official_test' or plan['cohort'] != 'exploratory':
         raise ProtocolError('Local comparisons require exploratory official-score receipts')
     by_id = {row['receipt']['trial_id']: row for row in rows}
@@ -117,13 +120,14 @@ def _local_scores(evidence, pins, cases, classes, controls):
                     raise ProtocolError(f'{trial_id}: unscored row must not declare class order')
             groups[(method, name)].append((seed, {}))
             continue
-        if list(array(score['classes'], 'score classes')) != classes[name]:
+        if (list(array(score['classes'], 'score classes')) != classes[name]
+                or vectors[trial_id]['source']['classes'] != classes[name]):
             raise ProtocolError(f'{trial_id}: class order differs from sealed TRAIN')
         receipt = score['receipt']
+        metrics = checked['verified_metrics'][trial_id]
         if (method != GRAPH and receipt['graph_sha256'] is not None
-                or not 0 <= receipt['metrics'].get('accuracy', -1) <= 1):
+                or not 0 <= metrics.get('accuracy', -1) <= 1):
             raise ProtocolError(f'{trial_id}: invalid graph binding or accuracy')
-        metrics = receipt['metrics']
         if ('balanced_accuracy' in metrics and not 0 <= metrics['balanced_accuracy'] <= 1
                 or 'log_loss' in metrics and metrics['log_loss'] < 0):
             raise ProtocolError(f'{trial_id}: invalid secondary metric')

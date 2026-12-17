@@ -53,7 +53,7 @@ loads data, starts training or scores an official TEST.
 
 ```text
 python -m benchmark.industrial.protocols.paper_tser_controls
-python -m benchmark.industrial.protocols.paper_tser_report --plan PLAN.json --plan-sha256 PLAN_PIN --locks LOCKS.json --locks-sha256 LOCK_PIN --receipts METRIC_RECEIPTS.json
+python -m benchmark.industrial.protocols.paper_tser_report --plan PLAN.json --plan-sha256 PLAN_PIN --locks LOCKS.json --locks-sha256 LOCK_PIN --receipts METRIC_RECEIPTS.json --evidence EVIDENCE.json --results-sha256 SERVER_PIN
 ```
 
 The recipe command prints each control's `revision`, `config_sha256` and
@@ -66,7 +66,8 @@ Use the [paper metadata schema](paper.md) with `task=tser`,
 `source=zenodo_tser`, `release=24195386`, `cohort=exploratory`,
 and `score_role=official_test`. The graph method is `industrial_dag`.
 The receipt file is a JSON array with scalar `metrics.rmse` for scored
-trials. It is not a prediction or observation file. Omit `--receipts`
+trials. For scored results the private [evidence and original export pin](paper.md)
+are mandatory. Use only replayed RMSE values in comparisons. Omit `--receipts`
 to inspect the plan's missing-score coverage. The caller must take
 plan and lock pins from before evaluation; the report verifies their
 bindings but cannot attest archive bytes or a previously unauthorized

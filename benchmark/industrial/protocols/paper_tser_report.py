@@ -56,7 +56,7 @@ def _check_trial(trial, controls):
         raise ProtocolError(f'{method}: expected a frozen local TSER v2 recipe')
 
 
-def _score_groups(plan, states, score_inputs, locks, controls):
+def _score_groups(plan, states, score_inputs, locks, controls, verified):
     groups, raw = defaultdict(dict), []
     sources, configs = {}, {}
     for trial in plan['trials']:
@@ -75,7 +75,7 @@ def _score_groups(plan, states, score_inputs, locks, controls):
                 raise ProtocolError(f'{trial_id}: a control must not have a graph binding')
         receipt = score_inputs.get(trial_id, {})
         status = states[trial_id]
-        rmse = receipt.get('metrics', {}).get('rmse')
+        rmse = verified.get(trial_id, {}).get('rmse')
         if status == 'scored' and (rmse is None or rmse < 0):
             raise ProtocolError(f'{trial_id}: a scored receipt must carry nonnegative RMSE')
         groups[key][seed] = rmse
@@ -140,13 +140,14 @@ def _against_control(panel, groups, method):
                 pairs=rows, unmatched=unmatched)
 
 
-def build_report(plan, plan_sha256, locks, locks_sha256, receipts=()):
-    checked = audit(plan, plan_sha256, receipts, locks=locks, locks_sha256=locks_sha256)
+def build_report(plan, plan_sha256, locks, locks_sha256, receipts=(), evidence=None, results_sha256=None):
+    checked = audit(plan, plan_sha256, receipts, locks=locks, locks_sha256=locks_sha256,
+                    evidence=evidence, results_sha256=results_sha256)
     if locks is None or plan['cohort'] != 'exploratory' or plan['score_role'] != 'official_test':
         raise ProtocolError('TSER v2 reporting requires a frozen exploratory official-score plan')
     controls = local_controls()
     score_inputs = {row['trial_id']: row for row in receipts}
-    groups, raw = _score_groups(plan, checked['trials'], score_inputs, locks, controls)
+    groups, raw = _score_groups(plan, checked['trials'], score_inputs, locks, controls, checked['verified_metrics'])
     panel = sorted({row['dataset'] for row in plan['trials']})
     return dict(version=VERSION, plan_sha256=plan_sha256, locks_sha256=locks_sha256, cohort=plan['cohort'],
                 score_role=plan['score_role'], archive_datasets=len(DATASETS),
@@ -162,11 +163,14 @@ def main(argv=None):
         parser.add_argument(f'--{name}', type=Path, required=name != 'receipts')
     parser.add_argument('--plan-sha256', required=True)
     parser.add_argument('--locks-sha256', required=True)
+    parser.add_argument('--evidence', type=Path)
+    parser.add_argument('--results-sha256')
     args = parser.parse_args(argv)
     try:
         receipts = read_protocol_json(args.receipts) if args.receipts else ()
         report = build_report(read_protocol_json(args.plan), args.plan_sha256,
-                              read_protocol_json(args.locks), args.locks_sha256, receipts)
+                              read_protocol_json(args.locks), args.locks_sha256, receipts,
+                              read_protocol_json(args.evidence) if args.evidence else None, args.results_sha256)
     except (OSError, ValueError, RecursionError) as error:
         parser.exit(2, f'{error}\n')
     print(json.dumps(report, indent=2))

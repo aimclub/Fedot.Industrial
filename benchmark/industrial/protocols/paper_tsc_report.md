@@ -38,12 +38,14 @@ historical **metrics export**, not the official dataset.
 
 For local evidence, supply `--local-evidence`, `--local-evidence-sha256`,
 `--plan-sha256` and `--locks-sha256` together. The first file is a JSON object
-with version `industrial_paper_tsc_scores@1`, the [paper plan and locks](paper.md),
-and `rows` with `receipt` and ordered `classes` (null when unscored).
+with version `industrial_paper_tsc_scores@2`, the [paper plan and locks](paper.md),
+`rows` with `receipt` and ordered `classes` (null when unscored), and the
+private `evidence` mapping from the scoring host. Its independent envelope
+pin covers all these fields. Only replayed metrics enter the paired table.
 All four JSON digests (including TRAIN) are canonical. Keep plan and lock
 pins from before scoring; only provide score envelopes from the approved
-scorer. The report verifies the bindings, not the truth of an arbitrary
-score or an independently unrecorded freeze. A local trial uses
+scorer. The report rejects edits to the export but cannot attest to an
+independently unrecorded freeze. A local trial uses
 `task=tsc`, `source=ucr`, `release=UCR2018`, the TRAIN digest and exposure
 from the sealed matrix, and the control revision and config digest emitted
 in the report's `recipes`. Trial seeds are planned repetitions of a method;
