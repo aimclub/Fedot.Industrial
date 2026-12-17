@@ -146,6 +146,7 @@ def test_full_refit_has_a_fresh_optimizer_and_replays_schedule_on_entire_prefix(
         rates = dict(lr=recipe.learning_rate)
         created.append((values.copy(), rates, epochs))
         return SimpleNamespace(
+            model=SimpleNamespace(parameters=lambda: iter([SimpleNamespace(device=device)])),
             optimizer=SimpleNamespace(param_groups=[rates]),
             rows=len(values) - case.context - case.horizon + 1, batches=5,
             session=SimpleNamespace(run=lambda *, until_epoch: applied.append((until_epoch, rates['lr']))),
@@ -159,6 +160,7 @@ def test_full_refit_has_a_fresh_optimizer_and_replays_schedule_on_entire_prefix(
     monkeypatch.setattr(training, '_new_run', fresh)
     monkeypatch.setattr(training, '_select', select)
     forecast, trace = training.fit_full_prefix(history, plan, 'resnet', CONTROL)
+    assert trace['device'] == 'cpu'
     assert [len(row[0]) for row in created] == [56, 60]
     assert created[0][1] is not created[1][1] and [row[2] for row in created] == [150, 2]
     assert applied == [(1, .001), (2, .0005)]
