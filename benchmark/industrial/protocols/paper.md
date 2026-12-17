@@ -77,3 +77,6 @@ respective task protocols.
 
 The [paper UCR matrix](paper_ucr.md) fixes the cohort, accounts for missing
 or incomplete frozen decisions, and does not authorize TEST access.
+
+The [TSER v2 protocol](paper_tser.md) adds an official member inventory
+and an isolated TRAIN input for the regression comparison.
