@@ -2,7 +2,8 @@
 
 import argparse
 from dataclasses import asdict
-from importlib.metadata import version
+from hashlib import sha256
+from importlib.metadata import distribution, version
 from pathlib import Path
 import platform
 import subprocess
@@ -49,8 +50,11 @@ def _environment():
     if subprocess.check_output(['git', 'status', '--porcelain', '--', 'benchmark', 'fedot_ind', 'packages'],
                                cwd=checkout):
         raise ProtocolError('Commit changes before admission')
-    dependencies = {name: version(name) for name in ('scikit-learn', 'numpy', 'torch', 'dask', 'distributed', 'aeon')}
+    dependencies = {name: version(name) for name in (
+        'scikit-learn', 'numpy', 'torch', 'dask', 'distributed', 'aeon', 'dask-ml', 'pymonad')}
+    monoid = distribution('pymonad').locate_file('pymonad/monoid.py')
     return dict(revision=revision, python=platform.python_version(), packages=dependencies,
+                monoid_sha256=sha256(monoid.read_bytes()).hexdigest(),
                 cuda=torch.version.cuda, gpu=torch.cuda.get_device_name(0))
 
 
@@ -120,11 +124,19 @@ def replay(directory, pins):
                  evidence=read('evidence'), results_sha256=pins['results'])
 
 
-def run_case(root, directory, case, batch, weights, environment):
+def _methods(batch, control):
+    if control is None:
+        return BATCHES[batch]
+    if batch != 'controls' or control not in BATCHES[batch]:
+        raise ProtocolError('Only individual controls may be retried')
+    return (control,)
+
+
+def run_case(root, directory, case, batch, weights, environment, *, control=None):
+    methods = _methods(batch, control)
     directory.mkdir()
     item = prepare_tsc(root, case, tsc_protocol().profile)
     fold = _restore_fold(item.panel, asdict(item.splits.inner[0]))
-    methods = BATCHES[batch]
     graphs = {}
     if batch == 'graphs':
         graphs = dict(zip(methods, admission_graphs(admission_space(fold, item.classes), SEED), strict=True))
@@ -177,10 +189,13 @@ def main(argv=None):
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--batch', choices=BATCHES, required=True)
     parser.add_argument('--weights', type=Path)
+    parser.add_argument('--control', choices=BATCHES['controls'])
     parser.add_argument('--dataset', choices=NAMES, action='append')
     args = parser.parse_args(argv)
-    if (args.batch == 'controls') != bool(args.weights):
-        parser.error('Supply pinned weights only for controls')
+    if args.control and args.batch != 'controls':
+        parser.error('Individual retries require --batch controls')
+    if (LOCAL_MANTIS in _methods(args.batch, args.control)) != bool(args.weights):
+        parser.error('Supply pinned weights only for Mantis')
     selected = args.dataset or NAMES
     if len(set(selected)) != len(selected):
         parser.error('Repeated admission case')
@@ -188,7 +203,8 @@ def main(argv=None):
     args.output.mkdir(parents=True)
     completed = []
     for name in selected:
-        completed.append(run_case(args.root, args.output / name, cases[name], args.batch, args.weights, environment))
+        completed.append(run_case(args.root, args.output / name, cases[name], args.batch, args.weights, environment,
+                                  control=args.control))
     return 0 if all(completed) else 1
 
 

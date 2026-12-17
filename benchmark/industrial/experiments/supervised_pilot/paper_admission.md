@@ -6,6 +6,12 @@ There is no TEST input. Do not run this as a full search or copy these
 results to an official comparison. The frozen list below intentionally
 does not depend on observed scores.
 
+After a control fails, keep the original receipt. Select only that method
+with `--batch controls --control legacy_industrial` (or the actual failed
+control) in a new directory, using the original TRAIN and split digests.
+Weights are required only when Mantis is selected. Do not replace a prior
+success. Record the new revision and environment as a separate attempt.
+
 * Python 3.10, FEDOT d1875e7a, scikit-learn 1.3.2, Dask/distributed
   2024.4.2, aeon 1.0.0. Seed 42. Four pinned UCR TRAIN TSVs:
   ACSF1, ECG200, ArrowHead, GunPoint. Same stratified three-fold profile

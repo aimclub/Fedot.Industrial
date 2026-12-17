@@ -49,6 +49,13 @@ def test_control_column_order_must_match_class_names(monkeypatch):
                                            [], ('0', '1'), 42)
 
 
+def test_retry_scope_does_not_recompute_successful_methods():
+    assert gate._methods('controls', 'legacy_industrial') == ('legacy_industrial',)
+    assert len(gate._methods('controls', None)) == 3
+    with pytest.raises(ProtocolError):
+        gate._methods('graphs', 'legacy_industrial')
+
+
 @pytest.mark.parametrize('failed', [True, False])
 def test_export_replay_cannot_train_or_replace_failures(tmp_path, monkeypatch, failed):
     case = gate.sources()['ECG200']
