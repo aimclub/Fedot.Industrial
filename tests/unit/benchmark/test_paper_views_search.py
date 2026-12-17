@@ -165,7 +165,8 @@ def test_overlaps_scarce_classes_changed_roles_and_wrong_roles_refuse_fit(monkey
         pytest.fail('A fit was started on invalid data')
 
     monkeypatch.setattr(fixed, '_fit_branch', forbid)
-    for settings, reason in (({'bad_fit': True}, 'at least two'), ({'overlapping': True}, 'disjoint outer')):
+    for settings, reason in (({'bad_fit': True}, 'at least two'),
+                             ({'overlapping': True}, 'disjoint fit and score object keys')):
         source, path = _development(synthetic / reason / 'development', **settings)
         with pytest.raises(ValueError, match=reason):
             execution.prepare_plan(source, path)
