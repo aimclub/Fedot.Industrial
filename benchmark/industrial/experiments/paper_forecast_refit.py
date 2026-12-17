@@ -104,7 +104,7 @@ def _model_for_run(family, plan, device):
         return model.to(device), criterion.to(device)
 
 
-def _new_run(history, family, plan, recipe, device, epochs):
+def _new_run(history, family, plan, recipe, device, epochs, *, initialize=None):
     raw = family == 'deepar'
     windows = np.lib.stride_tricks.sliding_window_view(history, plan.context + plan.horizon)
     past, target = windows[:, :plan.context], windows[:, plan.context:]
@@ -116,6 +116,8 @@ def _new_run(history, family, plan, recipe, device, epochs):
     batches = DataLoader(TensorDataset(inputs, y), batch_size=recipe.batch_size, shuffle=False, drop_last=False,
                          generator=torch.Generator().manual_seed(plan.seed))
     model, criterion = _model_for_run(family, plan, device)
+    if initialize is not None:
+        initialize(model)
     optimizer = torch.optim.AdamW(model.parameters(), lr=recipe.learning_rate)
     session = TrainingSession(TrainingPlan(epochs), model, optimizer, criterion, batches)
     return _Run(model, optimizer, session, x_scale, y_scale, len(windows), len(batches), raw, device)
@@ -169,22 +171,26 @@ def _device(plan):
     return device
 
 
-def _fit_state(history, plan, family, recipe, device):
+def _fit_state(history, plan, family, recipe, device, *, initialize=None):
     if history.ndim != 1 or not np.isfinite(history).all():
         raise ValueError('Expected finite univariate TRAIN prefix data')
     origins = _validation_origins(len(history), plan)
-    first = _new_run(history[:origins[0]], family, plan, recipe, device, EPOCH_POLICY['maximum'])
+    options = {} if initialize is None else dict(initialize=initialize)
+    started = perf_counter()
+    first = _new_run(history[:origins[0]], family, plan, recipe, device, EPOCH_POLICY['maximum'], **options)
     schedule, losses, stop = _select(first, history, origins, plan)
     first_rows, selection_steps = first.rows, first.batches * len(losses)
     del first
-    refit = _new_run(history, family, plan, recipe, device, len(schedule))
+    selected = perf_counter()
+    refit = _new_run(history, family, plan, recipe, device, len(schedule), **options)
     for epoch, lr in enumerate(schedule, 1):
         refit.optimizer.param_groups[0]['lr'] = lr
         refit.session.run(until_epoch=epoch)
     return refit, dict(route='fresh_full_refit', validation_origins=origins, validation_rmse=losses,
                        selected_epoch=len(schedule), learning_rates=schedule, stop=stop,
                        selection_end=origins[0], selection_rows=first_rows, selection_optimizer_steps=selection_steps,
-                       full_end=len(history), full_rows=refit.rows, refit_optimizer_steps=refit.batches * len(schedule))
+                       full_end=len(history), full_rows=refit.rows, refit_optimizer_steps=refit.batches * len(schedule),
+                       selection_seconds=selected - started, refit_seconds=perf_counter() - selected)
 
 
 def fit_full_prefix(history, plan, family, recipe):
@@ -241,8 +247,7 @@ def _refit_evidence(state, trace):
                        state.x_scale.center, state.x_scale.spread, state.y_scale.center, state.y_scale.spread)
 
 
-def fit_exact_prefix(history, plan, pin, family, recipe, *, role, store=None, cancelled=None):
-    """Replay exact weights or fit fresh on a previously admitted TRAIN prefix."""
+def _admit_exact(history, plan, pin, family, recipe, role, store, cancelled):
     from .paper_forecast_recipe_run import _runtime
 
     check_cancelled(cancelled)
@@ -254,7 +259,10 @@ def fit_exact_prefix(history, plan, pin, family, recipe, *, role, store=None, ca
     prefix = np.array(history, copy=True, order='C')
     prefix.setflags(write=False)
     device = _device(plan)
-    key = _weight_key(prefix, plan, family, recipe, role, device)
+    return prefix, device, _weight_key(prefix, plan, family, recipe, role, device)
+
+
+def _fit_admitted(prefix, plan, family, recipe, device, key, *, store, cancelled, on_miss=None):
     lookup = perf_counter()
     snapshot = None if store is None else store.read(key)
     costs = dict(lookup_seconds=perf_counter() - lookup, restore_seconds=0., publication_seconds=0.)
@@ -270,18 +278,27 @@ def fit_exact_prefix(history, plan, pin, family, recipe, *, role, store=None, ca
         predictions = _point_forecast(model, window, Scale(fit.x_center, fit.x_spread),
                                       Scale(fit.y_center, fit.y_spread), family == 'deepar', device)
         trace = dict(route='exact', full_end=fit.full_end, full_rows=fit.full_rows, selected_epoch=fit.selected_epoch,
-                     selection_optimizer_steps=0, refit_optimizer_steps=0)
+                     selection_optimizer_steps=0, refit_optimizer_steps=0, checkpoint_sha256=snapshot.checksum)
     else:
-        state, trace = _fit_state(prefix, plan, family, recipe, device)
+        fitted = None if on_miss is None else on_miss()
+        state, trace = _fit_state(prefix, plan, family, recipe, device) if fitted is None else fitted
+        if trace['route'] not in ('fresh_full_refit', 'warm_prior_generation'):
+            raise ValueError('Unexpected fitting route for an exact-cache miss')
         check_cancelled(cancelled)
         predictions = state.predict(window)
     if predictions.shape != (1, plan.horizon) or not np.isfinite(predictions).all():
         raise ValueError('Expected a finite forecast on the complete frozen horizon')
     check_cancelled(cancelled)
     publication = 'not_requested'
-    if snapshot is None and store is not None:
+    if trace['route'] == 'fresh_full_refit' and store is not None:
         start = perf_counter()
         created = store.publish(key, state.model, _refit_evidence(state, trace), cancelled=cancelled)
         publication = 'created' if created else 'already_present'
         costs['publication_seconds'] = perf_counter() - start
     return predictions[0], {**trace, 'weight_key': key.digest, 'publication': publication, **costs}
+
+
+def fit_exact_prefix(history, plan, pin, family, recipe, *, role, store=None, cancelled=None):
+    """Replay exact weights or fit fresh on a previously admitted TRAIN prefix."""
+    prefix, device, key = _admit_exact(history, plan, pin, family, recipe, role, store, cancelled)
+    return _fit_admitted(prefix, plan, family, recipe, device, key, store=store, cancelled=cancelled)
