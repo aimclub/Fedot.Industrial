@@ -44,10 +44,13 @@ def _input(development, receipt):
     panel, description = read_development(development, receipt)
     fold = _folds(panel, description)[0]
     classes = tuple(description['classes'])
+    return panel, fold, classes, admission_space(fold, classes)
+
+
+def admission_space(fold, classes):
     _, counts = np.unique(fold.fit.target, return_counts=True)
     learned = len(counts) == len(classes) and int(counts.min()) >= 4
-    space = TscSpace(*panel.features.shape[1:], learned_fusion=learned)
-    return panel, fold, classes, space
+    return TscSpace(*fold.fit.features.shape[1:], learned_fusion=learned)
 
 
 def check_train(development, receipt, output, seed):
@@ -95,12 +98,14 @@ class GpuAdmission:
             raise ValueError('Inconsistent Dask GPU admission budget')
 
 
-def check_gpu(development, receipt, output, seed, config):
-    panel, fold, classes, space = _input(development, receipt)
+def admission_graphs(space, seed):
     cases = dict(trials(space, seed))
-    graphs = (TscGraph.of((*cases['shared'].components, Branch(CWT_CNN))),
-              TscGraph.of((*cases['bypass'].components, Branch(RECURRENCE_CNN))),
-              cases['shared'])
+    return (TscGraph.of((*cases['shared'].components, Branch(CWT_CNN))),
+            TscGraph.of((*cases['bypass'].components, Branch(RECURRENCE_CNN))),
+            cases['shared'])
+
+
+def execute_admission(graphs, fold, classes, seed, config):
     policy = training_policy()
     recipe = TrainingHyperparameters(policy.learning_rates[0], policy.batches[1])
     tasks = tuple(EvaluationTask(graph.key, seed) for graph in graphs)
@@ -112,6 +117,13 @@ def check_gpu(development, receipt, output, seed, config):
     stages = []
     with DaskEvaluationSession(config.workers, DaskExecutionConfig()) as session:
         results = execute_pilot_stages(plan, payloads, session=session, accelerator=allocator, on_stage=stages.append)
+    return results, stages, recipe
+
+
+def check_gpu(development, receipt, output, seed, config):
+    panel, fold, classes, space = _input(development, receipt)
+    graphs = admission_graphs(space, seed)
+    results, stages, recipe = execute_admission(graphs, fold, classes, seed, config)
     reports = []
     for graph, result in zip(graphs, results, strict=True):
         data = result.value or {}
