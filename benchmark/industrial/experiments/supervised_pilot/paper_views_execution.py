@@ -131,17 +131,17 @@ def _checked_labels(fold, codec):
     return _score_labels(fold.score, codec)
 
 
-def _evaluate_fold(fold, codec, labels, plan):
+def _collect_branches(fold, codec, branch_seeds, device):
     from .scalogram_comparison import ImageInput
     from .runtime import ValidationFold
 
     blind_fold = ValidationFold(fold.fit, ImageInput(fold.score.rows, fold.score.features),
                                 fold.epoch_validation, fold.epoch_fit)
     branches, failures = {}, {}
-    for name, seed in _branch_seeds(plan.seed).items():
+    for name, seed in branch_seeds.items():
         started = perf_counter()
         try:
-            row = _fit_branch(name, blind_fold, codec, seed=seed, device=plan.device)
+            row = _fit_branch(name, blind_fold, codec, seed=seed, device=device)
         except (RuntimeError, ValueError, TimeoutError, FloatingPointError) as error:
             failures[name] = dict(seed=seed, kind=type(error).__name__, reason=str(error),
                                   elapsed_seconds=perf_counter() - started)
@@ -149,6 +149,11 @@ def _evaluate_fold(fold, codec, labels, plan):
         if row.get('seed') != seed:
             raise ValueError('Branch result does not match the frozen seed slot')
         branches[name] = row
+    return branches, failures
+
+
+def _evaluate_fold(fold, codec, labels, plan):
+    branches, failures = _collect_branches(fold, codec, _branch_seeds(plan.seed), plan.device)
     report = paired_fold(fold.score.rows, codec.classes, labels, branches, failures)
     return dict(fit_keys=fold.fit.rows.tolist(), epoch_validation_keys=fold.epoch_validation, **report)
 
