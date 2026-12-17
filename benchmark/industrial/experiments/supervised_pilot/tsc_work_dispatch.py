@@ -152,9 +152,10 @@ def plan_tsc_work(payloads):
 class _Outputs:
     items: tuple
     peak_reserved_mib: float | None = None
+    dag_visits: int = 0
 
 
-def _classical(payload, *, prefix_store=None):
+def _classical(payload, *, prefix_store=None, reuse_dag_nodes=True):
     from fedot.extensions import extension_scope
     from fedot_ind.integration.fedot.extensions import industrial_extension_scope
 
@@ -170,11 +171,13 @@ def _classical(payload, *, prefix_store=None):
                 return _Outputs((fit_prefix_head(first, unit.fold, codec, task.seed, prefix_store[prefix]),))
             return _Outputs((linear_output(first.part, first.job, unit.fold, codec, task.seed),))
         try:
-            predictions, _ = evaluate_shared_dags(
+            override = {} if reuse_dag_nodes else {'reuse': False}
+            predictions, visits = evaluate_shared_dags(
                 tuple(member.part for member in unit.members), unit.fold, first.job.classes, task.seed,
-                settings=tuple(member.job.settings(member.part) for member in unit.members),
+                settings=tuple(member.job.settings(member.part) for member in unit.members), **override,
             )
-            return _Outputs(tuple(_dag_prediction(prediction, unit.fold, codec) for prediction in predictions))
+            return _Outputs(tuple(_dag_prediction(prediction, unit.fold, codec) for prediction in predictions),
+                            dag_visits=len(visits))
         except Exception:
             if len(unit.members) == 1:
                 raise
@@ -184,9 +187,12 @@ def _classical(payload, *, prefix_store=None):
             return _Outputs(tuple(row.value if row.status is ExecutionStatus.SUCCEEDED else row for row in results))
 
 
-def _classical_batch(payload):
+def _classical_batch(payload, *, reuse_dag_nodes=True):
     _, batch = payload
-    evaluate = partial(_classical, prefix_store={}) if batch.shared_prefix else _classical
+    options = {} if reuse_dag_nodes else {'reuse_dag_nodes': False}
+    if batch.shared_prefix:
+        options['prefix_store'] = {}
+    evaluate = partial(_classical, **options) if options else _classical
     return tuple(_invoke(unit.task, (unit.task, unit), evaluate) for unit in batch.units)
 
 
@@ -359,7 +365,8 @@ def _partition_reuse(units, cache):
 
 def execute_tsc_work(plan, work, *, session, accelerator, on_stage=None, on_attempt=None, on_success=None,
                      mode=None, experimental_cuda_split=False, cache=None, timings=None, on_reuse=None,
-                     optimize_cpu=False, on_dispatch=None, packing=None, prioritize_measured=True):
+                     optimize_cpu=False, on_dispatch=None, packing=None, prioritize_measured=True,
+                     reuse_dag_nodes=True, on_dag_visits=None, cancellation=None):
     """Run one generation packet without sharing predictions across distinct TRAIN splits."""
     if tuple(item.task for item in work.candidates) != plan.tasks:
         raise ValueError('Dask tasks do not match the fixed TSC candidates')
@@ -381,6 +388,8 @@ def execute_tsc_work(plan, work, *, session, accelerator, on_stage=None, on_atte
         raise TypeError('Dispatch observer must be callable')
     if type(prioritize_measured) is not bool or (optimize_cpu and packing is not None):
         raise ValueError('Specify either legacy CPU optimization or an explicit packing policy')
+    if type(reuse_dag_nodes) is not bool or (on_dag_visits is not None and not callable(on_dag_visits)):
+        raise ValueError('DAG reuse and its visit observer must be explicit')
     if packing is None:
         packing = CpuPackingPolicy.combined if optimize_cpu else CpuPackingPolicy.disabled
     packing = CpuPackingPolicy(packing)
@@ -397,12 +406,14 @@ def execute_tsc_work(plan, work, *, session, accelerator, on_stage=None, on_atte
     payloads = tuple((item.task, item) for item in scheduled)
     reserve = accelerator.stage_mib
     fit = partial(_neural, reserve=reserve, deterministic_cuda=deterministic)
+    classical = _classical if reuse_dag_nodes else partial(_classical, reuse_dag_nodes=False)
+    batched = _classical_batch if reuse_dag_nodes else partial(_classical_batch, reuse_dag_nodes=False)
 
     def stages_for(item):
         if item.neural:
             cleanup = partial(_release_cuda_cache, item.members[0].job.device)
             return EvaluationStage('prepare', _prepare), EvaluationStage('neural', fit, reserve, cleanup)
-        return (EvaluationStage('classical', _classical_batch if isinstance(item, CpuBatch) else _classical),)
+        return (EvaluationStage('classical', batched if isinstance(item, CpuBatch) else classical),)
 
     chains = tuple(map(stages_for, scheduled))
     receive, published = _success_observer(work.candidates, on_success, started, deadline)
@@ -427,6 +438,9 @@ def execute_tsc_work(plan, work, *, session, accelerator, on_stage=None, on_atte
     def received(row):
         item = by_id[row.candidate_id]
         for result in _expand_receipt(item, row):
+            if (on_dag_visits is not None and result.status is ExecutionStatus.SUCCEEDED
+                    and result.value.dag_visits):
+                on_dag_visits(result.value.dag_visits)
             complete(result)
         observed.add(row.candidate_id)
 
@@ -442,8 +456,8 @@ def execute_tsc_work(plan, work, *, session, accelerator, on_stage=None, on_atte
             received(_timeout(item.task, started))
     elif scheduled:
         derived = replace(plan, tasks=tuple(task for task, _ in payloads), total_timeout_seconds=remaining)
-        rows = execute_dask_plan(derived, payloads, _classical, session=session, on_stage=observe,
-                                 on_attempt=on_attempt, on_success=received,
+        rows = execute_dask_plan(derived, payloads, classical, session=session, on_stage=observe,
+                                 on_attempt=on_attempt, on_success=received, cancellation=cancellation,
                                  stages=DaskStages(chains, accelerator.budget, worker_payload=_worker_payload))
         for row in rows:
             item = by_id[row.candidate_id]

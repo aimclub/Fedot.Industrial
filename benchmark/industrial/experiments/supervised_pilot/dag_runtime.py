@@ -74,9 +74,9 @@ def evaluate_dag(graph: SupervisedDag, fold, classes, seed, *, settings=None, me
     return DagEvaluation(outputs[0], visits)
 
 
-def evaluate_shared_dags(graphs, fold, classes, seed, *, settings, measure=None):
+def evaluate_shared_dags(graphs, fold, classes, seed, *, settings, measure=None, reuse=True):
     """Evaluate shared nodes once per phase, only within this fold."""
-    return _evaluate_dags(graphs, fold, classes, seed, settings, measure, reuse=True)
+    return _evaluate_dags(graphs, fold, classes, seed, settings, measure, reuse=reuse)
 
 
 def _evaluate_dags(graphs, fold, classes, seed, settings, measure, *, reuse):
