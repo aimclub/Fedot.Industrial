@@ -11,6 +11,10 @@ with `--batch controls --control legacy_industrial` (or the actual failed
 control) in a new directory, using the original TRAIN and split digests.
 Weights are required only when Mantis is selected. Do not replace a prior
 success. Record the new revision and environment as a separate attempt.
+An MKL prediction made after an operation failed is not a success, even
+when the preset silently returns a replacement. Register Industrial for
+the whole fit/predict call. Allow only the preset's own budget policy to
+substitute a generator and record that decision, including its reasons.
 
 * Python 3.10, FEDOT d1875e7a, scikit-learn 1.3.2, Dask/distributed
   2024.4.2, aeon 1.0.0. Seed 42. Four pinned UCR TRAIN TSVs:

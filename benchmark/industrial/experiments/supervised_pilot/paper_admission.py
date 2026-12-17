@@ -156,9 +156,11 @@ def run_case(root, directory, case, batch, weights, environment, *, control=None
             if graphs:
                 prediction, traces[name] = _graph_output(graphs[name], results[name], source)
             else:
-                values = control_predictions(name, fold.fit, fold.score.features, item.classes, SEED, weights=weights)
+                trace = {}
+                values = control_predictions(name, fold.fit, fold.score.features, item.classes, SEED,
+                                             weights=weights, trace=trace)
                 prediction = _prediction(source, values)
-                traces[name] = dict(seconds=perf_counter() - started)
+                traces[name] = dict(seconds=perf_counter() - started, **trace)
             metrics = recompute('tsc', source, prediction)
             vectors[name] = dict(source=source, prediction=prediction)
             receipts.append(dict(**binding, **locks['decisions'][name], status='scored', score_role=plan['score_role'],

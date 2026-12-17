@@ -1,5 +1,6 @@
 """Fit the frozen PR-01B controls on an explicit TRAIN partition."""
 
+from contextlib import nullcontext
 from hashlib import sha256
 from importlib.metadata import version
 from pathlib import Path
@@ -56,12 +57,26 @@ def _legacy(config):
     return KernelEnsembleClassifier(**preset['params'])
 
 
-def control_predictions(method, fit, score_features, classes, seed, *, weights=None, device='cuda:0'):
+def _generator_fallbacks(model):
+    fallbacks = {}
+    for generator in model.generators_:
+        if getattr(generator, 'fallback_generator_', None) is None:
+            continue
+        budget = generator.budget_diagnostics_
+        if budget.get('skip_reason') != 'budget_exceeded' or not budget.get('blocked_reasons'):
+            raise ProtocolError(f"Unexpected MKL fallback for {generator.name}: {budget.get('skip_reason')}")
+        fallbacks[generator.name] = dict(replacement=budget['fallback_generator'],
+                                         reasons=list(budget['blocked_reasons']))
+    return fallbacks
+
+
+def control_predictions(method, fit, score_features, classes, seed, *, weights=None, device='cuda:0', trace=None):
     """Do not give a control the score labels, nor choose it by its score."""
     from sklearn.ensemble import RandomForestClassifier
     from sklearn.linear_model import LogisticRegression
 
     recipe = local_controls()[method]['config']
+    scope = nullcontext()
     _check_version('scikit-learn', recipe.get('sklearn', '1.3.2'))
     x, y = fit.features, fit.target
     if method == LOCAL_MANTIS:
@@ -82,10 +97,18 @@ def control_predictions(method, fit, score_features, classes, seed, *, weights=N
         model = HIVECOTEV2(n_jobs=recipe['n_jobs'], time_limit_in_minutes=recipe['time_limit_in_minutes'],
                            random_state=seed)
     elif method == 'legacy_industrial':
+        from fedot_ind.integration.fedot.extensions import industrial_extension_scope
+
+        scope = industrial_extension_scope()
         model = _legacy(recipe)
     else:
         raise ProtocolError('Control not admitted on the technical panel')
-    model.fit(x, y)
-    if tuple(model.classes_) != tuple(classes):
-        raise ProtocolError('Classifier column order differs from TRAIN')
-    return model.predict_proba(score_features)
+    with scope:
+        model.fit(x, y)
+        if tuple(model.classes_) != tuple(classes):
+            raise ProtocolError('Classifier column order differs from TRAIN')
+        if method == 'legacy_industrial':
+            fallbacks = _generator_fallbacks(model)
+            if trace is not None:
+                trace['budget_fallbacks'] = fallbacks
+        return model.predict_proba(score_features)

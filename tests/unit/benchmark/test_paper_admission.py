@@ -1,3 +1,4 @@
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 
 import numpy as np
@@ -41,12 +42,46 @@ def test_bad_worker_trace_predictions_or_score_fail(change):
 
 
 def test_control_column_order_must_match_class_names(monkeypatch):
+    monkeypatch.setattr('fedot_ind.integration.fedot.extensions.industrial_extension_scope', nullcontext)
     fake = SimpleNamespace(classes_=['1', '0'], fit=lambda x, y: None)
     monkeypatch.setattr(paper_controls, '_check_version', lambda *args: None)
     monkeypatch.setattr(paper_controls, '_legacy', lambda config: fake)
     with pytest.raises(ProtocolError, match='column order'):
         paper_controls.control_predictions('legacy_industrial', SimpleNamespace(features=[], target=[]),
                                            [], ('0', '1'), 42)
+
+
+@pytest.mark.parametrize('reason', ['operation_unavailable:ValueError', 'budget_exceeded', None])
+def test_legacy_records_only_preset_budget_replacements_inside_extension_scope(monkeypatch, reason):
+    events = []
+
+    @contextmanager
+    def scope():
+        events.append('register')
+        try:
+            yield
+        finally:
+            events.append('unregister')
+
+    generator = SimpleNamespace(
+        name='tabular', fallback_generator_=object() if reason else None,
+        budget_diagnostics_=dict(skip_reason=reason, blocked_reasons=('max_samples',), fallback_generator='light'))
+    fake = SimpleNamespace(classes_=['0', '1'], generators_=[generator], fit=lambda x, y: events.append('fit'),
+                           predict_proba=lambda x: events.append('predict'))
+    monkeypatch.setattr('fedot_ind.integration.fedot.extensions.industrial_extension_scope', scope)
+    monkeypatch.setattr(paper_controls, '_check_version', lambda *args: None)
+    monkeypatch.setattr(paper_controls, '_legacy', lambda config: fake)
+    trace = {}
+    failure = reason == 'operation_unavailable:ValueError'
+    with pytest.raises(ProtocolError, match='Unexpected MKL') if failure else nullcontext():
+        paper_controls.control_predictions('legacy_industrial', SimpleNamespace(features=[], target=[]),
+                                           [], ('0', '1'), 42, trace=trace)
+    if failure:
+        assert events == ['register', 'fit', 'unregister'] and not trace
+    else:
+        assert events == ['register', 'fit', 'predict', 'unregister']
+        assert trace['budget_fallbacks'] == (dict(tabular=dict(replacement='light', reasons=['max_samples']))
+                                              if reason else {})
 
 
 def test_retry_scope_does_not_recompute_successful_methods():
