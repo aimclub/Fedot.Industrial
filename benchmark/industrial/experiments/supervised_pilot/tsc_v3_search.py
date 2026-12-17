@@ -6,7 +6,7 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 from math import isfinite
 from pathlib import Path
-from time import monotonic
+from time import monotonic, perf_counter_ns
 
 import numpy as np
 
@@ -16,8 +16,9 @@ from fedot_ind.core.optimizer.evaluation.dask_executor import DaskEvaluationSess
 from fedot_ind.core.optimizer.evaluation.dask_stages import AcceleratorBudget
 
 from ..cyclic_mutations.history import atomic_text
+from ...protocols.paper_scalar_reference import CLOCK_VERSION, SCALAR_OBJECTIVE
 from .dag import SupervisedDag
-from .data import canonical_bytes, read_development
+from .data import canonical_bytes, digest, read_development
 from .execution import _folds, read_record, write_record
 from .search_journal import SearchJournal, runtime_revision
 from .staged import PilotAccelerator, execute_pilot_stages
@@ -78,6 +79,7 @@ def _record_generation(output, index, planned, results):
     rows = [dict(**asdict(result), graph=item.graph.record(), mutation=item.family, parent=item.parent)
             for item, result in zip(planned, results, strict=True)]
     write_record(output / f'generation-{index:02d}.json', rows)
+    return rows
 
 
 def _append_event(path, kind, event):
@@ -86,7 +88,8 @@ def _append_event(path, kind, event):
         stream.write(canonical_bytes(row) + b'\n')
 
 
-def run_search(space, output, journal, *, seed, binding, batch, budget=EVOLUTION_GENERATIONS):
+def run_search(space, output, journal, *, seed, binding, batch, budget=EVOLUTION_GENERATIONS,
+               capture_scalar_clock=False, clock_ns=perf_counter_ns):
     """Replay only successful checkpoints; a failed generation cannot produce descendants."""
     from golem.core.optimisers.fitness.fitness import SingleObjFitness
     from golem.core.optimisers.objective.objective import ObjectiveInfo
@@ -101,7 +104,12 @@ def run_search(space, output, journal, *, seed, binding, batch, budget=EVOLUTION
                    population=POPULATION, elites=ELITES)
     output.mkdir(parents=True, exist_ok=True)
     terminal = output / 'search.json'
-    with journal.session(profile):
+    packets = []
+    started = clock_ns() if capture_scalar_clock else None
+    journal_profile = dict(profile, scalar_capture_version=CLOCK_VERSION) if capture_scalar_clock else profile
+    with journal.session(journal_profile, fresh=capture_scalar_clock):
+        if capture_scalar_clock and (terminal.exists() or any(output.glob('generation-*.json'))):
+            raise ValueError('Scalar wall-clock capture requires a fresh output directory')
         if terminal.is_file():
             previous = read_record(terminal)
             same_profile = all(canonical_bytes(previous.get(key)) == canonical_bytes(value)
@@ -110,7 +118,7 @@ def run_search(space, output, journal, *, seed, binding, batch, budget=EVOLUTION
                 raise ValueError('The saved search result does not match its checkpoint binding')
             if previous['status'] == 'complete':
                 return previous
-        history = OptHistory(ObjectiveInfo(metric_names=('balanced_accuracy_loss',)), default_save_dir=output)
+        history = OptHistory(ObjectiveInfo(metric_names=(SCALAR_OBJECTIVE,)), default_save_dir=output)
         all_scored, individuals, groups, seen = {}, {}, [], set()
         survivors = ()
         for index in range(budget + 1):
@@ -121,7 +129,11 @@ def run_search(space, output, journal, *, seed, binding, batch, budget=EVOLUTION
                 break
             checkpoint = journal.generation(index, tuple(item.graph for item in planned))
             results, reused = _evaluate_generation(checkpoint, planned, batch)
-            _record_generation(output, index, planned, results)
+            available_ns = clock_ns() - started if capture_scalar_clock else None
+            rows = _record_generation(output, index, planned, results)
+            if capture_scalar_clock:
+                packets.append(dict(index=index, available_ns=available_ns,
+                                    generation_sha256=digest(canonical_bytes(rows))))
             current = []
             for item, result in zip(planned, results, strict=True):
                 if result.status is not ExecutionStatus.SUCCEEDED:
@@ -149,11 +161,15 @@ def run_search(space, output, journal, *, seed, binding, batch, budget=EVOLUTION
         winner = dict(graph=best[0].record(), graph_sha256=best[0].key, loss=best[1]) if best else None
         summary = dict(**profile, runtime_sha256=journal.revision, official_test_used=False,
                        status='complete' if completed else 'incomplete', steps=groups, winner=winner)
+        if capture_scalar_clock:
+            summary['scalar_clock'] = dict(version=CLOCK_VERSION, objective=SCALAR_OBJECTIVE,
+                                           wall_ns=clock_ns() - started, packets=packets)
         write_record(terminal, summary)
         return read_record(terminal)
 
 
-def run_on_development(development, receipt, output, config, seed, generations, *, dask_mode=TscDaskMode.CANDIDATE):
+def run_on_development(development, receipt, output, config, seed, generations, *, dask_mode=TscDaskMode.CANDIDATE,
+                       capture_scalar_clock=False):
     if not isinstance(dask_mode, TscDaskMode):
         raise ValueError('Expected an explicit TSC Dask mode')
     shared = dask_mode is TscDaskMode.SHARED_CUDA_DETERMINISTIC
@@ -229,7 +245,7 @@ def run_on_development(development, receipt, output, config, seed, generations, 
             return execute_pilot_stages(plan, jobs, session=session, accelerator=accelerator, **observers)
 
         return run_search(space, output, SearchJournal(output / 'checkpoint', revision), seed=seed, binding=binding,
-                          batch=batch, budget=generations)
+                          batch=batch, budget=generations, capture_scalar_clock=capture_scalar_clock)
 
 
 def main(argv=None):
@@ -247,13 +263,15 @@ def main(argv=None):
     for name in ('candidate-seconds', 'total-seconds'):
         parser.add_argument(f'--{name}', type=int)
     parser.add_argument('--unbounded', action='store_true')
+    parser.add_argument('--capture-scalar-clock', action='store_true')
     args = parser.parse_args(argv)
     deadlines = (args.candidate_seconds, args.total_seconds)
     if (args.unbounded and deadlines != (None, None)) or (not args.unbounded and None in deadlines):
         parser.error('Supply both deadlines, or explicitly select --unbounded')
     config = GpuAdmission(**{name: getattr(args, name) for name in GpuAdmission.__dataclass_fields__})
     result = run_on_development(args.development, args.development_sha256, args.output, config,
-                                args.seed, args.generations, dask_mode=TscDaskMode(args.dask_mode))
+                                args.seed, args.generations, dask_mode=TscDaskMode(args.dask_mode),
+                                capture_scalar_clock=args.capture_scalar_clock)
     return 0 if result['status'] == 'complete' else 1
 
 
