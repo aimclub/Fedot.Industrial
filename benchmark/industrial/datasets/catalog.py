@@ -32,9 +32,9 @@ class CatalogRelease:
     def files(self, root, roles):
         return {role: checked_asset(root, asset) for role, asset in self._declared_assets(roles).items()}
 
-    def read_bytes(self, root, role):
+    def read_bytes(self, root, role, *, exact_bytes=None):
         asset = self._declared_assets((role,))[role]
-        _, content = read_checked_asset(root, asset)
+        _, content = read_checked_asset(root, asset, exact_bytes=exact_bytes)
         return content
 
 

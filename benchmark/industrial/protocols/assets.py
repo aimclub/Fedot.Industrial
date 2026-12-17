@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from hashlib import sha256
+from os import fstat
 from pathlib import Path, PureWindowsPath
 import re
 
@@ -91,11 +92,21 @@ def checked_asset(root, asset: LocalAsset):
     return path
 
 
-def read_checked_asset(root, asset: LocalAsset):
+def read_checked_asset(root, asset: LocalAsset, *, exact_bytes=None):
     """Return the same bytes that passed verification, for snapshot-based parsers."""
     path = _asset_path(root, asset)
     try:
-        content = path.read_bytes()
+        if exact_bytes is None:
+            content = path.read_bytes()
+        else:
+            if type(exact_bytes) is not int or exact_bytes < 1:
+                raise AssetIncompatible('Exact byte size must be a positive integer')
+            with path.open('rb', buffering=0) as handle:
+                if fstat(handle.fileno()).st_size != exact_bytes:
+                    raise AssetCorrupt('Local artifact size does not match the authorized snapshot')
+                content = handle.read(exact_bytes)
+                if len(content) != exact_bytes or fstat(handle.fileno()).st_size != exact_bytes:
+                    raise AssetCorrupt('Local artifact size changed while reading the snapshot')
     except OSError as error:
         raise AssetUnavailable(f'Local artifact cannot be read: {type(error).__name__}') from error
     _verify_digest(sha256(content).hexdigest(), asset)
