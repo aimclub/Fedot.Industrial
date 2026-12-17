@@ -106,6 +106,7 @@ def _validated_rows(rows, horizon=None):
 
 
 def score_m4(group, rows):
+    """Score a single diagnostic group; this is not full-archive official OWA."""
     if group not in M4_GROUPS:
         raise ProtocolError(f'Unknown M4 frequency group: {group!r}')
     horizon, period = M4_GROUPS[group]
