@@ -11,7 +11,7 @@ from benchmark.industrial.experiments import paper_forecast_recipe_run as runner
 from benchmark.industrial.experiments.supervised_pilot.execution import read_record, write_record
 from benchmark.industrial.protocols.assets import LocalAsset
 from benchmark.industrial.protocols.paper import identity
-from benchmark.industrial.protocols.paper_forecast_recipes import ARCHITECTURES, Plan, Recipe
+from benchmark.industrial.protocols.paper_forecast_recipes import ARCHITECTURES, CONTROL, Plan, Recipe, Trial, choose
 from benchmark.industrial.protocols.paper_m4 import GROUPS, PANEL_SHA256, REVISION, check_metadata, frozen_panel
 from benchmark.industrial.protocols.paper_m4_access import TRAIN_VERSION
 
@@ -115,6 +115,19 @@ def verify_screen(plan, report):
         raise ValueError('Missing M4 recipe or evaluation')
     for row in report['screening'] + report['screened'] + report['fixed']:
         validate_fit(row)
+    if report['role'] != 'train_only' or report['task'] != plan.task:
+        raise ValueError('Different M4 task or data role')
+    trials = [Trial(r['family'], Recipe(**r['recipe']), r['origin'], r['seconds'], r['rmse'])
+              for r in report['screening']]
+    frozen, missing = choose(plan, trials)
+    if missing or frozen.config(plan) != report['recipe']:
+        raise ValueError('M4 selection differs from the complete grid')
+    for mode in ('fixed', 'screened'):
+        selected = dict(frozen.choices)
+        expected = [(family, origin, CONTROL if mode == 'fixed' else selected[family])
+                    for origin in plan.assessment for family in ARCHITECTURES]
+        if [(r['family'], r['origin'], Recipe(**r['recipe'])) for r in report[mode]] != expected:
+            raise ValueError(f'Unexpected {mode} assessment recipe or origin')
     return identity(report)
 
 

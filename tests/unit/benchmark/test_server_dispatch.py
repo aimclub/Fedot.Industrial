@@ -1,0 +1,100 @@
+import json
+
+import pytest
+
+from benchmark.industrial.experiments.server_admission import dispatch
+from benchmark.industrial.experiments.server_admission.comparison import check_rows, compare, summarize
+from benchmark.industrial.experiments.server_admission.resources import (
+    LANES, MODES, ROTATIONS, Capacity, next_lane,
+)
+
+
+def test_allowance_includes_foreign_use_and_unallocated_reservations():
+    idle = Capacity(40441, 141, 96, 0)
+    assert idle.available([]) == 3
+    assert idle.available([(0, 0)]) == 2
+    assert idle.available([(0, 0), (0, 0)]) == 1
+    assert Capacity(24575, 141, 96, 13).available([(0, 0)]) == 0
+    assert Capacity(24575, 141, 96, 13).available([(8192, 0)]) == 1
+    assert Capacity(40441, 63.9, 96, 0).available([]) == 0
+    assert Capacity(40441, 141, 39.9, 0).available([]) == 0
+    assert Capacity(40441, float('nan'), 96, 0).available([]) == 0
+
+
+def test_dynamic_grants_are_secondary_to_a_waiting_lane():
+    queues = dict.fromkeys(LANES, True)
+    charged = dict(tsc=10, tser=20, m4=3)
+    assert next_lane('serial', queues, ['tsc'], charged) is None
+    assert next_lane('adaptive', queues, ['tsc', 'm4'], charged) == 'tser'
+    queues['tser'] = False
+    assert next_lane('static', queues, ['tsc', 'm4'], charged) is None
+    assert next_lane('adaptive', queues, ['tsc', 'm4'], charged) == 'm4'
+    assert next_lane('adaptive', queues, ['m4', 'm4', 'tsc'], charged) is None
+    assert next_lane('adaptive', {'tsc': [], 'tser': [], 'm4': [1]}, ['m4', 'm4'], charged) is None
+
+
+def test_rotation_has_no_first_slot_bias():
+    assert all(set(col) == set(MODES) for col in zip(*ROTATIONS))
+
+
+@pytest.mark.parametrize('bad', ['..', '/tmp', 'a/b', ''])
+def test_output_name_does_not_escape_run_root(bad):
+    with pytest.raises(ValueError):
+        dispatch.Job(bad, ('python',))
+
+
+def test_dead_coordinator_cannot_free_a_live_group(tmp_path, monkeypatch):
+    monkeypatch.setattr(dispatch.Path, 'home', lambda: tmp_path)
+    (tmp_path / '.industrial-server-admission.leases').write_text('{"123": "previous"}')
+    monkeypatch.setattr(dispatch, '_members', lambda pid: iter([{'pid': pid}]))
+    with pytest.raises(RuntimeError, match='still owns'):
+        dispatch.run_block(tmp_path / 'work', 'serial', {'tser': [dispatch.Job('one', ('python',))]})
+
+
+def test_failed_job_blocks_further_dispatch(tmp_path, monkeypatch):
+    monkeypatch.setattr(dispatch.Path, 'home', lambda: tmp_path)
+    monkeypatch.setattr(dispatch, '_members', lambda pid: iter([]))
+    monkeypatch.setattr(dispatch, 'sleep', lambda seconds: None)
+    monkeypatch.setattr(dispatch, 'observe', lambda path: Capacity(40441, 142, 94, 0))
+    monkeypatch.setattr(dispatch, 'cpu_masks', lambda: [{1}, {2}, {3}])
+    started = []
+
+    class Process:
+        pid = 123
+
+        def poll(self):
+            return 9
+
+    def start(job, mask, path):
+        started.append(job.name)
+        return Process()
+
+    monkeypatch.setattr(dispatch, '_launch', start)
+    jobs = {'tsc': [dispatch.Job(name, ('python',)) for name in ('one', 'two')]}
+    with pytest.raises(RuntimeError, match='exited with 9'):
+        dispatch.run_block(tmp_path / 'result', 'serial', jobs)
+    assert started == ['one']
+    assert json.loads((tmp_path / 'result/block.json').read_text())['failure']
+
+
+@pytest.mark.parametrize('error', [dict(keys=[2, 1]), dict(values=[1.0, 2.1]), dict(id='wrong'),
+                                   dict(metrics={'rmse': 1.01}), dict(values=[float('nan'), 2.])])
+def test_valid_time_does_not_excuse_changed_predictions(error):
+    rows = [dict(id=str(n), keys=[1, 2], values=[1., 2.], metrics={'rmse': 1.}) for n in range(3)]
+    assert check_rows(rows, rows) == 0
+    with pytest.raises(ValueError):
+        check_rows(rows, [dict(rows[0], **error), *rows[1:]])
+
+
+def test_solo_rate_excludes_wait_for_other_queues_and_balance_matters():
+    completed = [dict(job=name, lane=name, started=i * 10, finished=(i + 1) * 10, seconds=10, exit_code=0)
+                 for i, name in enumerate(LANES)]
+    block = dict(mode='serial', completed=completed, failure=None, seconds=30)
+    summary = summarize(block, dict(zip(LANES, LANES)))
+    assert summary['lanes']['m4']['packets_hour'] == 360
+    static = dict(summary, seconds=13)
+    adaptive = dict(summary, seconds=11, lanes={**summary['lanes'], 'tsc': dict(packets_hour=120)})
+    result = compare([dict(serial=summary, static=static, adaptive=adaptive)] * 3)
+    assert result['recommended'] == 'static'
+    with pytest.raises(ValueError):
+        summarize(dict(block, completed=completed[:2]), dict(zip(LANES, LANES)))
