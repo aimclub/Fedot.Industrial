@@ -61,6 +61,7 @@ def test_missing_timeout_and_success_are_distinct(protocol, score):
     ('score_source_sha256', 'a' * 64, 'score source'), ('trial_sha256', 'a' * 64, 'trial binding'),
     ('score_role', 'train_holdout', 'score role'), ('plan_sha256', 'a' * 64, 'receipt version or plan'),
     ('predictions_sha256', None, 'predictions_sha256'), ('metrics', {'accuracy': True}, 'finite and numeric'),
+    ('metrics', {'accuracy': -(10 ** 400)}, 'finite and numeric'),
 ])
 def test_refuses_a_mismatched_score(protocol, score, key, wrong, pattern):
     plan, fingerprint = protocol
@@ -187,6 +188,15 @@ def test_replay_recreates_identical_table_without_models(protocol, score, tmp_pa
     with pytest.raises(SystemExit):
         main(args)
     assert not capsys.readouterr().out
+
+    row['metrics']['accuracy'] = 10 ** 400
+    (tmp_path / 'receipts').write_text(json.dumps([row]), encoding='utf8')
+    args[-1] = identity(dict(receipts=[row], evidence=evidence))
+    with pytest.raises(SystemExit) as error:
+        main(args)
+    captured = capsys.readouterr()
+    assert error.value.code == 2 and not captured.out
+    assert 'finite and numeric' in captured.err
 
 
 @pytest.mark.parametrize('change', [

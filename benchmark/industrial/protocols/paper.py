@@ -3,9 +3,10 @@
 import argparse
 from hashlib import sha256
 import json
-from math import isclose, isfinite
+from math import isclose
 from pathlib import Path
 import re
+from sys import float_info
 
 from .json_io import read_protocol_json
 from .paper_archive import read_historical_ucr
@@ -40,7 +41,7 @@ def _choice(value, choices, path):
 
 
 def _number(value, path):
-    if type(value) is not int and (type(value) is not float or not isfinite(value)):
+    if type(value) not in (int, float) or not -float_info.max <= value <= float_info.max:
         raise ProtocolError(f'{path} must be finite and numeric')
     return value
 
