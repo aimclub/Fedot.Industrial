@@ -6,6 +6,7 @@ import pytest
 
 from benchmark.industrial.protocols.paper import LOCK_VERSION, PLAN_VERSION, RECEIPT_VERSION, audit, identity, main
 from benchmark.industrial.protocols.paper_archive import read_historical_ucr
+from benchmark.industrial.protocols.paper_scores import recompute
 from benchmark.industrial.protocols.schema import ProtocolError
 
 
@@ -22,12 +23,25 @@ def protocol():
 @pytest.fixture
 def score(protocol):
     plan, fingerprint = protocol
-    lock = dict(decision_sha256='5' * 64, graph_sha256='6' * 64, score_source_sha256='7' * 64)
+    source, prediction = vectors()
+    lock = dict(decision_sha256='5' * 64, graph_sha256='6' * 64, score_source_sha256=identity(source))
     locks = dict(version=LOCK_VERSION, plan_sha256=fingerprint, decisions={'one': lock})
     row = dict(version=RECEIPT_VERSION, trial_id='one', plan_sha256=fingerprint,
                trial_sha256=identity(plan['trials'][0]), status='scored', **lock,
-               score_role='official_test', predictions_sha256='8' * 64, metrics={'accuracy': 0.75})
+               score_role='official_test', predictions_sha256=identity(prediction), metrics={'accuracy': 0.75})
     return row, locks
+
+
+def vectors():
+    return (dict(keys=[0, 1, 2, 3], classes=['a', 'b'], values=['a', 'b', 'b', 'b']),
+            dict(keys=[0, 1, 2, 3], classes=['a', 'b'], values=[[1, 0], [0, 1], [.6, .4], [.2, .8]]))
+
+
+def replay(plan, row, locks, evidence=None, pin=None):
+    if evidence is None:
+        evidence = {'one': dict(zip(('source', 'prediction'), vectors()))}
+    return audit(plan, identity(plan), [row], locks=locks, locks_sha256=identity(locks),
+                 evidence=evidence, results_sha256=pin or identity(dict(receipts=[row], evidence=evidence)))
 
 
 def test_missing_timeout_and_success_are_distinct(protocol, score):
@@ -37,7 +51,7 @@ def test_missing_timeout_and_success_are_distinct(protocol, score):
     timed_out = {k: row[k] for k in ('version', 'trial_id', 'plan_sha256', 'trial_sha256')}
     timed_out.update(status='timed_out', reason='candidate budget exhausted')
     assert audit(plan, fingerprint, [timed_out])['coverage']['timed_out'] == 1
-    result = audit(plan, fingerprint, [row], locks=locks, locks_sha256=identity(locks))
+    result = replay(plan, row, locks)
     assert result['trials'] == {'one': 'scored'}
     assert result['coverage']['scored'] == 1
 
@@ -126,7 +140,85 @@ def test_baseline_requires_explicit_null_graph(protocol, score):
     with pytest.raises(ProtocolError, match='must be explicit'):
         audit(plan, fingerprint, [row], locks=locks, locks_sha256=identity(locks))
     row['graph_sha256'] = None
-    assert audit(plan, fingerprint, [row], locks=locks, locks_sha256=identity(locks))['coverage']['scored'] == 1
+    assert replay(plan, row, locks)['coverage']['scored'] == 1
+
+
+def test_rejects_changed_metric_even_if_copied_export_was_repinned(protocol, score):
+    plan, _ = protocol
+    row, locks = score
+    row['metrics']['accuracy'] = .85
+    with pytest.raises(ProtocolError, match='recomputed'):
+        replay(plan, row, locks)
+
+
+def test_requires_original_scores_and_rejects_substituted_probabilities(protocol, score):
+    plan, fingerprint = protocol
+    row, locks = score
+    with pytest.raises(ProtocolError, match='evidence'):
+        audit(plan, fingerprint, [row], locks=locks, locks_sha256=identity(locks))
+    source, prediction = vectors()
+    evidence = {'one': dict(source=source, prediction=prediction)}
+    pin = identity(dict(receipts=[row], evidence=evidence))
+    prediction['values'][0] = [.99, .01]
+    with pytest.raises(ProtocolError, match='prediction digest'):
+        replay(plan, row, locks, evidence)
+    row['predictions_sha256'] = identity(prediction)
+    with pytest.raises(ProtocolError, match='trusted digest'):
+        replay(plan, row, locks, evidence, pin)
+
+
+def test_replay_recreates_identical_table_without_models(protocol, score, tmp_path, capsys):
+    plan, fingerprint = protocol
+    row, locks = score
+    evidence = {'one': dict(zip(('source', 'prediction'), vectors()))}
+    pin = identity(dict(receipts=[row], evidence=evidence))
+    for name, payload in dict(plan=plan, locks=locks, receipts=[row], evidence=evidence).items():
+        (tmp_path / name).write_text(json.dumps(payload), encoding='utf8')
+    args = ['check', str(tmp_path / 'plan'), '--plan-sha256', fingerprint, '--locks', str(tmp_path / 'locks'),
+            '--locks-sha256', identity(locks), '--receipts', str(tmp_path / 'receipts'),
+            '--evidence', str(tmp_path / 'evidence'), '--results-sha256', pin]
+    main(args)
+    text = capsys.readouterr().out
+    assert json.loads(text)['verified_metrics'] == {'one': {'accuracy': .75}}
+    main(args)
+    assert capsys.readouterr().out == text
+    row['metrics']['accuracy'] = .85
+    (tmp_path / 'receipts').write_text(json.dumps([row]), encoding='utf8')
+    with pytest.raises(SystemExit):
+        main(args)
+    assert not capsys.readouterr().out
+
+
+@pytest.mark.parametrize('change', [
+    {'keys': [1, 0, 2, 3]}, {'keys': [0, 1, 1, 3]}, {'keys': [0, False, 2, 3]},
+    {'classes': ['b', 'a']}, {'values': [[.3, .5]] * 4}, {'values': [[1.1, -.1]] * 4},
+    {'values': [[float('nan'), 0]] * 4}, {'values': [[1, 0]]},
+])
+def test_replay_rejects_misaligned_or_invalid_probabilities(change):
+    source, prediction = vectors()
+    with pytest.raises(ProtocolError):
+        recompute('tsc', source, {**prediction, **change})
+
+
+def test_reproduces_secondary_metrics_and_point_errors():
+    values = recompute('tsc', *vectors())
+    assert values['balanced_accuracy'] == pytest.approx(5 / 6)
+    assert values['log_loss'] == pytest.approx(0.2848585707970912)
+    source = dict(keys=[1, 2], values=[3, 4])
+    prediction = dict(keys=[1, 2], values=[0, 0])
+    assert recompute('tser', source, prediction) == {'rmse': pytest.approx(12.5 ** .5)}
+    assert recompute('tsf', source, prediction)['mae'] == 3.5
+
+
+def test_locks_bind_source_and_results_cover_exactly_the_successes(protocol, score):
+    plan, _ = protocol
+    row, locks = score
+    with pytest.raises(ProtocolError, match='exactly'):
+        replay(plan, row, locks, {})
+    source, prediction = vectors()
+    source['values'][0] = 'b'
+    with pytest.raises(ProtocolError, match='source digest'):
+        replay(plan, row, locks, {'one': dict(source=source, prediction=prediction)})
 
 
 def test_cli_checks_pinned_plan_and_refuses_changed_bytes(tmp_path, protocol, capsys):

@@ -3,12 +3,13 @@
 import argparse
 from hashlib import sha256
 import json
-from math import isfinite
+from math import isclose, isfinite
 from pathlib import Path
 import re
 
 from .json_io import read_protocol_json
 from .paper_archive import read_historical_ucr
+from .paper_scores import recompute
 from .schema import ProtocolError, array, fields, integer, mapping, string
 
 
@@ -132,8 +133,29 @@ def _score(row, lock, role, trial_id):
         _number(value, f'{trial_id}.metrics.{name}')
 
 
-def audit(plan, plan_sha256, receipts=(), *, locks=None, locks_sha256=None):
-    """Audit supplied records against trusted pins; this is not a scorer or an attestation."""
+def _replay(trials, receipts, evidence, results_sha256):
+    scored = {row['trial_id']: row for row in receipts if row['status'] == 'scored'}
+    if not scored and evidence is None and results_sha256 is None:
+        return {}
+    if mapping(evidence, 'evidence').keys() != scored.keys():
+        raise ProtocolError('Expected evidence for exactly the scored trials')
+    _pinned(dict(receipts=receipts, evidence=evidence), results_sha256,
+            'Scoring export does not match the trusted digest')
+    verified = {}
+    for trial_id, row in scored.items():
+        pair = fields(evidence[trial_id], ('source', 'prediction'), trial_id)
+        _pinned(pair['source'], row['score_source_sha256'], f'{trial_id}: changed source digest')
+        _pinned(pair['prediction'], row['predictions_sha256'], f'{trial_id}: changed prediction digest')
+        values = recompute(trials[trial_id]['task'], pair['source'], pair['prediction'])
+        for name, claimed in row['metrics'].items():
+            if name not in values or not isclose(claimed, values[name], rel_tol=1e-12, abs_tol=1e-12):
+                raise ProtocolError(f'{trial_id}: {name} differs from recomputed score or is unsupported')
+        verified[trial_id] = {name: values[name] for name in row['metrics']}
+    return verified
+
+
+def audit(plan, plan_sha256, receipts=(), *, locks=None, locks_sha256=None, evidence=None, results_sha256=None):
+    """Reject the entire table if any scored trial cannot be independently replayed."""
     trials = check_plan(plan)
     _pinned(plan, plan_sha256, 'Paper plan does not match the trusted digest')
     if (locks is None) != (locks_sha256 is None):
@@ -170,7 +192,8 @@ def audit(plan, plan_sha256, receipts=(), *, locks=None, locks_sha256=None):
     coverage = dict.fromkeys(('scored', 'incomplete', 'failed', 'timed_out', 'not_admitted', 'missing'), 0)
     for trial_id in trials:
         coverage[states.get(trial_id, 'missing')] += 1
-    return dict(plan_sha256=plan_sha256, expected=len(trials), coverage=coverage,
+    verified = _replay(trials, receipts, evidence, results_sha256)
+    return dict(plan_sha256=plan_sha256, expected=len(trials), coverage=coverage, verified_metrics=verified,
                 trials={trial_id: states.get(trial_id, 'missing') for trial_id in trials})
 
 
@@ -183,6 +206,8 @@ def main(argv=None):
     check.add_argument('--receipts', type=Path)
     check.add_argument('--locks', type=Path)
     check.add_argument('--locks-sha256')
+    check.add_argument('--evidence', type=Path)
+    check.add_argument('--results-sha256')
     archive = commands.add_parser('archive', help='audit a pinned historical UCR metrics CSV')
     archive.add_argument('csv', type=Path)
     archive.add_argument('--sha256', required=True)
@@ -192,7 +217,8 @@ def main(argv=None):
             result = audit(read_protocol_json(args.plan), args.plan_sha256,
                            read_protocol_json(args.receipts) if args.receipts else (),
                            locks=read_protocol_json(args.locks) if args.locks else None,
-                           locks_sha256=args.locks_sha256)
+                           locks_sha256=args.locks_sha256, results_sha256=args.results_sha256,
+                           evidence=read_protocol_json(args.evidence) if args.evidence else None)
         else:
             rows = read_historical_ucr(args.csv, args.sha256)
             result = dict(cohort='historical', source_sha256=args.sha256, rows=len(rows),
