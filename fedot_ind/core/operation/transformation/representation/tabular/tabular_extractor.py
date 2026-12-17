@@ -1,7 +1,8 @@
+from copy import deepcopy
 from typing import Optional
 
 import numpy as np
-from fedot_ind.integration.fedot.compatibility import InputData
+from fedot_ind.integration.fedot.compatibility import InputData, as_numpy, ensure_fedot_tensor_data
 from fedot.core.operations.operation_parameters import OperationParameters
 from fedot.core.pipelines.pipeline_builder import PipelineBuilder
 from pymonad.either import Either
@@ -37,6 +38,8 @@ class TabularExtractor(BaseExtractor):
         self.pca = PCA(self.explained_dispersion)
         self.raw_feature_width_ = None
         self.feature_alignment_ = {}
+        self._default_pipelines = None
+        self._fedot_train_data = None
 
     def _align_feature_width(self, features):
         if self.raw_feature_width_ is None:
@@ -95,21 +98,30 @@ class TabularExtractor(BaseExtractor):
             self.feature_list.append(ts_representation)
 
     def _create_from_default_fg(self, input_data):
-        feature_domain_models = [model for model in KERNEL_BASELINE_FEATURE_GENERATORS]
+        fitting = self._default_pipelines is None
+        data = ensure_fedot_tensor_data(input_data, fit_stage=fitting, reference_data=self._fedot_train_data)
+        if fitting:
+            pipelines = []
+            for name, template in KERNEL_BASELINE_FEATURE_GENERATORS.items():
+                if 'all' not in self.feature_domain and self.feature_domain not in name:
+                    continue
+                builder = deepcopy(template)
+                # Different branches can have equal shapes but different feature values.
+                builder.heads[0].parameters.update(use_sliding_window=self.use_sliding_window, use_cache=False)
+                pipelines.append(builder.build())
+        else:
+            pipelines = self._default_pipelines
 
-        if not self.feature_domain.__contains__('all'):
-            feature_domain_models = [model for model in feature_domain_models
-                                     if model.__contains__(self.feature_domain)]
-
-        for model_name in feature_domain_models:
-            model = KERNEL_BASELINE_FEATURE_GENERATORS[model_name]
-            model.heads[0].parameters['use_sliding_window'] = self.use_sliding_window
-            model = model.build()
-            self.feature_list.append(model.fit(input_data).predict)
+        for model in pipelines:
+            output = model.fit(data) if fitting else model.predict(data)
+            # FEDOT extension transforms publish features, not model predictions.
+            self.feature_list.append(as_numpy(output.features if output.predict is None else output.predict))
+        if fitting:
+            self._default_pipelines = pipelines
+            self._fedot_train_data = data
 
     def create_feature_matrix(self, feature_list: list):
-        return np.concatenate([x.reshape(x.shape[0], x.shape[1] * x.shape[2])
-                               for x in feature_list], axis=1).squeeze()
+        return np.concatenate([x.reshape(x.shape[0], -1) for x in feature_list], axis=1)
 
     def _transform(self, input_data: InputData) -> np.array:
         """

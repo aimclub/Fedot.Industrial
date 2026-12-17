@@ -15,6 +15,8 @@ An MKL prediction made after an operation failed is not a success, even
 when the preset silently returns a replacement. Register Industrial for
 the whole fit/predict call. Allow only the preset's own budget policy to
 substitute a generator and record that decision, including its reasons.
+The nested default tabular generators must use the FEDOT TensorData
+bridge, fit on the fit partition once and only predict on the score rows.
 
 * Python 3.10, FEDOT d1875e7a, scikit-learn 1.3.2, Dask/distributed
   2024.4.2, aeon 1.0.0. Seed 42. Four pinned UCR TRAIN TSVs:
