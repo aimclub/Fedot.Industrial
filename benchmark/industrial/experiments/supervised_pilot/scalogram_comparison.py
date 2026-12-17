@@ -16,9 +16,11 @@ from benchmark.industrial.experiments.supervised_pilot.protocol import TSC_VERSI
 from benchmark.industrial.experiments.supervised_pilot.recurrence import METRICS, RecurrenceTransform
 from benchmark.industrial.experiments.supervised_pilot.runtime import ValidationFold
 from benchmark.industrial.experiments.supervised_pilot.scalogram import (
-    ScalogramClassifier, ScalogramSpec, cwt_inputs, default_cwt, integer_keys,
+    ScalogramClassifier, ScalogramSpec, cwt_inputs, default_cwt,
 )
+from benchmark.industrial.experiments.supervised_pilot.split_keys import disjoint_keys, object_keys
 from benchmark.industrial.experiments.supervised_pilot.training import LabelCodec, NeuralClassifier, training_policy
+from benchmark.industrial.protocols.schema import ProtocolError
 
 
 WAVELETS = ('morl', 'mexh', 'cmor1.5-1.0')
@@ -111,14 +113,16 @@ def _evaluate(fold, classes, spec, device, seed, learning_rate, batch_size):
 
 
 def _joint_roles(fold, codec):
-    fit, score = integer_keys(fold.fit.rows), integer_keys(fold.score.rows)
-    validation = set(integer_keys(fold.epoch_validation))
-    if (fold.fit.dataset != fold.score.dataset or not fit or not score or len(set(fit)) != len(fit)
-            or len(set(score)) != len(score) or set(fit).intersection(score)
-            or not validation or len(validation) != len(fold.epoch_validation) or not validation < set(fit)):
-        raise ValueError('Expected disjoint TRAIN fit and score rows, with epoch validation inside fit')
+    error = 'Expected disjoint TRAIN fit and score rows, with epoch validation inside fit'
+    try:
+        fit, _ = disjoint_keys(fold.fit.rows, fold.score.rows)
+        validation = object_keys(fold.epoch_validation)
+    except ProtocolError as exc:
+        raise ValueError(f'{error}: {exc}') from exc
+    if fold.fit.dataset != fold.score.dataset or not set(validation) < set(fit):
+        raise ValueError(error)
     targets = codec.encode(fold.fit.target)
-    selection = np.isin(fit, fold.epoch_validation)
+    selection = np.isin(fit, validation)
     classes = set(range(len(codec.classes)))
     if len(targets) != len(fit) or set(targets[selection]) != classes or set(targets[~selection]) != classes:
         raise ValueError('Both epoch selection roles must contain all frozen classes')

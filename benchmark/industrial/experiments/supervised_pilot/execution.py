@@ -9,10 +9,12 @@ from time import time
 
 from ..cyclic_mutations.history import atomic_text
 from ...protocols.json_io import parse_protocol_json
+from ...protocols.schema import ProtocolError
 from .data import canonical_bytes, digest, read_development
 from benchmark.industrial.experiments.supervised_pilot.protocol import search_space_version
 from .runtime import Job, ValidationFold, evaluate
 from .space import initial, proposals, rank
+from .split_keys import disjoint_keys, object_keys
 from benchmark.industrial.experiments.supervised_pilot.training import (
     TrainingHyperparameters, learning_rate_batch_grid, training_policy,
 )
@@ -54,10 +56,19 @@ def _batch(session, jobs, budget, seed, deadline, evaluator, attempts, *, accele
                              session=session, on_attempt=attempts.append, on_success=on_success)
 
 
+def _restore_fold(panel, fold):
+    fit, score = disjoint_keys(fold['fit'], fold['score'])
+    epoch_validation = object_keys(fold['epoch_validation'], allow_empty=True)
+    epoch_fit = object_keys(fold.get('epoch_fit', ()), allow_empty=True)
+    if epoch_fit and epoch_validation:
+        disjoint_keys(epoch_fit, epoch_validation)
+    if not set((*epoch_fit, *epoch_validation)).issubset(fit):
+        raise ProtocolError('Epoch selection object keys must belong to the fit role')
+    return ValidationFold(panel.take(fit), panel.take(score), epoch_validation, epoch_fit)
+
+
 def _folds(panel, receipt):
-    return tuple(ValidationFold(panel.take(fold['fit']), panel.take(fold['score']), tuple(fold['epoch_validation']),
-                                tuple(fold.get('epoch_fit', ())))
-                 for fold in receipt['inner'])
+    return tuple(_restore_fold(panel, fold) for fold in receipt['inner'])
 
 
 def _result_rows(graphs, results):
