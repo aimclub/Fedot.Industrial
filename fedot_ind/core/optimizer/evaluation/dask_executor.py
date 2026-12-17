@@ -35,6 +35,7 @@ class DaskAttempt:
     number: int
     worker: str
     status: ExecutionStatus
+    error: ExecutionError | None = None
 
 
 @dataclass(frozen=True)
@@ -481,7 +482,7 @@ def _run_loop(session, plan, payloads, evaluate, token, deadline, config, on_att
         if isinstance(work.payload, LocalStageInput):
             interruptions.after_worker_stops(worker, partial(_discard_stage_input, work.payload, directory))
         if on_attempt is not None and worker is not None:
-            on_attempt(DaskAttempt(uid, work.attempt + 1, worker, reason[0]))
+            on_attempt(DaskAttempt(uid, work.attempt + 1, worker, reason[0], results[uid].error))
 
     def finalization_stop(started):
         reason = _stop_reason(token, deadline)
@@ -493,7 +494,7 @@ def _run_loop(session, plan, payloads, evaluate, token, deadline, config, on_att
         work = flight.work
         uid = work.task.candidate_id
         if on_attempt is not None:
-            on_attempt(DaskAttempt(uid, work.attempt + 1, flight.worker, result.status))
+            on_attempt(DaskAttempt(uid, work.attempt + 1, flight.worker, result.status, result.error))
         if retry:
             pending.appendleft(work.retry(monotonic()))
             return
@@ -553,7 +554,8 @@ def _run_loop(session, plan, payloads, evaluate, token, deadline, config, on_att
                     results[uid] = _failed(flight.task, reason[0], flight.started, *reason[1:])
                     record_stage(flight, reason[0])
                     if on_attempt is not None:
-                        on_attempt(DaskAttempt(uid, flight.work.attempt + 1, flight.worker, reason[0]))
+                        on_attempt(DaskAttempt(uid, flight.work.attempt + 1,
+                                   flight.worker, reason[0], results[uid].error))
                 for uid, item in tuple(finalizing.items()):
                     flight = item.flight
                     record_finalization(uid, _failed(flight.task, reason[0], flight.started, *reason[1:]))
@@ -678,7 +680,8 @@ def _run_loop(session, plan, payloads, evaluate, token, deadline, config, on_att
                         task, ExecutionStatus.FAILED, started, type(error).__name__, str(error))
                     _discard_stage_input(work.payload, directory)
                     if on_attempt is not None:
-                        on_attempt(DaskAttempt(task.candidate_id, work.attempt + 1, worker, ExecutionStatus.FAILED))
+                        on_attempt(DaskAttempt(task.candidate_id, work.attempt + 1, worker,
+                                               ExecutionStatus.FAILED, results[task.candidate_id].error))
                     workers.append(worker)
                     ordinal += 1
                     continue
