@@ -1,0 +1,102 @@
+"""Regression tests for the six native FUTURE representations."""
+
+from io import BytesIO
+
+import pytest
+import torch
+
+from fedot_ind.core.models.future._hydra import _events, responses
+from fedot_ind.core.models.future.intervals import prepare_intervals
+from fedot_ind.core.models.future.local_tokens import LocalTokenizer, _rotated_svd, local_lags
+
+
+def test_unit_dilation_moves_only_the_finest_response():
+    # An impulse at 33 is seen from 31 (step 2) or 32 (step 1), across a boundary.
+    signal = torch.zeros(1, 512)
+    signal[0, 33] = 1
+    filters = torch.zeros(5, 2, 128, 1, 9)
+    filters[:, 0, 0, 0, 5] = 1
+    args = signal, torch.ones_like(signal, dtype=torch.bool), torch.arange(512) // 32, filters
+    base = responses(*args, "rotate")
+    unit = responses(*args, "unit")
+    assert base[0, :2, 0].tolist() == [1, 0]
+    assert unit[0, :2, 0].tolist() == [0, 1]
+    assert base[:, :, 512:].equal(unit[:, :, 512:])
+
+
+def test_events_require_all_taps_and_restart_at_interval_boundaries():
+    support = torch.ones(1, 32, dtype=torch.bool)
+    support[0, 5] = False
+    # One missing sample invalidates centers 1 through 9. The longest run is 10..15.
+    frequency, strength, duration = _events(torch.ones(1, 1, 1, 32), support, torch.arange(32) // 16, 1)
+    assert frequency[0, :2, 0].tolist() == [1, 1]
+    assert strength[0, :2, 0].tolist() == [1, 1]
+    assert duration[0, :2, 0].tolist() == [6 / 16, 1]
+
+
+def test_lags_use_first_pass_and_preserve_visibility_through_pooling():
+    x = torch.arange(33, dtype=torch.float32)[None]
+    # The midpoint at index 16 starts interval 8, which contains 16, 17 and 18.
+    inputs = prepare_intervals(x, x != 17)
+    lags, visible = local_lags(inputs, max_lags=2)
+    assert lags[0, 8].equal(inputs.normalized[0, [16, 18]])
+    assert visible[0, 8].all()
+    tokens = LocalTokenizer("lags")(inputs)
+    assert tokens.shape == (1, 16, 136)
+    assert tokens[0, 8, 128:131].equal(inputs.normalized[0, 16:19])
+    assert tokens[0, 8, 131:].tolist() == [1, 0, 1, 0, 0]
+    assert tokens[0, 0, 131:].tolist() == [1, 1, 0, 0, 0]
+
+
+def test_rank_deficient_svd_does_not_fall_back_to_random():
+    features = torch.eye(128)
+    features[-1] = 0
+    with pytest.raises(ValueError, match="found 127"):
+        _rotated_svd(features)
+
+
+def test_svd_retains_subspace_and_rotates_coordinates():
+    features = torch.diag(torch.arange(128, 0, -1, dtype=torch.float32))
+    projection = _rotated_svd(features)
+    torch.testing.assert_close(projection.T @ projection, torch.eye(128), atol=1e-5, rtol=0)
+    assert projection.abs().max() < 0.5
+    assert projection.equal(_rotated_svd(features))
+
+
+def test_unfitted_or_incompatible_bank_is_rejected():
+    x = torch.ones(1, 32)
+    with pytest.raises(RuntimeError, match="Fit"):
+        LocalTokenizer()(prepare_intervals(x, x.bool()))
+    with pytest.raises(ValueError, match="unit"):
+        LocalTokenizer("rotate").load_state_dict(LocalTokenizer("unit").state_dict())
+    with pytest.raises(ValueError, match="Unknown"):
+        LocalTokenizer("unknown")
+
+
+@pytest.mark.parametrize("kind", ["hydra", "hydra_lags", "rotate", "unit", "filter_events"])
+def test_frozen_tokens_ignore_hidden_values_and_survive_reload(kind):
+    pytest.importorskip("aeon")
+    x = torch.randn(14, 384, generator=torch.Generator().manual_seed(17))
+    fit = prepare_intervals(x[:12], torch.ones_like(x[:12], dtype=torch.bool))
+    visible = torch.ones_like(x[12:], dtype=torch.bool)
+    visible[:, 30:90] = False
+    query = prepare_intervals(x[12:], visible)
+    rng, threads = torch.get_rng_state(), torch.get_num_threads()
+    model = LocalTokenizer(kind).fit(fit, seed=42)
+    assert torch.get_rng_state().equal(rng)
+    assert torch.get_num_threads() == threads
+    tokens = model(query)
+    width = 256 if kind == "filter_events" else 128
+    assert tokens.shape == (2, 16, width + 48)
+    assert tokens[:, :, width + 24:].bool().equal(visible.reshape(2, 16, 24))
+    expected = query.normalized if kind == "hydra_lags" else torch.zeros_like(query.normalized)
+    assert tokens[:, :, width:width + 24].reshape_as(expected).equal(expected)
+    assert torch.isfinite(tokens).all()
+
+    checkpoint = BytesIO()
+    torch.save(model.state_dict(), checkpoint)
+    checkpoint.seek(0)
+    restored = LocalTokenizer(kind)
+    restored.load_state_dict(torch.load(checkpoint, weights_only=True))
+    changed = prepare_intervals(x[12:].masked_fill(~visible, float("nan")), visible)
+    assert restored(changed).equal(tokens)
