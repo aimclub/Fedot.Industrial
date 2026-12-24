@@ -38,9 +38,10 @@ def _normalize(values: torch.Tensor, visible: torch.Tensor):
     if small.any():
         deviations = centered[small]
         peak = deviations.abs().amax(-1, keepdim=True).clamp_min(tiny)
-        norm = torch.linalg.vector_norm(deviations / peak, dim=-1, keepdim=True)
-        recovered = norm / count[small].to(values.dtype).sqrt() * peak
-        scale = scale.masked_scatter(small[:, None], recovered)
+        # Divide before sqrt so symmetric deviations recover their exact scale.
+        mean_square = (deviations / peak).square().sum(-1, keepdim=True) / count[small]
+        rms = mean_square.clamp_min(tiny).sqrt().masked_fill(mean_square == 0, 0)
+        scale = scale.masked_scatter(small[:, None], rms * peak)
     normalized = centered / torch.where(scale > _SCALE_EPS, scale, 1.0)
 
     # Squaring finite float32 observations can overflow. Retry only affected rows.
