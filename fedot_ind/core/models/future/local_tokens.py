@@ -57,9 +57,9 @@ def local_lags(inputs: IntervalInputs, max_lags: int | None = None) -> tuple[tor
     if max_lags is not None and lags.shape[-1] > max_lags:
         if max_lags < 1:
             raise ValueError("max_lags must be positive")
-        coverage = F.adaptive_avg_pool1d(available.float(), max_lags)
-        lags = F.adaptive_avg_pool1d(lags, max_lags) / coverage.clamp_min(1e-6)
+        coverage = F.adaptive_avg_pool1d(available.to(lags.dtype), max_lags)
         available = coverage > 0
+        lags = F.adaptive_avg_pool1d(lags, max_lags) / coverage.masked_fill(~available, 1)
     return lags, available
 
 

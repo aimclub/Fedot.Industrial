@@ -48,6 +48,22 @@ def test_lags_use_first_pass_and_preserve_visibility_through_pooling():
     assert tokens[0, 0, 131:].tolist() == [1, 1, 0, 0, 0]
 
 
+@pytest.mark.parametrize("dtype, delta", [(torch.float32, 1e-23), (torch.float64, 1e-200)])
+def test_lag_pooling_preserves_precision_and_masked_gradients(dtype, delta):
+    values = torch.tensor([[-delta, delta] * 24, [0.] * 48], dtype=dtype, requires_grad=True)
+    visible = torch.zeros_like(values, dtype=torch.bool)
+    visible[0, ::3] = True
+    tokens = LocalTokenizer("lags")(prepare_intervals(values, visible), max_lags=1)
+    # Each nonempty interval contains one visible observation out of three.
+    torch.testing.assert_close(tokens[0, :, 128], values[0, ::3], atol=0, rtol=4 * torch.finfo(dtype).eps)
+    assert tokens[0, :, 129].bool().all()
+    assert tokens[1, :, 128:].count_nonzero() == 0
+    tokens[0, 0, 128].backward()
+    assert torch.isfinite(values.grad).all()
+    assert values.grad[~visible].count_nonzero() == 0
+    assert values.grad[0, 0] > 0
+
+
 def test_rank_deficient_svd_does_not_fall_back_to_random():
     features = torch.eye(128)
     features[-1] = 0
