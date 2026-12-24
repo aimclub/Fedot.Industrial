@@ -110,6 +110,12 @@ def test_aeon_bank_preserves_rng_and_thread_count(monkeypatch):
     assert filters.shape == (5, 2, 128, 1, 9)
     assert torch.get_rng_state().equal(rng)
     assert torch.get_num_threads() == threads
+    # First CPU kernel from the v2 reference (aeon 1.0.0, seed 42).
+    expected = torch.tensor([
+        0.18731159, 0.14633983, 0.09167422, -0.18849470, 0.07095691,
+        -0.10732332, 0.00371742, -0.14181714, -0.06236483,
+    ])
+    torch.testing.assert_close(filters[0, 0, 0, 0], expected, rtol=1e-5, atol=1e-6)
 
 
 @pytest.mark.parametrize("kind", ["hydra", "hydra_lags", "rotate", "unit", "filter_events"])
