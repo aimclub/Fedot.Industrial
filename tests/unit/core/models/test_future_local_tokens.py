@@ -5,7 +5,7 @@ from io import BytesIO
 import pytest
 import torch
 
-from fedot_ind.core.models.future._hydra import _events, responses
+from fedot_ind.core.models.future._hydra import _events, make_filters, responses
 from fedot_ind.core.models.future.intervals import prepare_intervals
 from fedot_ind.core.models.future.local_tokens import LocalTokenizer, _rotated_svd, local_lags
 
@@ -96,18 +96,28 @@ def test_rejected_checkpoint_leaves_nested_bank_unchanged():
     assert (model[0].filters == 1).all()
 
 
-@pytest.mark.parametrize("kind", ["hydra", "hydra_lags", "rotate", "unit", "filter_events"])
-def test_frozen_tokens_ignore_hidden_values_and_survive_reload(kind):
+def test_aeon_bank_preserves_rng_and_thread_count():
     pytest.importorskip("aeon")
+    rng, threads = torch.get_rng_state(), torch.get_num_threads()
+    filters = make_filters(42)
+    assert filters.shape == (5, 2, 128, 1, 9)
+    assert torch.get_rng_state().equal(rng)
+    assert torch.get_num_threads() == threads
+
+
+@pytest.mark.parametrize("kind", ["hydra", "hydra_lags", "rotate", "unit", "filter_events"])
+def test_frozen_tokens_ignore_hidden_values_and_survive_reload(kind, monkeypatch):
+    # Exercise fitting and serialization in CI without requiring the optional aeon extra.
+    def fixed_filters(seed):
+        return torch.randn(5, 2, 128, 1, 9, generator=torch.Generator().manual_seed(seed))
+
+    monkeypatch.setattr("fedot_ind.core.models.future.local_tokens.make_filters", fixed_filters)
     x = torch.randn(14, 384, generator=torch.Generator().manual_seed(17))
     fit = prepare_intervals(x[:12], torch.ones_like(x[:12], dtype=torch.bool))
     visible = torch.ones_like(x[12:], dtype=torch.bool)
     visible[:, 30:90] = False
     query = prepare_intervals(x[12:], visible)
-    rng, threads = torch.get_rng_state(), torch.get_num_threads()
     model = LocalTokenizer(kind).fit(fit, seed=42)
-    assert torch.get_rng_state().equal(rng)
-    assert torch.get_num_threads() == threads
     tokens = model(query)
     width = 256 if kind == "filter_events" else 128
     assert tokens.shape == (2, 16, width + 48)
