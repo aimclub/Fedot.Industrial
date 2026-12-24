@@ -15,6 +15,14 @@ class FusionMethod(str, Enum):
     context_only_residual_bottleneck = "context_only_residual_bottleneck"
 
 
+class IntervalFusionMethod(str, Enum):
+    """Fusion choices for the aligned FUTURE token streams."""
+
+    film = "film"
+    residual = "residual"
+    bottleneck = "bottleneck"
+
+
 class FusionInputsParam(str, Enum):
     """Constructor argument that receives the resolved fusion input count.
 
