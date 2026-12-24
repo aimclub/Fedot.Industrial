@@ -96,8 +96,15 @@ def test_rejected_checkpoint_leaves_nested_bank_unchanged():
     assert (model[0].filters == 1).all()
 
 
-def test_aeon_bank_preserves_rng_and_thread_count():
+def test_aeon_bank_preserves_rng_and_thread_count(monkeypatch):
     pytest.importorskip("aeon")
+
+    def reject_reseed(*args):
+        pytest.fail("CPU filter fitting must not reseed accelerators")
+
+    monkeypatch.setattr(torch.cuda, "manual_seed_all", reject_reseed)
+    monkeypatch.setattr(torch.mps, "manual_seed", reject_reseed)
+    monkeypatch.setattr(torch.xpu, "manual_seed_all", reject_reseed)
     rng, threads = torch.get_rng_state(), torch.get_num_threads()
     filters = make_filters(42)
     assert filters.shape == (5, 2, 128, 1, 9)

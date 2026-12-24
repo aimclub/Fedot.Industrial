@@ -22,7 +22,9 @@ def make_filters(seed: int) -> torch.Tensor:
         with torch.random.fork_rng(devices=[]):
             from aeon.transformations.collection.convolution_based import HydraTransformer
 
-            transformer = HydraTransformer(n_kernels=KERNELS, n_groups=2 * GROUPS, n_jobs=1, random_state=int(seed))
+            # An integer random_state makes aeon reseed accelerators as well.
+            transformer = HydraTransformer(n_kernels=KERNELS, n_groups=2 * GROUPS, n_jobs=1, random_state=None)
+            torch.default_generator.manual_seed(int(seed))
             transformer.fit(np.zeros((1, 1, GRID_LENGTH), dtype=np.float32))
     finally:
         torch.set_num_threads(threads)
