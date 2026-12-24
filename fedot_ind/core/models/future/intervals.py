@@ -31,6 +31,14 @@ def _normalize(values: torch.Tensor, visible: torch.Tensor):
     center = observed.sum(-1, keepdim=True) / count
     centered = (observed - center).masked_fill(~visible, 0)
     scale = (centered.square().sum(-1, keepdim=True) / count).sqrt()
+    # When the variance is subnormal or zero, rescale before squaring.
+    tiny = torch.finfo(values.dtype).tiny
+    small = (scale < tiny ** 0.5).squeeze(-1)
+    if small.any():
+        deviations = centered[small]
+        peak = deviations.abs().amax(-1, keepdim=True).clamp_min(tiny)
+        variance = (deviations / peak).square().sum(-1, keepdim=True) / count[small]
+        scale[small] = variance.sqrt() * peak
     normalized = centered / torch.where(scale > _SCALE_EPS, scale, 1.0)
 
     # Squaring finite float32 observations can overflow. Retry only affected rows.

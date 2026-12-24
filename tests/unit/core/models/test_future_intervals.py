@@ -60,6 +60,16 @@ def test_flat_missing_and_small_scales_remain_distinct_from_divisor():
     assert result.indices.flatten().tolist() == [-1] * 4 + [0] + [-1] * 7 + [1] + [-1] * 3
 
 
+@pytest.mark.parametrize("dtype, delta", [(torch.float32, 1e-23), (torch.float64, 1e-200)])
+def test_tiny_deviations_keep_nonzero_scale_and_unit_divisor(dtype, delta):
+    values = torch.tensor([[-delta, delta, 7.], [0., 0., 0.]], dtype=dtype)
+    visible = torch.tensor([[True, True, False], [True, True, True]])
+    result = prepare_intervals(values, visible)
+    assert result.scale.flatten().equal(torch.tensor([delta, 0.], dtype=dtype))
+    assert (result.divisor == 1).all()
+    assert result.normalized.equal(values.masked_fill(~visible, 0))
+
+
 def test_float32_overflow_is_recovered_per_row():
     values = torch.tensor([[1e30, -1e30], [1., 3.]], dtype=torch.float32)
     result = prepare_intervals(values, torch.ones_like(values, dtype=torch.bool))
