@@ -79,14 +79,21 @@ def test_svd_retains_subspace_and_rotates_coordinates():
     assert projection.equal(_rotated_svd(features))
 
 
-def test_unfitted_or_incompatible_bank_is_rejected():
+def test_unfitted_or_unknown_bank_is_rejected():
     x = torch.ones(1, 32)
     with pytest.raises(RuntimeError, match="Fit"):
         LocalTokenizer()(prepare_intervals(x, x.bool()))
-    with pytest.raises(ValueError, match="unit"):
-        LocalTokenizer("rotate").load_state_dict(LocalTokenizer("unit").state_dict())
     with pytest.raises(ValueError, match="Unknown"):
         LocalTokenizer("unknown")
+
+
+def test_rejected_checkpoint_leaves_nested_bank_unchanged():
+    model = torch.nn.Sequential(LocalTokenizer("rotate"))
+    model[0].filters.fill_(1)
+    incompatible = torch.nn.Sequential(LocalTokenizer("unit"))
+    with pytest.raises(ValueError, match="unit"):
+        model.load_state_dict(incompatible.state_dict())
+    assert (model[0].filters == 1).all()
 
 
 @pytest.mark.parametrize("kind", ["hydra", "hydra_lags", "rotate", "unit", "filter_events"])

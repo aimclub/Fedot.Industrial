@@ -72,6 +72,7 @@ class LocalTokenizer(nn.Module):
             raise ValueError(f"Unknown local representation: {kind}")
         self.kind = kind
         self.is_fitted = kind == "lags"
+        self.register_load_state_dict_pre_hook(self._check_kind)
         events = kind == "filter_events"
         width = 2 * _WIDTH if events else _WIDTH
         self.register_buffer("positions", _positions(width))
@@ -85,11 +86,15 @@ class LocalTokenizer(nn.Module):
     def get_extra_state(self):
         return self.kind, self.is_fitted
 
+    @staticmethod
+    def _check_kind(module, state_dict, prefix, *_):
+        # set_extra_state runs after PyTorch has already overwritten the filters.
+        kind, _ = state_dict.get(prefix + "_extra_state", (None, None))
+        if kind != module.kind:
+            raise ValueError(f"Expected {module.kind} tokenizer, got {kind}")
+
     def set_extra_state(self, state):
-        kind, fitted = state
-        if kind != self.kind:
-            raise ValueError(f"Expected {self.kind} tokenizer, got {kind}")
-        self.is_fitted = fitted
+        self.is_fitted = state[1]
 
     def _batches(self, inputs, filters, rows):
         if inputs.signal.dtype != torch.float32 or inputs.signal.device.type != "cpu":
