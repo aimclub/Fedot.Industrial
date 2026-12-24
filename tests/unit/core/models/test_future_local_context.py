@@ -58,14 +58,35 @@ def test_two_visible_points_define_quartiles_directed_transitions_and_angles(gap
         assert field[0, 2:].count_nonzero() == 0
 
 
-@pytest.mark.parametrize("states, expected", [(4, [1, 1, 1]), (6, [1, 1, 0]), (8, [0, 1, 1])])
+@pytest.mark.parametrize("states, expected", [
+    (2, [1, 1, 1, 1]), (4, [1, 1, 1, 1]), (6, [1, 1, 0, 1]), (8, [0, 1, 1, 1]),
+    (9, [0, 1, 1, 1]), (48, [0, 1, 0, 1]), (64, [0, 1, 0, 0]),
+])
 def test_mtf_resolution_changes_state_membership(states, expected):
     # Window 1 has one transition, -1 to -0.7, and one observation per occupied bin.
     x = torch.full((1, 256), torch.nan)
-    x[0, [5, 6, 12, 18, 24, 30]] = torch.tensor([-1., -0.7, -0.6, 0.6, 0.7, 1.])
+    # -0.675 shares a state with -0.7 at 48 levels but not at 64.
+    x[0, [5, 6, 12, 18, 24, 30, 36, 42]] = torch.tensor([-1., -0.7, -0.6, -0.675, 0.675, 0.6, 0.7, 1.])
     inputs = prepare_intervals(x, x.isfinite())
     bundle = prepare_local_bundle(inputs, LocalTokenizer("lags"), mtf_states=states)
-    assert bundle.modalities[Modality.mtf][0, 1, :3].tolist() == expected
+    field = bundle.modalities[Modality.mtf]
+    assert field.shape == (1, 16, 65)
+    assert field[0, 1, :4].tolist() == expected
+
+
+@pytest.mark.parametrize("bins", [1, 2, 3, 4, 6, 8, 12, 16, 24, 48])
+def test_gaf_pools_the_full_angular_field_for_each_window_divisor(bins):
+    x = torch.arange(256, dtype=torch.float64)[None]
+    inputs = prepare_intervals(x, torch.ones_like(x, dtype=torch.bool))
+    bundle = prepare_local_bundle(inputs, LocalTokenizer("lags"), gaf_bins=bins)
+    field = bundle.modalities[Modality.gaf]
+    assert field.shape == (1, 16, bins ** 2 + 1)
+    # The first complete window is a linear ramp with cosine values from -1 to 1.
+    angles = torch.linspace(-1, 1, 48, dtype=x.dtype).acos()
+    full = (angles[:, None] + angles[None, :]).cos()
+    expected = full.reshape(bins, 48 // bins, bins, 48 // bins).mean((1, 3))
+    torch.testing.assert_close(field[0, 1, :-1], expected.flatten())
+    assert field[0, 1, -1] == 1
 
 
 def test_hidden_samples_cannot_change_any_stream():
@@ -97,7 +118,10 @@ def test_constant_and_extreme_angles_have_finite_gradients(dtype):
     assert x.grad.isfinite().all()
 
 
-@pytest.mark.parametrize("key, value", [("mtf_states", 0), ("mtf_states", 4.0), ("gaf_bins", 5), ("gaf_bins", 8.0)])
+@pytest.mark.parametrize("key, value", [
+    ("mtf_states", 0), ("mtf_states", 1), ("mtf_states", 4.0), ("mtf_states", True),
+    ("gaf_bins", -4), ("gaf_bins", 0), ("gaf_bins", 5), ("gaf_bins", 8.0), ("gaf_bins", True),
+])
 def test_invalid_map_parameters_fail_before_tokenization(key, value):
     x = torch.ones(1, 16)
     inputs = prepare_intervals(x, x.bool())

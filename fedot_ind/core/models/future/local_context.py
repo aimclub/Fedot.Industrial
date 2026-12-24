@@ -11,6 +11,7 @@ from .intervals import GRID_LENGTH, INTERVAL_COUNT, IntervalInputs
 from .local_tokens import LocalTokenizer
 
 _PATCH = GRID_LENGTH // INTERVAL_COUNT
+_WINDOW = 3 * _PATCH
 _MTF_BINS = 8
 
 
@@ -41,7 +42,7 @@ def _stats(grid, valid):
 
 
 def _windows(x):
-    return F.pad(x, (_PATCH, _PATCH)).unfold(-1, 3 * _PATCH, _PATCH)
+    return F.pad(x, (_PATCH, _PATCH)).unfold(-1, _WINDOW, _PATCH)
 
 
 def _mtf(values, observed, states):
@@ -70,10 +71,10 @@ def prepare_local_bundle(
     gaf_bins: int | None = None,
 ) -> MultimodalDataBundle:
     """Build tokens and context from the same visible view. None disables the respective map."""
-    if mtf_states is not None and (not isinstance(mtf_states, int) or mtf_states not in (4, 6, 8)):
-        raise ValueError("mtf_states must be 4, 6 or 8")
-    if gaf_bins is not None and (not isinstance(gaf_bins, int) or gaf_bins not in (4, 8)):
-        raise ValueError("gaf_bins must be 4 or 8")
+    if mtf_states is not None and (type(mtf_states) is not int or mtf_states < 2):
+        raise ValueError("mtf_states must be an integer >= 2")
+    if gaf_bins is not None and (type(gaf_bins) is not int or gaf_bins < 1 or _WINDOW % gaf_bins):
+        raise ValueError(f"gaf_bins must be a positive integer divisor of {_WINDOW}")
 
     grid, valid = inputs.grid, inputs.valid
     streams = {Modality.raw: tokenizer(inputs, max_lags=max_lags), Modality.stats: _stats(grid, valid)}
