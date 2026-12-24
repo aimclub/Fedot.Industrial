@@ -3,6 +3,7 @@
 import pytest
 import torch
 
+from fedot_ind.core.models.future.enums import IntervalFusionMethod
 from fedot_ind.core.models.future.interval_fusion import IntervalContextFusion
 from fedot_ind.core.models.future.intervals import prepare_intervals
 from fedot_ind.core.models.future.local_context import prepare_local_bundle
@@ -23,7 +24,7 @@ def _bundle(**options):
     return prepare_local_bundle(prepare_intervals(x, x > -1), LocalTokenizer("lags"), **options)
 
 
-@pytest.mark.parametrize("family", ["film", "residual", "bottleneck"])
+@pytest.mark.parametrize("family", list(IntervalFusionMethod))
 def test_fusion_trains_all_streams_and_reloads_for_another_batch(family):
     data = _bundle(mtf_states=5, gaf_bins=3)
     for stream in data.modalities.values():
@@ -39,7 +40,8 @@ def test_fusion_trains_all_streams_and_reloads_for_another_batch(family):
     torch.optim.AdamW(model.parameters()).step()
 
     query = data.with_modalities({key: x[:1].detach() for key, x in data.modalities.items()})
-    restored = IntervalContextFusion(query, family)
+    restored = IntervalContextFusion(query, family.value)
+    assert restored.family is family
     restored.load_state_dict(model.state_dict())
     torch.testing.assert_close(restored.eval()(query), model.eval()(query))
 
@@ -100,8 +102,10 @@ def test_rejects_invalid_geometry_and_unknown_family():
     raw = data.modalities[M.raw]
     with pytest.raises(ValueError, match="16"):
         IntervalContextFusion(MultimodalDataBundle({M.raw: raw, M.stats: raw[:, :-1]}))
+    rng = torch.get_rng_state()
     with pytest.raises(ValueError, match="divisible"):
         IntervalContextFusion(data, num_heads=3)
+    assert torch.equal(torch.get_rng_state(), rng)
     with pytest.raises(TypeError, match="floating-point"):
         IntervalContextFusion(data.to(dtype=torch.int64))
     with pytest.raises(ValueError, match="fusion family"):

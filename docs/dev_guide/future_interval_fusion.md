@@ -6,6 +6,7 @@
 и дополнение. Например, у `lags` для ряда длиной 61 она равна 136.
 
 ```python
+from fedot_ind.core.models.future.enums import IntervalFusionMethod
 from fedot_ind.core.models.future.interval_fusion import IntervalContextFusion
 from fedot_ind.core.models.future.intervals import prepare_intervals
 from fedot_ind.core.models.future.local_context import prepare_local_bundle
@@ -14,7 +15,7 @@ from fedot_ind.core.models.future.local_tokens import LocalTokenizer
 tokenizer = LocalTokenizer("lags")
 inputs = prepare_intervals(x, visible)
 streams = prepare_local_bundle(inputs, tokenizer, mtf_states=4, gaf_bins=8)
-fusion = IntervalContextFusion(streams, family="bottleneck", num_heads=4)
+fusion = IntervalContextFusion(streams, family=IntervalFusionMethod.bottleneck, num_heads=4)
 tokens = fusion.eval()(streams)
 ```
 
@@ -30,6 +31,9 @@ tokens = fusion.eval()(streams)
 потоков или изменение числа интервалов приводят к ошибке. В расчёт входят только
 тензоры модальностей. Метки и будущий горизонт не используются.
 
+Параметр `family` принимает `IntervalFusionMethod` или его строковое значение.
+В конфигурациях можно продолжать использовать строки из таблицы.
+
 | `family` | Связь интервалов | Параметры блока |
 |---|---|---|
 | `film` | Контекст своего интервала задаёт масштаб и сдвиг основного токена | `context_hidden_dim`, `film_hidden_dim`, `gamma_scale`, `beta_scale`, `dropout` |
@@ -42,6 +46,15 @@ tokens = fusion.eval()(streams)
 Число голов внимания должно делить D. После блока применяется LayerNorm.
 Внимание охватывает весь поданный префикс, поэтому прогнозируемый суффикс
 нужно отсечь до [подготовки интервалов](future_intervals.md).
+
+## Добавление метода
+
+Добавьте значение в `IntervalFusionMethod` и запись в `_FUSIONS`.
+Запись связывает инициализацию весов, расчёт выхода и при необходимости
+проверку параметров до создания проекций. Блоки, обрабатывающие интервалы
+независимо, могут переиспользовать `_pointwise`. Параметры и буферы
+регистрируются на самом `IntervalContextFusion`, чтобы сохранить ключи весов.
+Реестр глобальных методов `FusionMethod` остаётся отдельным.
 
 ## Совместимость с v2
 
