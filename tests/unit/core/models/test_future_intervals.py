@@ -70,6 +70,15 @@ def test_tiny_deviations_keep_nonzero_scale_and_unit_divisor(dtype, delta):
     assert result.normalized.equal(values.masked_fill(~visible, 0))
 
 
+@pytest.mark.parametrize("dtype, delta", [(torch.float32, 1e-23), (torch.float64, 1e-200)])
+def test_backward_with_tiny_constant_and_regular_rows(dtype, delta):
+    values = torch.tensor([[-delta, delta], [0., 0.], [-2., 2.]], dtype=dtype, requires_grad=True)
+    result = prepare_intervals(values, torch.ones_like(values, dtype=torch.bool))
+    (result.scale.sum() + result.signal[:, 1].sum()).backward()
+    expected = torch.tensor([[-1., 1.], [-0.5, 0.5], [-0.5, 0.5]], dtype=dtype)
+    torch.testing.assert_close(values.grad, expected)
+
+
 def test_float32_overflow_is_recovered_per_row():
     values = torch.tensor([[1e30, -1e30], [1., 3.]], dtype=torch.float32)
     result = prepare_intervals(values, torch.ones_like(values, dtype=torch.bool))
