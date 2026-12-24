@@ -67,6 +67,17 @@ def test_float32_overflow_is_recovered_per_row():
     assert result.normalized.tolist() == [[1, -1], [-1, 1]]
 
 
+def test_recovered_statistics_reproduce_normalization_of_adjacent_float32_values():
+    first = torch.tensor(1e30, dtype=torch.float32)
+    second = first.nextafter(torch.full_like(first, torch.inf))
+    values = torch.stack((first, second))[None]
+    result = prepare_intervals(values, torch.ones_like(values, dtype=torch.bool))
+    assert result.normalized.dtype == values.dtype
+    assert result.center.dtype == result.scale.dtype == result.divisor.dtype == torch.float64
+    assert result.normalized.tolist() == [[-1, 1]]
+    assert ((values - result.center) / result.divisor).equal(result.normalized)
+
+
 def test_reject_invalid_inputs():
     values = torch.ones(1, 3)
     visible = values.bool()

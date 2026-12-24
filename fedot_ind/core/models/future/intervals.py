@@ -40,6 +40,10 @@ def _normalize(values: torch.Tensor, visible: torch.Tensor):
             raise ValueError("Visible observations must have finite mean and scale")
         z, mu, std = _normalize(observed[unstable].cpu().double(), visible[unstable].cpu())
         normalized[unstable] = z.to(normalized)
+        # The midpoint of adjacent float32 values may be unrepresentable in float32.
+        if values.is_mps:  # MPS cannot store float64 statistics.
+            center, scale, unstable = center.cpu(), scale.cpu(), unstable.cpu()
+        center, scale = center.double(), scale.double()
         center[unstable] = mu.to(center)
         scale[unstable] = std.to(scale)
     return normalized, center, scale
