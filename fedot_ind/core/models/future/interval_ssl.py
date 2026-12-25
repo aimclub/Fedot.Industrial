@@ -17,11 +17,12 @@ from ._interval_masks import SSL_SEED_OFFSET, make_masks
 from .enums import IntervalFusionMethod, IntervalTrainingMode
 from .interval_fusion import IntervalContextFusion
 from .interval_ssl_config import IntervalSSLConfig
-from .intervals import prepare_intervals, validate_interval_inputs
+from .intervals import IntervalInputs, prepare_intervals, validate_interval_inputs
 from .local_context import prepare_local_bundle
 from .local_tokens import LocalTokenizer
 
 _MIN_IMPROVEMENT = 1e-5
+_MIN_FORECAST_LOSS = 1e-6
 
 
 class IntervalFit(NamedTuple):
@@ -33,10 +34,55 @@ class IntervalFit(NamedTuple):
     validation_losses: tuple[float, ...]
 
 
+class HybridTarget(NamedTuple):
+    """Raw TRAIN suffixes [rows, horizon] and eligible rows [rows] in prefix order."""
+
+    suffix: torch.Tensor
+    valid: torch.Tensor
+
+    def validate(self, size: int, fit: torch.Tensor, checkpoint: torch.Tensor) -> None:
+        if not isinstance(self.suffix, torch.Tensor) or not isinstance(self.valid, torch.Tensor):
+            raise TypeError("Hybrid requires suffix and eligibility tensors")
+        if self.suffix.device.type != "cpu" or self.valid.device.type != "cpu":
+            raise ValueError("Hybrid targets must be on CPU")
+        if self.suffix.ndim != 2 or len(self.suffix) != size or not self.suffix.shape[1]:
+            raise ValueError("Expected a TRAIN suffix of shape [rows, horizon] with positive horizon")
+        if self.suffix.dtype not in (torch.float32, torch.float64):
+            raise TypeError("Expected floating-point TRAIN suffixes")
+        if self.valid.shape != (size,) or self.valid.dtype != torch.bool:
+            raise ValueError("Expected one boolean eligibility flag per prefix")
+        for name, rows in (("fit", fit), ("checkpoint", checkpoint)):
+            usable = rows[self.valid[rows]]
+            if not len(usable):
+                raise ValueError(f"Hybrid requires an eligible suffix in {name}")
+            if not torch.isfinite(self.suffix[usable]).all():
+                raise ValueError(f"Non-finite eligible suffix in {name}")
+
+
+class _Forecast(NamedTuple):
+    inputs: MultimodalDataBundle
+    target: torch.Tensor
+    valid: torch.Tensor
+
+
+@torch.no_grad()
+def _forecast_view(inputs: IntervalInputs, target: HybridTarget, rows, tokenizer, options):
+    # Keep the clean prefix independent of the reconstruction mask and future block.
+    clean = prepare_local_bundle(inputs, tokenizer, **options)
+    valid = target.valid[rows]
+    suffix = target.suffix[rows[valid]]
+    normalized = suffix.new_zeros((len(rows), suffix.shape[1]), dtype=clean.dtype)
+    normalized[valid] = ((suffix - inputs.center[valid]) / inputs.divisor[valid]).to(clean.dtype)
+    if not torch.isfinite(normalized).all():
+        raise ValueError("Non-finite normalized TRAIN suffix")
+    return _Forecast(clean, normalized, valid)
+
+
 class _View(NamedTuple):
     inputs: MultimodalDataBundle
     target: torch.Tensor
     hidden: torch.Tensor
+    forecast: _Forecast | None = None
 
 
 @torch.no_grad()
@@ -55,6 +101,9 @@ class _Values(nn.Module):
         tokens = example.inputs.modalities[MultimodalModality.raw]
         self.decoder = nn.Linear(tokens.shape[-1], example.target.shape[-1]).to(tokens)
 
+    def calibrate(self, fusion, view, batch_size):
+        """A single reconstruction loss needs no relative weighting."""
+
     def forward(self, fusion, view, rows):
         tokens = fusion(select_bundle_indices(view.inputs, rows))
         keep = view.hidden[rows]
@@ -63,7 +112,41 @@ class _Values(nn.Module):
         return errors.masked_fill(~keep, 0).sum() / keep.sum()
 
 
-_OBJECTIVES = {IntervalTrainingMode.initial: None, IntervalTrainingMode.values: _Values}
+class _Hybrid(_Values):
+    def __init__(self, example: _View):
+        super().__init__(example)
+        tokens = example.inputs.modalities[MultimodalModality.raw]
+        self.forecaster = nn.Linear(tokens[0].numel(), example.forecast.target.shape[1]).to(tokens)
+
+    def _components(self, fusion, view, rows):
+        masked = super().forward(fusion, view, rows)
+        forecast = view.forecast
+        eligible = rows[forecast.valid[rows]]
+        if not len(eligible):
+            return masked, masked.new_zeros(())
+        tokens = fusion(select_bundle_indices(forecast.inputs, eligible))
+        prediction = self.forecaster(tokens.flatten(1))
+        return masked, F.smooth_l1_loss(prediction, forecast.target[eligible])
+
+    @torch.no_grad()
+    def calibrate(self, fusion, view, batch_size):
+        # v2 calibrates once, with training dropout, before shuffling the fit rows.
+        first = view.forecast.valid.nonzero().flatten()[:batch_size]
+        masked, future = self._components(fusion, view, first)
+        self.weight = float(masked / future.clamp_min(_MIN_FORECAST_LOSS))
+        if not isfinite(self.weight):
+            raise FloatingPointError("Non-finite Hybrid loss weight")
+
+    def forward(self, fusion, view, rows):
+        masked, future = self._components(fusion, view, rows)
+        return masked + self.weight * future
+
+
+_OBJECTIVES = {
+    IntervalTrainingMode.initial: None,
+    IntervalTrainingMode.values: _Values,
+    IntervalTrainingMode.hybrid: _Hybrid,
+}
 
 
 def _train(fusion, objective, views, validation, seed, config: IntervalSSLConfig):
@@ -71,6 +154,7 @@ def _train(fusion, objective, views, validation, seed, config: IntervalSSLConfig
         chain(fusion.parameters(), objective.parameters()), lr=config.learning_rate, weight_decay=config.weight_decay
     )
     generator = torch.Generator().manual_seed(seed + SSL_SEED_OFFSET)
+    objective.calibrate(fusion, views[0], config.batch_size)
     losses = []
     best = float("inf")
     validation_rows = torch.arange(validation.inputs.n_samples)
@@ -153,6 +237,7 @@ def fit_interval_fusion(
     mtf_states: int | None = None,
     gaf_bins: int | None = None,
     mode: IntervalTrainingMode | str = IntervalTrainingMode.values,
+    hybrid_target: HybridTarget | None = None,
     ssl_config: IntervalSSLConfig | None = None,
     seed: int = 42,
     **ssl_options,
@@ -161,15 +246,24 @@ def fit_interval_fusion(
 
     Pass only available prefixes. The caller owns group and time boundaries.
     The checkpoint set selects weights and never participates in tokenizer fitting.
+    Only Hybrid accepts a separate raw TRAIN suffix. Never append it to values.
     Supply an IntervalSSLConfig or pass its fields directly as keyword arguments.
     """
     validate_interval_inputs(values, visible)
     if values.device.type != "cpu":
         raise ValueError("Interval fitting expects CPU tensors")
     seed = _validate_seed(seed)
-    objective = _OBJECTIVES[IntervalTrainingMode(mode)]
+    mode = IntervalTrainingMode(mode)
+    objective = _OBJECTIVES[mode]
     fit, checkpoint = _validate_split(fit, checkpoint, len(values), require_checkpoint=objective is not None)
     ssl_config = _resolve_ssl_config(ssl_config, ssl_options, training=objective is not None)
+
+    if mode is IntervalTrainingMode.hybrid:
+        if not isinstance(hybrid_target, HybridTarget):
+            raise TypeError("Hybrid requires a HybridTarget")
+        hybrid_target.validate(len(values), fit, checkpoint)
+    elif hybrid_target is not None:
+        raise ValueError("Only Hybrid accepts a TRAIN suffix")
 
     values = values.detach()
     options = dict(max_lags=max_lags, mtf_states=mtf_states, gaf_bins=gaf_bins)
@@ -187,6 +281,13 @@ def fit_interval_fusion(
         masks, held = make_masks(inputs.indices, seen, held_seen, ssl_config, seed)
         views = [_masked_view(train, seen, mask, bank, options) for mask in masks]
         validation = _masked_view(held_values, held_seen, held, bank, options)
+        if hybrid_target is not None:
+            forecast = _forecast_view(inputs, hybrid_target, fit, bank, options)
+            views = [view._replace(forecast=forecast) for view in views]
+            held_inputs = prepare_intervals(held_values, held_seen)
+            validation = validation._replace(
+                forecast=_forecast_view(held_inputs, hybrid_target, checkpoint, bank, options)
+            )
         torch.default_generator.manual_seed(seed + SSL_SEED_OFFSET)
         epoch, losses = _train(fusion, objective(views[0]), views, validation, seed, ssl_config)
     return IntervalFit(bank, fusion, epoch, losses)

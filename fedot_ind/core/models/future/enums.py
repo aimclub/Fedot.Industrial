@@ -28,6 +28,7 @@ class IntervalTrainingMode(str, Enum):
 
     initial = "initial"
     values = "values"
+    hybrid = "hybrid"
 
 
 class IntervalMasking(str, Enum):
