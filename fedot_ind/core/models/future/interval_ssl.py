@@ -14,8 +14,9 @@ from fedot_ind.core.multimodal.data_bundle import MultimodalDataBundle
 from fedot_ind.core.multimodal.enums import MultimodalModality
 
 from ._interval_masks import SSL_SEED_OFFSET, make_masks
-from .enums import IntervalFusionMethod, IntervalMasking, IntervalTrainingMode
+from .enums import IntervalFusionMethod, IntervalTrainingMode
 from .interval_fusion import IntervalContextFusion
+from .interval_ssl_config import IntervalSSLConfig
 from .intervals import prepare_intervals, validate_interval_inputs
 from .local_context import prepare_local_bundle
 from .local_tokens import LocalTokenizer
@@ -65,19 +66,19 @@ class _Values(nn.Module):
 _OBJECTIVES = {IntervalTrainingMode.initial: None, IntervalTrainingMode.values: _Values}
 
 
-def _train(fusion, objective, views, validation, seed, epochs, batch_size, learning_rate):
+def _train(fusion, objective, views, validation, seed, config: IntervalSSLConfig):
     optimizer = torch.optim.AdamW(
-        chain(fusion.parameters(), objective.parameters()), lr=learning_rate, weight_decay=1e-4
+        chain(fusion.parameters(), objective.parameters()), lr=config.learning_rate, weight_decay=config.weight_decay
     )
     generator = torch.Generator().manual_seed(seed + SSL_SEED_OFFSET)
     losses = []
     best = float("inf")
     validation_rows = torch.arange(validation.inputs.n_samples)
-    for epoch in range(1, epochs + 1):
+    for epoch in range(1, config.epochs + 1):
         fusion.train()
         objective.train()
         view = views[(epoch - 1) % len(views)]
-        for rows in torch.randperm(view.inputs.n_samples, generator=generator).split(batch_size):
+        for rows in torch.randperm(view.inputs.n_samples, generator=generator).split(config.batch_size):
             optimizer.zero_grad(set_to_none=True)
             loss = objective(fusion, view, rows)
             loss.backward()
@@ -126,6 +127,19 @@ def _validate_seed(seed):
     return int(seed)
 
 
+def _resolve_ssl_config(config, options, *, training):
+    if config is None:
+        # Legacy initial recipes can specify zero epochs. Only SSL consumes these settings.
+        if not training and options.get("epochs") == 0:
+            options.pop("epochs")
+        return IntervalSSLConfig(**options)
+    if options:
+        raise TypeError("Pass either ssl_config or individual SSL options")
+    if not isinstance(config, IntervalSSLConfig):
+        raise TypeError("ssl_config must be an IntervalSSLConfig")
+    return config
+
+
 def fit_interval_fusion(
     values: torch.Tensor,
     visible: torch.Tensor,
@@ -139,17 +153,15 @@ def fit_interval_fusion(
     mtf_states: int | None = None,
     gaf_bins: int | None = None,
     mode: IntervalTrainingMode | str = IntervalTrainingMode.values,
-    masking: IntervalMasking | str = IntervalMasking.edge,
-    mask_fraction: float = 0.25,
+    ssl_config: IntervalSSLConfig | None = None,
     seed: int = 42,
-    epochs: int = 40,
-    batch_size: int = 64,
-    learning_rate: float = 0.001,
+    **ssl_options,
 ) -> IntervalFit:
     """Fit on explicit TRAIN row indices, preserving their order and the caller's CPU RNG.
 
     Pass only available prefixes. The caller owns group and time boundaries.
     The checkpoint set selects weights and never participates in tokenizer fitting.
+    Supply an IntervalSSLConfig or pass its fields directly as keyword arguments.
     """
     validate_interval_inputs(values, visible)
     if values.device.type != "cpu":
@@ -157,12 +169,7 @@ def fit_interval_fusion(
     seed = _validate_seed(seed)
     objective = _OBJECTIVES[IntervalTrainingMode(mode)]
     fit, checkpoint = _validate_split(fit, checkpoint, len(values), require_checkpoint=objective is not None)
-    if objective is not None:
-        if any(isinstance(n, bool) or not isinstance(n, Integral) or n < 1 for n in (epochs, batch_size)):
-            raise ValueError("epochs and batch_size must be positive integers")
-        epochs, batch_size = int(epochs), int(batch_size)
-        if not 0 < mask_fraction < 1 or isinstance(learning_rate, bool) or not 0 < learning_rate < float("inf"):
-            raise ValueError("Expected 0 < mask_fraction < 1 and a finite positive learning_rate")
+    ssl_config = _resolve_ssl_config(ssl_config, ssl_options, training=objective is not None)
 
     values = values.detach()
     options = dict(max_lags=max_lags, mtf_states=mtf_states, gaf_bins=gaf_bins)
@@ -177,11 +184,9 @@ def fit_interval_fusion(
             return IntervalFit(bank, fusion.eval(), 0, ())
 
         held_values, held_seen = values[checkpoint], visible[checkpoint]
-        masks, held = make_masks(inputs.indices, seen, held_seen, masking, mask_fraction, seed)
+        masks, held = make_masks(inputs.indices, seen, held_seen, ssl_config, seed)
         views = [_masked_view(train, seen, mask, bank, options) for mask in masks]
         validation = _masked_view(held_values, held_seen, held, bank, options)
         torch.default_generator.manual_seed(seed + SSL_SEED_OFFSET)
-        epoch, losses = _train(
-            fusion, objective(views[0]), views, validation, seed, epochs, batch_size, learning_rate
-        )
+        epoch, losses = _train(fusion, objective(views[0]), views, validation, seed, ssl_config)
     return IntervalFit(bank, fusion, epoch, losses)
