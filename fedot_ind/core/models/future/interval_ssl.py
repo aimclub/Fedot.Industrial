@@ -13,12 +13,14 @@ from fedot_ind.core.multimodal.batching import select_bundle_indices
 from fedot_ind.core.multimodal.data_bundle import MultimodalDataBundle
 from fedot_ind.core.multimodal.enums import MultimodalModality
 
-from ._interval_masks import make_masks
+from ._interval_masks import SSL_SEED_OFFSET, make_masks
 from .enums import IntervalFusionMethod, IntervalMasking, IntervalTrainingMode
 from .interval_fusion import IntervalContextFusion
 from .intervals import prepare_intervals
 from .local_context import prepare_local_bundle
 from .local_tokens import LocalTokenizer
+
+_MIN_IMPROVEMENT = 1e-5
 
 
 class IntervalFit(NamedTuple):
@@ -67,7 +69,7 @@ def _train(fusion, objective, views, validation, seed, epochs, batch_size, learn
     optimizer = torch.optim.AdamW(
         chain(fusion.parameters(), objective.parameters()), lr=learning_rate, weight_decay=1e-4
     )
-    generator = torch.Generator().manual_seed(seed + 503)
+    generator = torch.Generator().manual_seed(seed + SSL_SEED_OFFSET)
     losses = []
     best = float("inf")
     validation_rows = torch.arange(validation.inputs.n_samples)
@@ -88,7 +90,7 @@ def _train(fusion, objective, views, validation, seed, epochs, batch_size, learn
         if not isfinite(loss):
             raise FloatingPointError("Non-finite SSL validation loss")
         losses.append(loss)
-        if loss < best - 1e-5:
+        if loss < best - _MIN_IMPROVEMENT:
             best, best_epoch = loss, epoch
             checkpoint = {k: v.clone() for k, v in fusion.state_dict().items()}
 
@@ -137,8 +139,8 @@ def fit_interval_fusion(
         raise ValueError("Expected matching non-empty [batch, length] tensors")
     if visible.dtype != torch.bool:
         raise TypeError("Expected a boolean visibility mask")
-    if isinstance(seed, bool) or not isinstance(seed, Integral) or not 0 <= int(seed) < 2**64 - 503:
-        raise ValueError("Expected a nonnegative seed with seed + 503 in the uint64 range")
+    if isinstance(seed, bool) or not isinstance(seed, Integral) or not 0 <= int(seed) < 2**64 - SSL_SEED_OFFSET:
+        raise ValueError(f"Expected a nonnegative seed with seed + {SSL_SEED_OFFSET} in the uint64 range")
     seed = int(seed)
     objective = _OBJECTIVES[IntervalTrainingMode(mode)]
     fit = _rows(fit, len(values))
@@ -170,7 +172,7 @@ def fit_interval_fusion(
         masks, held = make_masks(inputs.indices, seen, held_seen, masking, mask_fraction, seed)
         views = [_masked_view(train, seen, mask, bank, options) for mask in masks]
         validation = _masked_view(held_values, held_seen, held, bank, options)
-        torch.default_generator.manual_seed(seed + 503)
+        torch.default_generator.manual_seed(seed + SSL_SEED_OFFSET)
         epoch, losses = _train(
             fusion, objective(views[0]), views, validation, seed, epochs, batch_size, learning_rate
         )

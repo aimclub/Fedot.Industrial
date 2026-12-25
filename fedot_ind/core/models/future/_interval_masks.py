@@ -8,6 +8,12 @@ import torch
 from .enums import IntervalMasking
 from .intervals import INTERVAL_COUNT, PATCH_SIZE, _grid_endpoints
 
+# v2 uses independent NumPy and PyTorch generators with the same training offset.
+SSL_SEED_OFFSET = 503
+_CHECKPOINT_SEED_OFFSET = 504
+_EDGE_PATTERNS = 64
+_MAX_EDGE_POINTS = 6  # Per PATCH_SIZE grid points, scaled to each native span.
+_MAX_CONTROL_INTERVALS = 4
 _MIN_RUN = 9
 
 
@@ -17,7 +23,7 @@ def _edge_pattern(spans, left, right, length, goal, rng):
     touched = []
     for slot in rng.permutation(INTERVAL_COUNT):
         span = spans[slot]
-        count = min(max(1, len(span) * 6 // PATCH_SIZE), goal - int(hidden.sum()))
+        count = min(max(1, len(span) * _MAX_EDGE_POINTS // PATCH_SIZE), goal - int(hidden.sum()))
         for size in range(count, 0, -1):
             proposal = hidden.copy()
             proposal[span[:size] if from_left else span[-size:]] = True
@@ -37,11 +43,15 @@ def _edge_masks(spans, length, fraction, seed):
     left, right = (x.numpy() for x in _grid_endpoints(length))
     rng = np.random.default_rng(seed)
     goal = min(length - 1, round(length * fraction))
-    patterns = np.stack([_edge_pattern(spans, left, right, length, goal, rng) for _ in range(64)])
+    patterns = np.stack([_edge_pattern(spans, left, right, length, goal, rng) for _ in range(_EDGE_PATTERNS)])
     # v2 also sampled a whole-interval control after each draw. Preserve the RNG
     # sequence for later views using only the number of choices per volume.
     lengths = list(map(len, spans))
-    counts = Counter(sum(lengths[i:i + n]) for n in range(1, 5) for i in range(INTERVAL_COUNT - n + 1))
+    counts = Counter(
+        sum(lengths[i:i + n])
+        for n in range(1, _MAX_CONTROL_INTERVALS + 1)
+        for i in range(INTERVAL_COUNT - n + 1)
+    )
     volumes = sorted(counts)
 
     def draw(visible, rng):
@@ -92,5 +102,6 @@ def make_masks(indices, fit_visible, checkpoint_visible, masking, fraction, seed
     """Use one stream for three fit views and an independent checkpoint stream."""
     spans = [row[row >= 0].numpy() for row in indices]
     draw = _MASKS[IntervalMasking(masking)](spans, fit_visible.shape[1], fraction, seed)
-    rng = np.random.default_rng(seed + 503)
-    return [draw(fit_visible, rng) for _ in range(3)], draw(checkpoint_visible, np.random.default_rng(seed + 504))
+    rng = np.random.default_rng(seed + SSL_SEED_OFFSET)
+    checkpoint_rng = np.random.default_rng(seed + _CHECKPOINT_SEED_OFFSET)
+    return [draw(fit_visible, rng) for _ in range(3)], draw(checkpoint_visible, checkpoint_rng)
