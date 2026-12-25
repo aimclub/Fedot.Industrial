@@ -60,6 +60,12 @@ def _normalize(values: torch.Tensor, visible: torch.Tensor):
     return normalized, center, scale
 
 
+def _grid_endpoints(length: int):
+    points = (torch.arange(GRID_LENGTH, dtype=torch.float64) + 0.5) * length / GRID_LENGTH - 0.5
+    points = points.clamp(0, length - 1)
+    return points.floor().long(), points.ceil().long()
+
+
 def prepare_intervals(values: torch.Tensor, visible: torch.Tensor) -> IntervalInputs:
     """Prepare a batch of available prefixes [batch, length]. True means observed."""
     if values.ndim != 2 or not values.numel() or values.shape != visible.shape:
@@ -81,11 +87,8 @@ def prepare_intervals(values: torch.Tensor, visible: torch.Tensor) -> IntervalIn
     grid = F.interpolate(normalized[:, None], size=GRID_LENGTH, mode="linear", align_corners=False)[:, 0]
 
     # Both endpoints of (j + 0.5) * length / GRID_LENGTH - 0.5 must be visible.
-    points = (torch.arange(GRID_LENGTH, dtype=torch.float64) + 0.5) * length / GRID_LENGTH - 0.5
-    points = points.clamp(0, length - 1)
-    left = points.floor().long().to(values.device)
-    right = points.ceil().long().to(values.device)
-    valid = visible[:, left] & visible[:, right]
+    left, right = _grid_endpoints(length)
+    valid = visible[:, left.to(values.device)] & visible[:, right.to(values.device)]
     grid = grid.masked_fill(~valid, 0)
 
     # The native tokenizer consumes a second normalization, unlike the context grid.
