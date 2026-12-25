@@ -87,8 +87,8 @@ def _context_grid(normalized: torch.Tensor, visible: torch.Tensor):
     return grid.masked_fill(~valid, 0), valid
 
 
-def prepare_intervals(values: torch.Tensor, visible: torch.Tensor) -> IntervalInputs:
-    """Prepare a batch of available prefixes [batch, length]. True means observed."""
+def validate_interval_inputs(values: torch.Tensor, visible: torch.Tensor) -> None:
+    """Check the tensor contract before selecting rows or computing features."""
     if values.ndim != 2 or not values.numel() or values.shape != visible.shape:
         raise ValueError("Expected matching non-empty [batch, length] tensors")
     if values.dtype not in (torch.float32, torch.float64) or visible.dtype != torch.bool:
@@ -96,6 +96,10 @@ def prepare_intervals(values: torch.Tensor, visible: torch.Tensor) -> IntervalIn
     if values.device != visible.device:
         raise ValueError("Values and mask must be on the same device")
 
+
+def prepare_intervals(values: torch.Tensor, visible: torch.Tensor) -> IntervalInputs:
+    """Prepare a batch of available prefixes [batch, length]. True means observed."""
+    validate_interval_inputs(values, visible)
     indices = _uniform_indices(values)
     normalized, center, scale = _normalize(values, visible)
     divisor = torch.where(scale > _SCALE_EPS, scale, 1.0)

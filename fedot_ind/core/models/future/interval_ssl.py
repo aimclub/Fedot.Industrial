@@ -16,7 +16,7 @@ from fedot_ind.core.multimodal.enums import MultimodalModality
 from ._interval_masks import SSL_SEED_OFFSET, make_masks
 from .enums import IntervalFusionMethod, IntervalMasking, IntervalTrainingMode
 from .interval_fusion import IntervalContextFusion
-from .intervals import prepare_intervals
+from .intervals import prepare_intervals, validate_interval_inputs
 from .local_context import prepare_local_bundle
 from .local_tokens import LocalTokenizer
 
@@ -108,6 +108,24 @@ def _rows(indices, size):
     return rows.long()
 
 
+def _validate_split(fit, checkpoint, size, *, require_checkpoint):
+    fit = _rows(fit, size)
+    if not require_checkpoint:
+        return fit, None
+    if checkpoint is None:
+        raise ValueError("SSL requires checkpoint rows")
+    checkpoint = _rows(checkpoint, size)
+    if torch.isin(fit, checkpoint).any():
+        raise ValueError("Fit and checkpoint rows must be disjoint")
+    return fit, checkpoint
+
+
+def _validate_seed(seed):
+    if isinstance(seed, bool) or not isinstance(seed, Integral) or not 0 <= int(seed) < 2**64 - SSL_SEED_OFFSET:
+        raise ValueError(f"Expected a nonnegative seed with seed + {SSL_SEED_OFFSET} in the uint64 range")
+    return int(seed)
+
+
 def fit_interval_fusion(
     values: torch.Tensor,
     visible: torch.Tensor,
@@ -133,23 +151,13 @@ def fit_interval_fusion(
     Pass only available prefixes. The caller owns group and time boundaries.
     The checkpoint set selects weights and never participates in tokenizer fitting.
     """
-    if values.device.type != "cpu" or visible.device.type != "cpu":
+    validate_interval_inputs(values, visible)
+    if values.device.type != "cpu":
         raise ValueError("Interval fitting expects CPU tensors")
-    if values.ndim != 2 or values.shape != visible.shape or not values.numel():
-        raise ValueError("Expected matching non-empty [batch, length] tensors")
-    if visible.dtype != torch.bool:
-        raise TypeError("Expected a boolean visibility mask")
-    if isinstance(seed, bool) or not isinstance(seed, Integral) or not 0 <= int(seed) < 2**64 - SSL_SEED_OFFSET:
-        raise ValueError(f"Expected a nonnegative seed with seed + {SSL_SEED_OFFSET} in the uint64 range")
-    seed = int(seed)
+    seed = _validate_seed(seed)
     objective = _OBJECTIVES[IntervalTrainingMode(mode)]
-    fit = _rows(fit, len(values))
+    fit, checkpoint = _validate_split(fit, checkpoint, len(values), require_checkpoint=objective is not None)
     if objective is not None:
-        if checkpoint is None:
-            raise ValueError("SSL requires checkpoint rows")
-        checkpoint = _rows(checkpoint, len(values))
-        if torch.isin(fit, checkpoint).any():
-            raise ValueError("Fit and checkpoint rows must be disjoint")
         if any(isinstance(n, bool) or not isinstance(n, Integral) or n < 1 for n in (epochs, batch_size)):
             raise ValueError("epochs and batch_size must be positive integers")
         epochs, batch_size = int(epochs), int(batch_size)

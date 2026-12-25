@@ -159,6 +159,7 @@ def test_observed_excludes_gaps_and_unused_rows(data):
     ([8], {}, "indices"),
     ([7], {"mode": "other"}, "IntervalTrainingMode"),
     ([7], {"seed": -1}, "seed"),
+    ([7], {"seed": 2**64 - 503}, "seed"),
     ([7], {"epochs": 0}, "epochs"),
     ([7], {"batch_size": True}, "batch_size"),
     ([7], {"mask_fraction": 1}, "mask_fraction"),
@@ -176,3 +177,15 @@ def test_insufficient_observations(data):
         ssl.fit_interval_fusion(x, visible, [0, 1], [7], tokenizer="lags")
     with pytest.raises(ValueError, match="three"):
         ssl.fit_interval_fusion(x, visible, [0, 1], [7], tokenizer="lags", masking="observed")
+
+
+def test_fit_validates_inputs_before_row_selection(data):
+    x, visible = data
+    with pytest.raises(ValueError, match="matching"):
+        ssl.fit_interval_fusion(x, visible[:-1], [0], [1])
+    with pytest.raises(TypeError, match="float32"):
+        ssl.fit_interval_fusion(x.long(), visible, [0], [1])
+    with pytest.raises(TypeError, match="boolean"):
+        ssl.fit_interval_fusion(x, visible.float(), [0], [1])
+    with pytest.raises(ValueError, match="CPU"):
+        ssl.fit_interval_fusion(x.to("meta"), visible.to("meta"), [0], [1])
