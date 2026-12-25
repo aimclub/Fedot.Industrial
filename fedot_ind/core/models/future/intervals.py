@@ -8,6 +8,7 @@ from torch.nn.utils.rnn import pad_sequence
 
 INTERVAL_COUNT = 16
 GRID_LENGTH = 256
+PATCH_SIZE = GRID_LENGTH // INTERVAL_COUNT
 _SCALE_EPS = 1e-6
 
 
@@ -60,10 +61,30 @@ def _normalize(values: torch.Tensor, visible: torch.Tensor):
     return normalized, center, scale
 
 
+def _uniform_indices(values: torch.Tensor) -> torch.Tensor:
+    """Assign native sample midpoints to equal intervals, padding each row on the right."""
+    length = values.shape[1]
+    positions = torch.arange(length)
+    slots = (2 * positions + 1) * INTERVAL_COUNT // (2 * length)
+    return pad_sequence(
+        [positions[slots == i] for i in range(INTERVAL_COUNT)], batch_first=True, padding_value=-1
+    ).to(values.device)
+
+
 def _grid_endpoints(length: int):
     points = (torch.arange(GRID_LENGTH, dtype=torch.float64) + 0.5) * length / GRID_LENGTH - 0.5
     points = points.clamp(0, length - 1)
     return points.floor().long(), points.ceil().long()
+
+
+def _context_grid(normalized: torch.Tensor, visible: torch.Tensor):
+    """Resample the context on the fixed grid shared by features and edge masks."""
+    grid = F.interpolate(normalized[:, None], size=GRID_LENGTH, mode="linear", align_corners=False)[:, 0]
+
+    # Both endpoints of (j + 0.5) * length / GRID_LENGTH - 0.5 must be visible.
+    left, right = _grid_endpoints(normalized.shape[1])
+    valid = visible[:, left.to(visible.device)] & visible[:, right.to(visible.device)]
+    return grid.masked_fill(~valid, 0), valid
 
 
 def prepare_intervals(values: torch.Tensor, visible: torch.Tensor) -> IntervalInputs:
@@ -75,21 +96,10 @@ def prepare_intervals(values: torch.Tensor, visible: torch.Tensor) -> IntervalIn
     if values.device != visible.device:
         raise ValueError("Values and mask must be on the same device")
 
-    length = values.shape[1]
-    positions = torch.arange(length)
-    slots = (2 * positions + 1) * INTERVAL_COUNT // (2 * length)
-    indices = pad_sequence(
-        [positions[slots == i] for i in range(INTERVAL_COUNT)], batch_first=True, padding_value=-1
-    ).to(values.device)
-
+    indices = _uniform_indices(values)
     normalized, center, scale = _normalize(values, visible)
     divisor = torch.where(scale > _SCALE_EPS, scale, 1.0)
-    grid = F.interpolate(normalized[:, None], size=GRID_LENGTH, mode="linear", align_corners=False)[:, 0]
-
-    # Both endpoints of (j + 0.5) * length / GRID_LENGTH - 0.5 must be visible.
-    left, right = _grid_endpoints(length)
-    valid = visible[:, left.to(values.device)] & visible[:, right.to(values.device)]
-    grid = grid.masked_fill(~valid, 0)
+    grid, valid = _context_grid(normalized, visible)
 
     # The native tokenizer consumes a second normalization, unlike the context grid.
     signal, _, _ = _normalize(normalized, visible)

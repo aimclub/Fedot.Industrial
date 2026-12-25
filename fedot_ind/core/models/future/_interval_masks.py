@@ -6,9 +6,8 @@ import numpy as np
 import torch
 
 from .enums import IntervalMasking
-from .intervals import GRID_LENGTH, INTERVAL_COUNT, _grid_endpoints
+from .intervals import INTERVAL_COUNT, PATCH_SIZE, _grid_endpoints
 
-_PATCH = GRID_LENGTH // INTERVAL_COUNT
 _MIN_RUN = 9
 
 
@@ -18,12 +17,12 @@ def _edge_pattern(spans, left, right, length, goal, rng):
     touched = []
     for slot in rng.permutation(INTERVAL_COUNT):
         span = spans[slot]
-        count = min(max(1, len(span) * 6 // _PATCH), goal - int(hidden.sum()))
+        count = min(max(1, len(span) * 6 // PATCH_SIZE), goal - int(hidden.sum()))
         for size in range(count, 0, -1):
             proposal = hidden.copy()
             proposal[span[:size] if from_left else span[-size:]] = True
             # Interpolation can also invalidate a previously masked neighbour.
-            visible = (~(proposal[left] | proposal[right])).reshape(INTERVAL_COUNT, _PATCH)
+            visible = (~(proposal[left] | proposal[right])).reshape(INTERVAL_COUNT, PATCH_SIZE)
             runs = np.lib.stride_tricks.sliding_window_view(visible[touched + [slot]], _MIN_RUN, axis=-1)
             if runs.all(-1).any(-1).all():
                 hidden = proposal
