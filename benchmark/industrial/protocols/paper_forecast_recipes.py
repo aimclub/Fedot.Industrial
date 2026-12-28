@@ -9,6 +9,8 @@ from .paper import _digest, identity
 
 
 VERSION = 'paper-forecast-recipes@1'
+ORDERED_WINDOWS = 'ordered-windows@1'
+ORDERED_REPLAY = 'ordered-cuda-replay@1'
 SOURCE_SHA256 = 'ef0bd51bf9f05b90259aad5bb02bc0c47ccdc8768aa2232c51112266598177dc'
 ARCHITECTURES = {
     'deepar': ((300, 1000), 32, 2),
@@ -36,6 +38,14 @@ class Recipe:
 
 
 CONTROL = Recipe(1000, 32)
+ADMISSION_CONTEXT = 24
+
+
+def admission_origins(length, horizon):
+    """Reserve one epoch-selection, two screening and one assessment horizon."""
+    if length < max(48, ADMISSION_CONTEXT + horizon) + 4 * horizon:
+        return None
+    return (length - 3 * horizon, length - 2 * horizon), (length - horizon,)
 
 
 def grid():
@@ -57,10 +67,15 @@ class Plan:
     screening: tuple[int, int]
     assessment: tuple[int, ...]
     total_seconds: float
+    fit_profile: str = 'native'
 
     def __post_init__(self):
         _digest(self.train_sha256, 'TRAIN digest')
         _digest(self.runtime_sha256, 'runtime digest')
+        if self.fit_profile not in ('native', ORDERED_WINDOWS, ORDERED_REPLAY):
+            raise ValueError('Unknown forecast fit profile')
+        if self.fit_profile == ORDERED_REPLAY and self.device != 'cuda:0':
+            raise ValueError('Recorded forecast training is CUDA-only')
         if (not isinstance(self.task, str) or not self.task.strip()
                 or any(type(n) is not int or n <= 0 for n in (self.train_length, self.horizon, self.season))
                 or type(self.context) is not int or self.context < 2
@@ -79,9 +94,12 @@ class Plan:
 
     @property
     def key(self):
+        task = asdict(self)
+        if self.fit_profile == 'native':
+            del task['fit_profile']  # Preserve legacy recipe pins.
         return identity(dict(version=VERSION, source_sha256=SOURCE_SHA256, role='train_only',
                              architectures=ARCHITECTURES, batches=BATCHES, control=asdict(CONTROL),
-                             epoch_policy=EPOCH_POLICY, **asdict(self)))
+                             epoch_policy=EPOCH_POLICY, **task))
 
 
 @dataclass(frozen=True)

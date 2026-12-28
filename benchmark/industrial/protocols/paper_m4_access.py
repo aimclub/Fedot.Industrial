@@ -74,6 +74,15 @@ def _prefixes(seal, seal_sha256, panel):
     return prefixes
 
 
+def verified_panel_prefixes(seal, seal_sha256):
+    """Require the complete sealed panel, unlike a single local model's access."""
+    panel = _panel()
+    prefixes = _prefixes(seal, seal_sha256, panel)
+    if prefixes.keys() != {name for ids in panel.values() for name in ids}:
+        raise ProtocolError('Routing requires every series of the frozen M4 panel')
+    return prefixes
+
+
 def _model_mode(method, row):
     recipe = control_recipes().get(method)
     if method == GRAPH:

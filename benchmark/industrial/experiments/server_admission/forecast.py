@@ -11,20 +11,14 @@ from benchmark.industrial.experiments import paper_forecast_recipe_run as runner
 from benchmark.industrial.experiments.supervised_pilot.execution import read_record, write_record
 from benchmark.industrial.protocols.assets import LocalAsset
 from benchmark.industrial.protocols.paper import identity
-from benchmark.industrial.protocols.paper_forecast_recipes import ARCHITECTURES, CONTROL, Plan, Recipe, Trial, choose
+from benchmark.industrial.protocols.paper_forecast_recipes import (
+    ADMISSION_CONTEXT, ARCHITECTURES, CONTROL, Plan, Recipe, admission_origins as origins,
+)
 from benchmark.industrial.protocols.paper_m4 import GROUPS, PANEL_SHA256, REVISION, check_metadata, frozen_panel
 from benchmark.industrial.protocols.paper_m4_access import TRAIN_VERSION
 
 
-CONTEXT = 24
 EXTERNAL = 'Y15064'
-
-
-def origins(length, horizon):
-    # One early window for selecting epochs, two for LR/batch and one for assessment.
-    if length < max(48, CONTEXT + horizon) + 4 * horizon:
-        return None
-    return (length - 3 * horizon, length - 2 * horizon), (length - horizon,)
 
 
 def select(group, ids, lengths):
@@ -62,7 +56,7 @@ def _prefixes(source, group, ids):
         raise ValueError(f'Missing M4 inputs: {sorted(wanted)}')
 
 
-def prepare(source, output):
+def prepare(source, output, *, fit_profile='native'):
     check_metadata((source / 'M4-info.csv').read_bytes())
     output.mkdir()
     entries, plans = {}, {}
@@ -81,8 +75,8 @@ def prepare(source, output):
         horizon, season = M4_GROUPS[group]
         name = select(group, ids, lengths)
         screening, assessment = origins(lengths[name], horizon)
-        plan = Plan(name, assets[name], stamp, lengths[name], horizon, season, CONTEXT, 42,
-                    'cuda:0', screening, assessment, 900)
+        plan = Plan(name, assets[name], stamp, lengths[name], horizon, season, ADMISSION_CONTEXT, 42,
+                    'cuda:0', screening, assessment, 900, fit_profile)
         plans[name] = dict(group=group, external=name not in ids, plan=asdict(plan), pin=plan.key,
                            eligible=sum(origins(lengths[key], horizon) is not None for key in ids))
     seal = dict(version=TRAIN_VERSION, revision=REVISION, panel_sha256=PANEL_SHA256, role='train', prefixes=entries)
@@ -118,9 +112,11 @@ def verify_screen(plan, report):
         validate_fit(row)
     if report['role'] != 'train_only' or report['task'] != plan.task:
         raise ValueError('Different M4 task or data role')
-    trials = [Trial(r['family'], Recipe(**r['recipe']), r['origin'], r['seconds'], r['rmse'])
-              for r in report['screening']]
-    frozen, missing = choose(plan, trials)
+    if plan.fit_profile != 'native':
+        from .sweep import verify
+
+        verify(plan, report)
+    frozen, missing = runner.select_recipes(plan, report['screening'])
     if missing or frozen.config(plan) != report['recipe']:
         raise ValueError('M4 selection differs from the complete grid')
     for mode in ('fixed', 'screened'):
@@ -135,7 +131,11 @@ def verify_screen(plan, report):
 def screen(root, pin, name, output):
     plan = task(root, pin, name)
     asset = LocalAsset(f'{name}/forecast-train.npy', plan.train_sha256)
-    report = runner.run_on_train(root, asset, plan, plan.key)
+    if plan.fit_profile != 'native':
+        from .sweep import run
+    else:
+        run = runner.run_on_train
+    report = run(root, asset, plan, plan.key)
     write_record(output, report)
     return verify_screen(plan, report)
 

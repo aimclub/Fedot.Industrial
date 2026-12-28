@@ -12,7 +12,7 @@ from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 
 from benchmark.industrial.protocols.paper import identity
-from benchmark.industrial.protocols.paper_forecast_recipes import ARCHITECTURES, EPOCH_POLICY, Plan, grid
+from benchmark.industrial.protocols.paper_forecast_recipes import ARCHITECTURES, EPOCH_POLICY, ORDERED_REPLAY, Plan, grid
 from fedot_ind.neural.training import TrainingPlan, TrainingSession
 from .paper_exact_weights import ROLES, ExactWeightStore, FitEvidence, WeightKey, check_cancelled, prefix_digest
 
@@ -101,6 +101,10 @@ def _model_for_run(family, plan, device):
         if devices:
             torch.cuda.default_generators[device.index].manual_seed(plan.seed)
         model, criterion = _network(family, plan.context, plan.horizon)
+        if plan.fit_profile != 'native' and family != 'deepar':
+            from .paper_ordered_windows import replace_convolutions
+
+            replace_convolutions(model)
         return model.to(device), criterion.to(device)
 
 
@@ -113,13 +117,23 @@ def _new_run(history, family, plan, recipe, device, epochs, *, initialize=None):
     x, y = x_scale.normalize(past, device), y_scale.normalize(target, device)
     # DeepAR receives the preceding target only during teacher-forced training.
     inputs = torch.cat((x, y[:, :-1]), dim=1) if raw else x[:, None, :]
-    batches = DataLoader(TensorDataset(inputs, y), batch_size=recipe.batch_size, shuffle=False, drop_last=False,
-                         generator=torch.Generator().manual_seed(plan.seed))
+    if plan.fit_profile != 'native':
+        from .paper_ordered_windows import ordered_batches
+
+        batches = ordered_batches(inputs, y, recipe.batch_size)
+    else:
+        batches = DataLoader(TensorDataset(inputs, y), batch_size=recipe.batch_size, shuffle=False, drop_last=False,
+                             generator=torch.Generator().manual_seed(plan.seed))
     model, criterion = _model_for_run(family, plan, device)
     if initialize is not None:
         initialize(model)
     optimizer = torch.optim.AdamW(model.parameters(), lr=recipe.learning_rate)
-    session = TrainingSession(TrainingPlan(epochs), model, optimizer, criterion, batches)
+    train_model = model
+    if plan.fit_profile == ORDERED_REPLAY:
+        from .paper_ordered_windows import RecordedTraining
+
+        train_model = RecordedTraining(model, batches[0][0])
+    session = TrainingSession(TrainingPlan(epochs), train_model, optimizer, criterion, batches)
     return _Run(model, optimizer, session, x_scale, y_scale, len(windows), len(batches), raw, device)
 
 
@@ -197,6 +211,8 @@ def fit_full_prefix(history, plan, family, recipe):
     """Return one point forecast and a scalar trace, never a trained state."""
     state, trace = _fit_state(history, plan, family, recipe, _device(plan))
     trace['device'] = str(next(state.model.parameters()).device)
+    if plan.fit_profile != 'native':
+        trace['fit_profile'] = plan.fit_profile
     return state.predict(history[None, -plan.context:])[0], trace
 
 
@@ -231,10 +247,13 @@ def _numerics(device):
 
 def _weight_key(prefix, plan, family, recipe, role, device):
     _, width, depth = ARCHITECTURES[family]
+    architecture = dict(family=family, width=width, depth=depth, version=1)
+    if plan.fit_profile != 'native':
+        architecture['fit_profile'] = plan.fit_profile
     return WeightKey(task=plan.task, role=role, train_sha256=plan.train_sha256,
                      split_sha256=identity(dict(screening=plan.screening, assessment=plan.assessment)),
                      prefix_sha256=prefix_digest(prefix), cutoff=len(prefix), family=family,
-                     architecture_sha256=identity(dict(family=family, width=width, depth=depth, version=1)),
+                     architecture_sha256=identity(architecture),
                      inputs_sha256=identity(dict(representation='raw_univariate@1', dtype='float32')),
                      context=plan.context, horizon=plan.horizon, recipe=recipe, seed=plan.seed,
                      epoch_policy_sha256=identity(EPOCH_POLICY), runtime_sha256=plan.runtime_sha256,

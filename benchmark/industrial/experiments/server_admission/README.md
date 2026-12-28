@@ -45,6 +45,19 @@ with pathlib paths. This verifies organizer metadata, Git blob IDs and the
 frozen panel. Keep its returned digest separately. Set the approved thread
 limits before launching workers. Do not edit the runtime while screening.
 
+For the explicit two-worker admission use
+`prepare(source, output, fit_profile='ordered-cuda-replay@1')` instead.
+This keeps the native profile unchanged and requires a **new** cohort pin.
+First verify ordered temporal projections, full and partial batches, and
+independent fresh refits on the target GPU as described in the
+[screening protocol](screening.md). During screening two processes share one
+grant, with at most 4 GiB of reported peak allocation per worker. M36763
+runs first. The 900-second limit applies to summed measured fit times per
+arm, including the selected models' assessment, not to concurrent wall
+time. Both arms use the same pool. Each timed M4 packet still has one
+Dask worker. There is no automatic production fallback: see the separate
+[short-history proposal](../../protocols/paper_m4_short.md).
+
 From the repository, with the project and pinned dependencies on PYTHONPATH:
 
 ```text
