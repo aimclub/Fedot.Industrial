@@ -40,11 +40,11 @@ class HybridTarget(NamedTuple):
     suffix: torch.Tensor
     valid: torch.Tensor
 
-    def validate(self, size: int, fit: torch.Tensor, checkpoint: torch.Tensor) -> None:
+    def validate(self, size: int, fit: torch.Tensor, checkpoint: torch.Tensor, *, device: torch.device) -> None:
         if not isinstance(self.suffix, torch.Tensor) or not isinstance(self.valid, torch.Tensor):
             raise TypeError("Hybrid requires suffix and eligibility tensors")
-        if self.suffix.device.type != "cpu" or self.valid.device.type != "cpu":
-            raise ValueError("Hybrid targets must be on CPU")
+        if self.suffix.device != device or self.valid.device != device:
+            raise ValueError("Hybrid targets must be on the same device as the prefixes")
         if self.suffix.ndim != 2 or len(self.suffix) != size or not self.suffix.shape[1]:
             raise ValueError("Expected a TRAIN suffix of shape [rows, horizon] with positive horizon")
         if self.suffix.dtype not in (torch.float32, torch.float64):
@@ -261,7 +261,7 @@ def fit_interval_fusion(
     if mode is IntervalTrainingMode.hybrid:
         if not isinstance(hybrid_target, HybridTarget):
             raise TypeError("Hybrid requires a HybridTarget")
-        hybrid_target.validate(len(values), fit, checkpoint)
+        hybrid_target.validate(len(values), fit, checkpoint, device=values.device)
     elif hybrid_target is not None:
         raise ValueError("Only Hybrid accepts a TRAIN suffix")
 

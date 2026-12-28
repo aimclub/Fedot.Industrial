@@ -144,7 +144,8 @@ def test_hybrid_checks_target_contract(data):
             _fit(x, visible, HybridTarget(suffix, invalid))
     with pytest.raises(TypeError, match="tensors"):
         _fit(x, visible, HybridTarget(suffix, None))
-    with pytest.raises(ValueError, match="CPU"):
-        _fit(x, visible, HybridTarget(suffix.to("meta"), valid))
+    for target in (HybridTarget(suffix.to("meta"), valid), HybridTarget(suffix, valid.to("meta"))):
+        with pytest.raises(ValueError, match="same device"):
+            _fit(x, visible, target)
     with pytest.raises(TypeError, match="floating"):
         _fit(x, visible, HybridTarget(suffix.long(), valid))
