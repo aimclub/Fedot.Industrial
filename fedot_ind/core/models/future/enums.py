@@ -70,3 +70,17 @@ class IntervalClassifierHead(str, Enum):
     logistic = "logistic"
     centroid = "centroid"
     linear = "linear"
+
+
+class IntervalForecastHead(str, Enum):
+    """Regressors that predict the whole horizon from frozen interval tokens."""
+
+    huber_ridge = "huber_ridge"
+    ridge = "ridge"
+
+
+class IntervalForecastProtocol(str, Enum):
+    """Scale and regularization conventions for FUTURE forecasts."""
+
+    joint = "joint"
+    history = "history"

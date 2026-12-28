@@ -30,6 +30,11 @@ def _normalize(values: torch.Tensor, visible: torch.Tensor):
     observed = values.masked_fill(~visible, 0)
     count = visible.sum(-1, keepdim=True).clamp_min(1)
     center = observed.sum(-1, keepdim=True) / count
+    # Summing repeated values can shift the mean enough to create a false scale.
+    # amin shares the gradient across ties. Empty rows keep their zero center.
+    low = values.masked_fill(~visible, torch.inf).amin(-1, keepdim=True)
+    high = values.masked_fill(~visible, -torch.inf).amax(-1, keepdim=True)
+    center = torch.where(low == high, low, center)
     centered = (observed - center).masked_fill(~visible, 0)
     variance = centered.square().sum(-1, keepdim=True) / count
     # Even a discarded sqrt(0) can produce NaN gradients during backward.

@@ -60,6 +60,20 @@ def test_flat_missing_and_small_scales_remain_distinct_from_divisor():
     assert result.indices.flatten().tolist() == [-1] * 4 + [0] + [-1] * 7 + [1] + [-1] * 3
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_masked_flat_prefix_keeps_exact_center_and_distributes_gradients(dtype):
+    values = torch.full((1, 49), 100.3, dtype=dtype)
+    values[:, 0] = torch.nan
+    visible = torch.isfinite(values)
+    result = prepare_intervals(values.requires_grad_(), visible)
+    assert result.center.item() == values[0, 1].item()
+    assert result.scale.item() == 0
+    assert result.divisor.item() == 1
+    assert result.normalized.count_nonzero() == 0
+    result.center.sum().backward()
+    torch.testing.assert_close(values.grad, visible.to(dtype) / 48)
+
+
 @pytest.mark.parametrize("dtype, delta", [(torch.float32, 1e-23), (torch.float64, 1e-200)])
 def test_tiny_deviations_keep_nonzero_scale_and_unit_divisor(dtype, delta):
     values = torch.tensor([[-delta, delta, 7.], [0., 0., 0.]], dtype=dtype)
