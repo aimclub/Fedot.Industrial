@@ -76,7 +76,8 @@ def prepare(source, output):
             lengths[name] = len(array)
             assets[name] = sha256(path.read_bytes()).hexdigest()
             if name in ids:
-                entries[name] = dict(length=len(array), sha256=assets[name], train_git_blob=GROUPS[group].train_git_blob)
+                entries[name] = dict(length=len(array), sha256=assets[name],
+                                     train_git_blob=GROUPS[group].train_git_blob)
         horizon, season = M4_GROUPS[group]
         name = select(group, ids, lengths)
         screening, assessment = origins(lengths[name], horizon)

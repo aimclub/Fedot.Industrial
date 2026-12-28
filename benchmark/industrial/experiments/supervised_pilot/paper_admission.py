@@ -146,7 +146,7 @@ def run_case(root, directory, case, batch, weights, environment, *, control=None
     results, traces, receipts, vectors = {}, {}, [], {}
     if graphs:
         packet, stages, recipe = execute_admission(tuple(graphs.values()), fold, item.classes, SEED, GPU,
-                                                 worker_memory=worker_memory)
+                                                   worker_memory=worker_memory)
         write_record(directory / 'dask.json', dict(stages=list(map(asdict, stages)), recipe=asdict(recipe)))
         results = dict(zip(methods, packet, strict=True))
     for trial in plan['trials']:
