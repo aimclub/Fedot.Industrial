@@ -11,16 +11,22 @@ def operator_source(plan, lane, name):
     if source is not None:
         fields = {'sha256', 'runtime', 'plan_sha256'}
         if lane == 'tsc':
+            from ..supervised_pilot.tsc_v3_official import SEEDS
             fields.add('checkpoint_sha256')
+            seeds = [job['seed'] for job in plan['tsc']['jobs']
+                     if job['dataset'] == name and type(job['seed']) is int and job['seed'] in SEEDS]
+        else:
+            seeds = [plan['seed']]
         if (set(source) != fields | {'seed'} or any(not _is_digest(source[k]) for k in fields)
-                or type(source['seed']) is not int or source['seed'] != plan['seed']):
+                or type(source['seed']) is not int or seeds.count(source['seed']) != 1):
             raise ValueError('Expected explicit operator snapshot pins')
     return source
 
 
 def read_stop(folder, source, name, seed):
     previous = read(folder / 'stop.json', source['sha256'])
-    if (previous['dataset'] != name or previous['seed'] != seed or source['seed'] != seed
+    if (previous['dataset'] != name or type(previous['seed']) is not int
+            or previous['seed'] != seed or source['seed'] != seed
             or previous['status'] != 'interrupted_by_operator' or previous['official_test_used'] is not False
             or previous['runtime'] != source['runtime'] or previous['plan_sha256'] != source['plan_sha256']):
         raise ValueError('Incompatible operator stop')
