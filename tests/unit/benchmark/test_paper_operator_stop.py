@@ -10,12 +10,13 @@ from benchmark.industrial.experiments.paper_series import calibration, campaign,
 from benchmark.industrial.experiments.paper_series.budget import tser_budget
 from benchmark.industrial.experiments.paper_series.gpu_profile import TscExecution
 from benchmark.industrial.experiments.paper_series.locks import save
-from benchmark.industrial.experiments.paper_series.operator_stop import checkpoint_inventory
+from benchmark.industrial.experiments.paper_series.operator_stop import checkpoint_inventory, operator_source
 from benchmark.industrial.experiments.paper_series.tser_scaling import TserExecution
 from benchmark.industrial.experiments.supervised_pilot import execution, tsc_v3_search as search
 from benchmark.industrial.experiments.supervised_pilot.search_journal import SearchJournal
 from benchmark.industrial.experiments.supervised_pilot.training import TrainingHyperparameters
-from fedot_ind.core.optimizer.evaluation.contracts import ExecutionResult, ExecutionStatus
+from fedot_ind.core.optimizer.evaluation.contracts import ExecutionError, ExecutionResult, ExecutionStatus
+from fedot_ind.core.optimizer.evaluation.dask_executor import DaskAttempt
 
 
 def grid():
@@ -33,13 +34,15 @@ def success(key):
     return ExecutionResult(key, ExecutionStatus.SUCCEEDED, 3., dict(folds=[fold], loss=1.))
 
 
-def test_interrupted_calibration_only_submits_pending_even_after_second_stop(tmp_path, monkeypatch):
+@pytest.mark.parametrize('lose_history', [False, True])
+def test_interrupted_calibration_only_submits_pending_even_after_second_stop(tmp_path, monkeypatch, lose_history):
     seen = []
     monkeypatch.setattr(execution, 'calibration_jobs', lambda *a, **k: (grid(), ['alias']))
 
     def submit(plan, payloads, **options):
         seen.append([t.candidate_id for t in plan.tasks])
         key = seen[-1][0]
+        options['on_attempt'](DaskAttempt(key, 1, 'w', ExecutionStatus.SUCCEEDED))
         options['on_success'](success(key))
         raise KeyboardInterrupt
 
@@ -53,6 +56,12 @@ def test_interrupted_calibration_only_submits_pending_even_after_second_stop(tmp
     with pytest.raises(KeyboardInterrupt):
         call()
     assert not (tmp_path / 'recipes.json').exists()
+    if lose_history:
+        execution.write_record(tmp_path / 'calibration-checkpoint' / 'sessions.json', [])
+        with pytest.raises(ValueError, match='Missing successful calibration attempt'):
+            call()
+        assert seen == [['a', 'b']]
+        return
     for change in (dict(runtime='b' * 64), dict(role='other'), dict(development='other'),
                    dict(profile=TserExecution(2))):
         with pytest.raises(ValueError, match='incompatible'):
@@ -61,7 +70,47 @@ def test_interrupted_calibration_only_submits_pending_even_after_second_stop(tmp
         call()
     assert call()['recipes']['cnn']['learning_rate'] == .001
     assert seen == [['a', 'b'], ['b']]
-    assert execution.read_record(tmp_path / 'calibration.json')['resumed'] == ['a', 'b']
+    receipt = execution.read_record(tmp_path / 'calibration.json')
+    assert receipt['resumed'] == ['a', 'b']
+    assert [(a['session'], a['candidate_id']) for a in receipt['attempts']] == [(1, 'a'), (2, 'b')]
+    assert len(receipt['sessions']) == 2
+    assert receipt['elapsed_seconds'] == sum(s['elapsed_seconds'] for s in receipt['sessions'])
+
+
+def test_terminal_calibration_failure_preserves_evidence_and_blocks_resubmission(tmp_path, monkeypatch):
+    monkeypatch.setattr(execution, 'calibration_jobs', lambda *a, **k: (grid(), []))
+    error = ExecutionError('LostWorker', 'worker disconnected')
+    failure = ExecutionResult('b', ExecutionStatus.WORKER_FAILED, 1., error=error)
+
+    def submit(plan, payloads, **options):
+        options['on_attempt'](DaskAttempt('a', 1, 'w', ExecutionStatus.SUCCEEDED))
+        options['on_success'](success('a'))
+        options['on_attempt'](DaskAttempt('b', 1, 'w', failure.status, error))
+        return [success('a'), failure]
+
+    def call():
+        return calibration.calibrate_tser(SimpleNamespace(max_workers=1), None, tmp_path,
+                                          tser_budget(calibration=True), 42, 'train', runtime='a' * 64,
+                                          role_pin='roles', accelerator=TserExecution().accelerator())
+
+    monkeypatch.setattr(supervised.staged, 'execute_pilot_stages', submit)
+    with pytest.raises(RuntimeError, match='Incomplete'):
+        call()
+    path = tmp_path / 'calibration.json'
+    original = path.read_bytes()
+    assert execution.read_record(path)['attempts'][-1]['error'] == asdict(error)
+    forbidden = Mock(side_effect=AssertionError)
+    monkeypatch.setattr(supervised.staged, 'execute_pilot_stages', forbidden)
+    monkeypatch.setattr(campaign.subprocess, 'run', forbidden)
+    pin = save(tmp_path / 'roles.json', dict(split='s'))
+    save(tmp_path / 'roles-pin.json', dict(plan='p', dataset='Example', sha256=pin))
+    with pytest.raises(ValueError, match='terminal calibration'):
+        call()
+    with pytest.raises(ValueError, match='terminal calibration'):
+        campaign.tser_search(tmp_path, 'p', 'Example', tmp_path, dict(splits={'Example': 's'}))
+    forbidden.assert_not_called()
+    assert path.read_bytes() == original
+    assert not (tmp_path / 'recipes.json').exists()
 
 
 def origin():
@@ -103,13 +152,14 @@ def test_manual_snapshot_requires_separate_proof(tmp_path, bad):
         assert list(kept) == ['a']
 
 
-@pytest.mark.parametrize('bad', [None, 'batch', 'order', 'probabilities', 'inventory', 'gap'])
-def test_tsc_replays_a_pinned_partial_generation_into_a_different_journal(tmp_path, bad):
+@pytest.mark.parametrize('seed', [42, 123])
+@pytest.mark.parametrize('bad', [None, 'batch', 'order', 'probabilities', 'inventory', 'gap', 'seed'])
+def test_tsc_replays_a_pinned_partial_generation_into_a_different_journal(tmp_path, bad, seed):
     space = search.TscSpace(1, 46)
-    profile = search.search_profile(space, 42, dict(dataset='Example', classes=('a', 'b'), batch=16), 30)
+    profile = search.search_profile(space, seed, dict(dataset='Example', classes=('a', 'b'), batch=16), 30)
     folder = tmp_path / 'prior'
     journal = SearchJournal(folder / 'checkpoint', origin()['runtime'])
-    graphs = tuple(p.graph for p in search._proposals(space, 0, 42, (), {}, set()))
+    graphs = tuple(p.graph for p in search._proposals(space, 0, seed, (), {}, set()))
     keys = [g.key for g in graphs]
     probs = [[0., 1.], [0., 1.]] if bad == 'probabilities' else [[1., 0.], [0., 1.]]
     saved = dict(probabilities=probs, balanced_accuracy=1., labels=['a', 'b'], keys=[0, 1])
@@ -117,11 +167,15 @@ def test_tsc_replays_a_pinned_partial_generation_into_a_different_journal(tmp_pa
         packet = journal.generation(0, graphs[::-1] if bad == 'order' else graphs)
         packet.record(ExecutionResult(keys[0], ExecutionStatus.SUCCEEDED, 2., dict(folds=[saved], loss=0.)))
     pins, checksum = checkpoint_inventory(journal.directory)
-    record = dict(**stop(), verified=[dict(index=0, candidates=10, saved=1)],
+    other_seed = 123 if seed == 42 else 42
+    record = dict(stop(), seed=other_seed if bad == 'seed' else seed, verified=[dict(index=0, candidates=10, saved=1)],
                   generation_0_missing=[] if bad == 'gap' else keys[1:], binding_sha256=pins['search-binding.json'],
                   reuse=1, remaining_within_seed=249)
-    source = dict(**origin(), sha256=save(folder / 'stop.json', record),
+    source = dict(origin(), seed=seed, sha256=save(folder / 'stop.json', record),
                   checkpoint_sha256=checksum if bad != 'inventory' else '0' * 64)
+    plan = dict(seed=42, inputs=dict(operator_resume=dict(tsc={'Example': source})),
+                tsc=dict(jobs=[dict(dataset='Example', seed=s) for s in (42, 123)]))
+    assert operator_source(plan, 'tsc', 'Example') == source
     if bad == 'batch':
         profile['batch'] = 64
     folds = [SimpleNamespace(score=SimpleNamespace(rows=np.arange(2), target=np.array(['a', 'b'])))]
@@ -136,6 +190,48 @@ def test_tsc_replays_a_pinned_partial_generation_into_a_different_journal(tmp_pa
         checkpoint = dest.generation(0, graphs)
         assert [k for k in keys if checkpoint.load(k) is None] == keys[1:]
         assert checkpoint_inventory(journal.directory)[1] == checksum
+
+
+@pytest.mark.parametrize('seed', [42, 123, 111, True, 123.0])
+def test_tsc_rejects_seed_not_scheduled_for_this_dataset(seed):
+    source = dict(origin(), seed=seed, sha256='d' * 64, checkpoint_sha256='e' * 64)
+    plan = dict(seed=42, inputs=dict(operator_resume=dict(tsc={'Example': source})),
+                tsc=dict(jobs=[dict(dataset='Other', seed=42), dict(dataset='Other', seed=123)]))
+    with pytest.raises(ValueError, match='snapshot'):
+        operator_source(plan, 'tsc', 'Example')
+
+
+def test_tsc_recovery_binds_only_second_seed_and_preserves_completed_first(tmp_path, monkeypatch):
+    output = tmp_path / 'tsc' / 'Example'
+    (output / 'prior').mkdir(parents=True)
+    pin = save(output / 'prior' / 'stop.json', dict(stop(), seed=123))
+    source = dict(origin(), seed=123, sha256=pin, checkpoint_sha256='e' * 64)
+    plan = dict(runtime='c' * 64, inputs=dict(ucr=str(tmp_path), operator_resume=dict(tsc={'Example': source})),
+                seed=42, ucr=dict(datasets=[dict(dataset='Example')]),
+                tsc=dict(jobs=[dict(dataset='Example', seed=s) for s in (42, 123)]),
+                profile=dict(tsc=asdict(TscExecution().admission())))
+    space = search.TscSpace(1, 46)
+    save(output / 'train-request.json', dict(plan='p', lane='tsc', dataset='Example', runtime=plan['runtime']))
+    binding = dict(dataset='Example', classes=['a', 'b'], batch=16)
+    first = output / '42' / 'search.json'
+    first.parent.mkdir()
+    saved = dict(search.search_profile(space, 42, binding, 30), runtime_sha256=plan['runtime'], status='complete')
+    save(first, saved)
+    original = first.read_bytes()
+    seen = []
+
+    def replay(directory, entry, folder, seed, *, profile, source):
+        seen.append((seed, source))
+        if seed == 42:
+            journal = SearchJournal(folder / '42' / 'checkpoint', plan['runtime'])
+            search.run_search(space, folder / '42', journal, seed=seed, binding=binding, budget=30,
+                              batch=Mock(side_effect=AssertionError))
+
+    monkeypatch.setattr(supervised, 'tsc_search', replay)
+    monkeypatch.setattr(supervised, 'freeze_tsc', lambda *a, **k: dict(dataset='Example'))
+    campaign.supervised_item(tmp_path, 'p', plan, 'tsc', 'Example', output, True)
+    assert seen == [(42, None), (123, source)]
+    assert first.read_bytes() == original
 
 
 @pytest.mark.parametrize('marker', [None, 'freeze', 'terminal', 'score-start', 'score', 'timeout'])

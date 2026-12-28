@@ -154,9 +154,12 @@ def tser_search(directory, pin, name, output, plan):
     if roles['split'] != plan['splits'][name]:
         raise ValueError('Changed TSER development split')
     for action in ('calibrate', 'search'):
-        if action == 'calibrate' and (output / 'calibration-seal.json').exists():
-            check_calibration(output, pin, role_pin)
-            continue
+        if action == 'calibrate':
+            if (output / 'calibration-seal.json').exists():
+                check_calibration(output, pin, role_pin)
+                continue
+            from .calibration_log import check_reentry
+            check_reentry(output)
         cmd = task_command(directory, pin, action, 'tser', name, role_pin)
         profile = 'tser_calibration' if action == 'calibrate' else 'tser_search'
         subprocess.run(cmd, check=True, timeout=plan['profile'][profile]['process_seconds'])
@@ -225,6 +228,9 @@ def supervised_item(directory, pin, plan, lane, name, output, resume):
         write_record(binding, expected)
     if lane == 'tsc':
         from .supervised import freeze_tsc, tsc_search
+        if source:
+            from .operator_stop import read_stop
+            read_stop(output / 'prior', source, name, source['seed'])
         profile = tsc_profile(plan)
         ucr = Path(plan['inputs']['ucr'])
         entry, = [r for r in plan['ucr']['datasets'] if r['dataset'] == name]

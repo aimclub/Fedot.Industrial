@@ -37,7 +37,7 @@ def _batch_options(accelerator, stages):
 
 
 def _batch(session, jobs, budget, seed, deadline, evaluator, attempts, *, accelerator=None, stage_attempts=None,
-           on_success=None, on_stage=None, candidate_limits=None):
+           on_success=None, on_stage=None, on_attempt=None, candidate_limits=None):
     from fedot_ind.core.optimizer.evaluation.contracts import EvaluationTask
     from fedot_ind.core.optimizer.evaluation.dask_config import DaskEvaluationPlan
     from fedot_ind.core.optimizer.evaluation.dask_executor import execute_dask_plan
@@ -49,6 +49,12 @@ def _batch(session, jobs, budget, seed, deadline, evaluator, attempts, *, accele
                               task_timeout_seconds=limits,
                               exclude_accelerator_queue=getattr(budget, 'exclude_accelerator_queue', False))
     payloads = tuple((task, job) for task, (_, job) in zip(tasks, jobs, strict=True))
+
+    def record_attempt(item):
+        attempts.append(item)
+        if on_attempt is not None:
+            on_attempt(item)
+
     if accelerator is not None:
         from .staged import execute_pilot_stages
         if evaluator is not evaluate:
@@ -60,9 +66,9 @@ def _batch(session, jobs, budget, seed, deadline, evaluator, attempts, *, accele
                 on_stage(item)
 
         return execute_pilot_stages(plan, payloads, session=session, accelerator=accelerator,
-                                    on_attempt=attempts.append, on_stage=record_stage, on_success=on_success)
+                                    on_attempt=record_attempt, on_stage=record_stage, on_success=on_success)
     return execute_dask_plan(plan, payloads, partial(_evaluate_payload, evaluator),
-                             session=session, on_attempt=attempts.append, on_success=on_success)
+                             session=session, on_attempt=record_attempt, on_success=on_success)
 
 
 def _restore_fold(panel, fold):
@@ -123,13 +129,16 @@ def calibration_jobs(data, receipt_sha256, *, device, regression, policy_for_siz
     return jobs, aliases
 
 
-def calibration_batch(session, jobs, budget, seed, deadline, evaluator, accelerator, *, on_stage=None, on_success=None):
+def calibration_batch(session, jobs, budget, seed, deadline, evaluator, accelerator, *,
+                      on_stage=None, on_success=None, on_attempt=None):
     attempts, stages = [], []
     options = _batch_options(accelerator, stages)
     if on_stage is not None:
         options['on_stage'] = on_stage
     if on_success is not None:
         options['on_success'] = on_success
+    if on_attempt is not None:
+        options['on_attempt'] = on_attempt
     results = _batch(session, tuple(jobs.items()), budget, seed, deadline, evaluator, attempts, **options)
     if [r.candidate_id for r in results] != list(jobs):
         raise ProtocolError('Calibration tasks differ from the requested grid')

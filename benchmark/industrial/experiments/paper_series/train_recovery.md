@@ -15,7 +15,11 @@ fresh working directory instead of guessing the split.
   coordinator lock. Check the grid order, aliases and TRAIN predictions
   before reuse. Publish recipes only for the complete grid. A manual stop
   is not a timeout. No optimizer state for a partially trained model is
-  implied; incomplete jobs restart from scratch.
+  implied; incomplete jobs restart from scratch. Each local submission
+  session records attempts (including worker errors) and elapsed time.
+  The total covers those sessions only, excluding downtime and imported
+  history. A checkpoint needs its corresponding successful attempt.
+  A failed calibration receipt cannot be overwritten by `resume-train`.
 * Importing the older operator snapshot is a separate, explicit trust
   decision, not a bypass for a failed runtime check. Prepare a **new**
   pinned campaign. In its input config set `operator_resume[lane][dataset]`
@@ -25,7 +29,9 @@ fresh working directory instead of guessing the split.
   Authorize these pins only from an independently verified snapshot.
   TSER expects operator-stop.v1 and an identical roles digest. TSC checks
   the checkpoint inventory, old binding, each generation and its saved
-  predictions. Never mix new adaptive batches into an old seed.
+  predictions. The TSC seed must belong to exactly one job for that
+  dataset (42 or 123); only that job consumes the import. The TSER seed
+  remains bound to the campaign. Never mix new adaptive batches into an old seed.
 * Initial and recovered work is linked to its source. Importing does not
   declare two runtimes numerically equivalent. No raw predictions, data
   or checkpoints belong in Git.

@@ -6,10 +6,11 @@ from math import isclose, isfinite
 from time import monotonic
 
 from ..supervised_pilot import execution
-from ..supervised_pilot.data import canonical_bytes, digest
+from ..supervised_pilot.data import digest
 from ..supervised_pilot.regression import score_regression
 from ..supervised_pilot.runtime import evaluate
 from ..supervised_pilot.search_journal import SearchJournal
+from .calibration_log import check_attempt, check_reentry, include_sessions, record_session, sessions_for
 from .locks import read
 from .operator_stop import read_stop
 from .tser_scaling import TserExecution
@@ -103,6 +104,7 @@ def calibrate_tser(session, data, output, budget, seed, receipt_sha256, *, accel
         journal = SearchJournal(output / 'calibration-checkpoint', runtime)
         guard = journal.session(binding)
     with guard:
+        check_reentry(output)
         return _complete_grid(session, output, budget, seed, receipt_sha256, accelerator, profile,
                               jobs, aliases, kept, previous, prior, source, journal)
 
@@ -113,6 +115,7 @@ def _complete_grid(session, output, budget, seed, receipt_sha256, accelerator, p
         return journal.directory / (digest(key.encode()) + '.json')
 
     stages = [row for row in previous.get('stages', ()) if row['candidate_id'] in kept]
+    history = sessions_for(journal, jobs) if journal else []
     if journal is not None:
         for key in jobs:
             if not path(key).exists():
@@ -121,6 +124,7 @@ def _complete_grid(session, output, budget, seed, receipt_sha256, accelerator, p
             if key in kept or any(s['candidate_id'] != key for s in saved['stages']):
                 raise ValueError('Conflicting calibration checkpoints')
             _check_success(saved['result'], key, jobs[key], accelerator.fit_profile)
+            check_attempt(history, saved.get('session'), key)
             kept[key] = saved['result']
             stages.extend(saved['stages'])
     pending = {key: job for key, job in jobs.items() if key not in kept}
@@ -133,26 +137,34 @@ def _complete_grid(session, output, budget, seed, receipt_sha256, accelerator, p
         row = asdict(result)
         _check_success(row, key, pending[key], accelerator.fit_profile)
         events = [s for s in fresh_stages if s['candidate_id'] == key]
-        execution.write_record(path(key), dict(result=row, stages=events))
+        check_attempt(history, len(history), key)
+        execution.write_record(path(key), dict(result=row, stages=events, session=len(history)))
 
     fresh = dict(results=[], stages=[], attempts=[])
     started = monotonic()
     with (output / 'calibration-timing.jsonl').open('a' if journal else 'x', encoding='utf-8') as stream:
         def record(stage):
             line = dict(elapsed_seconds=monotonic() - started, **asdict(stage))
+            if journal:
+                line['session'] = len(history)
             fresh_stages.append(asdict(stage))
             print(json.dumps(line, allow_nan=False), file=stream, flush=True)
 
         if pending:
-            fresh = execution.calibration_batch(session, pending, budget, seed, None, evaluate, accelerator,
-                                                on_stage=record, on_success=persist if journal else None)
+            with record_session(journal, history) if journal else nullcontext() as attempt:
+                fresh = execution.calibration_batch(session, pending, budget, seed, None, evaluate, accelerator,
+                                                    on_stage=record, on_success=persist if journal else None,
+                                                    on_attempt=attempt)
     results = {**kept, **{row['candidate_id']: row for row in fresh['results']}}
     receipt = dict(development_sha256=receipt_sha256, aliases=aliases, seed=seed, prior=prior,
                    elapsed_seconds=monotonic() - started, results=[results[key] for key in jobs])
     receipt['stages'] = stages + fresh['stages']
-    receipt['attempts'] = [r for r in previous.get('attempts', ()) if r['candidate_id'] in kept] + fresh['attempts']
+    receipt['attempts'] = [r for r in previous.get('attempts', ()) if r['candidate_id'] in kept]
     if journal:
+        include_sessions(receipt, history)
         receipt.update(operator_source=source, resumed=[key for key in jobs if key in kept])
+    else:
+        receipt['attempts'].extend(fresh['attempts'])
     if profile != TserExecution():
         receipt['tser_execution'] = asdict(profile)
     if any(row['status'] != 'succeeded' for row in receipt['results']):
