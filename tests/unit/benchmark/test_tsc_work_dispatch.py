@@ -464,7 +464,8 @@ def test_measured_short_batch_isolates_failed_logical_task(monkeypatch, packet):
 
 @pytest.mark.parametrize('shared', [False, True])
 @pytest.mark.parametrize('unbounded', [False, True])
-def test_search_uses_opt_in_mode_and_binds_its_checkpoint(monkeypatch, tmp_path, packet, shared, unbounded):
+@pytest.mark.parametrize('capture', [False, True])
+def test_search_uses_opt_in_mode_and_binds_its_checkpoint(monkeypatch, tmp_path, packet, shared, unbounded, capture):
     task, job = packet[0][0]
     deadlines = (None, None) if unbounded else (900, 1200)
     config = GpuAdmission('cuda:0', 3, 2, 200, 100, *deadlines)
@@ -481,7 +482,8 @@ def test_search_uses_opt_in_mode_and_binds_its_checkpoint(monkeypatch, tmp_path,
 
     monkeypatch.setattr(tsc_v3_search, 'DaskEvaluationSession', session)
 
-    def fake_search(space, output, journal, *, seed, binding, batch, budget):
+    def fake_search(space, output, journal, *, seed, binding, batch, budget, capture_scalar_clock):
+        assert capture_scalar_clock is capture
         assert binding.get('dask_mode') == (mode.value if shared else None)
         assert seed == 42 and budget == 30
         return batch((job.graph,), lambda row: None)
@@ -507,6 +509,8 @@ def test_search_uses_opt_in_mode_and_binds_its_checkpoint(monkeypatch, tmp_path,
     monkeypatch.setattr(tsc_v3_search, 'execute_pilot_stages', candidate_executor)
     monkeypatch.setattr(tsc_v3_search, 'execute_tsc_work', shared_executor)
     options = dict(dask_mode=mode) if shared else {}
+    if capture:
+        options['capture_scalar_clock'] = True
     result = tsc_v3_search.run_on_development(tmp_path, 'receipt', tmp_path, config, 42, 30, **options)
     assert result == (mode.value if shared else 'candidate')
 
