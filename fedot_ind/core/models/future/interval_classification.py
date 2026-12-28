@@ -2,6 +2,9 @@
 
 from dataclasses import dataclass
 from itertools import product
+from math import isfinite
+from numbers import Integral, Real
+from secrets import randbits
 
 import numpy as np
 import torch
@@ -16,9 +19,27 @@ from torch.nn import functional as F
 from .enums import IntervalClassifierHead as Head, IntervalReadout as Readout
 from .interval_readout import FIXED_READOUTS, IntervalFeatures, frozen_tokens
 
-_POOL_SEED = 42  # Fixed in v2 even when the fold seed changes.
-_POOL_STEPS = 45
-_POOL_L2 = 0.01
+
+@dataclass(frozen=True)
+class PoolingConfig:
+    """Training settings for uniform and content pooling, independent of the fold seed."""
+
+    seed: int | None = 42
+    max_iter: int = 45
+    l2: float = 0.01
+
+    def __post_init__(self):
+        if self.seed is not None:
+            if (isinstance(self.seed, bool) or not isinstance(self.seed, Integral)
+                    or not -(2**63) <= int(self.seed) < 2**64):
+                raise ValueError("seed must be a valid PyTorch integer seed or None")
+            object.__setattr__(self, "seed", int(self.seed))
+        if isinstance(self.max_iter, bool) or not isinstance(self.max_iter, Integral) or self.max_iter < 1:
+            raise ValueError("max_iter must be a positive integer")
+        if isinstance(self.l2, bool) or not isinstance(self.l2, Real) or not isfinite(self.l2) or self.l2 < 0:
+            raise ValueError("l2 must be finite and nonnegative")
+        object.__setattr__(self, "max_iter", int(self.max_iter))
+        object.__setattr__(self, "l2", float(self.l2))
 
 
 def _logistic(labels, seed):
@@ -73,19 +94,19 @@ class _PoolClassifier(nn.Module):
 
 
 @torch.enable_grad()
-def _fit_pool(tokens, codes, method):
+def _fit_pool(tokens, codes, method, config: PoolingConfig):
     target = torch.as_tensor(codes, dtype=torch.long)
     weights = 1.0 / torch.bincount(target).to(tokens.dtype)
     with torch.random.fork_rng(devices=[]):
-        torch.default_generator.manual_seed(_POOL_SEED)
+        torch.default_generator.manual_seed(config.seed if config.seed is not None else randbits(64))
         model = _PoolClassifier(tokens, len(weights), method).to(tokens)
     train = model.normalize(tokens)
-    optimizer = torch.optim.LBFGS(model.parameters(), max_iter=_POOL_STEPS, line_search_fn="strong_wolfe")
+    optimizer = torch.optim.LBFGS(model.parameters(), max_iter=config.max_iter, line_search_fn="strong_wolfe")
 
     def closure():
         optimizer.zero_grad()
         penalty = sum(p.square().sum() for name, p in model.named_parameters() if name != "classifier.bias")
-        loss = F.cross_entropy(model(train), target, weight=weights) + _POOL_L2 * penalty
+        loss = F.cross_entropy(model(train), target, weight=weights) + config.l2 * penalty
         if not torch.isfinite(loss):
             raise ValueError("Non-finite pooling loss")
         loss.backward()
@@ -124,11 +145,17 @@ def fit_interval_classifier(
     readout: Readout | str = Readout.combined,
     head: Head | str = Head.ridge,
     seed: int = 42,
+    pooling_config: PoolingConfig | None = None,
 ) -> IntervalClassifier:
-    """Pass only labeled TRAIN tokens and their labels, in the same order."""
+    """Fit on labeled TRAIN rows only. The fold seed controls logistic CV, pooling_config controls linear heads."""
     readout, head = Readout(readout), Head(head)
     if (readout, head) not in CLASSIFICATION_PAIRS:
         raise ValueError(f"Incompatible readout and head: {readout.value}/{head.value}")
+    if pooling_config is not None:
+        if head is not Head.linear:
+            raise ValueError("pooling_config requires a linear head")
+        if not isinstance(pooling_config, PoolingConfig):
+            raise TypeError("Expected a PoolingConfig")
     train = frozen_tokens(tokens)
     labels = np.asarray(labels)
     if labels.shape != (len(train),):
@@ -139,7 +166,8 @@ def fit_interval_classifier(
     if len(classes) == 1:
         return IntervalClassifier(shape, classes, None)
     if head is Head.linear:
-        return IntervalClassifier(shape, classes, _fit_pool(train, codes, readout))
+        model = _fit_pool(train, codes, readout, pooling_config or PoolingConfig())
+        return IntervalClassifier(shape, classes, model)
 
     features = IntervalFeatures.fit(train, readout)
     x = features.transform(train)

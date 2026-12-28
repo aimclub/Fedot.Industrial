@@ -9,13 +9,19 @@
 
 ```python
 import torch
-from fedot_ind.core.models.future.interval_classification import fit_interval_classifier
+from fedot_ind.core.models.future.interval_classification import PoolingConfig, fit_interval_classifier
 
 # Для примера заменяем выход энкодера синтетическими токенами.
 tokens = torch.randn(12, 16, 8, generator=torch.Generator().manual_seed(17))
 labeled = [0, 2, 4, 6, 8, 9]
 model = fit_interval_classifier(tokens[labeled], ["a", "b"] * 3, readout="combined", head="ridge")
 assert model.predict(tokens[10:]).shape == (2,)
+
+pooled = fit_interval_classifier(
+    tokens[labeled], ["a", "b"] * 3, readout="content", head="linear",
+    pooling_config=PoolingConfig(seed=17, max_iter=30, l2=0.02),
+)
+assert pooled.predict(tokens[10:]).shape == (2,)
 ```
 
 Входы имеют тип `float32` или `float64`, все значения конечны. Число интервалов
@@ -46,11 +52,25 @@ assert model.predict(tokens[10:]).shape == (2,)
 При единственном примере в классе используется C = 10 без кросс-валидации.
 Обе головы балансируют веса классов. Для `centroid` используется NearestCentroid.
 
+## Настройка линейной головы
+
+Параметр `pooling_config` доступен для `uniform/linear` и `content/linear`.
+При его отсутствии действуют настройки v2. Для других голов передача
+конфигурации вызывает ошибку.
+
+| Поле PoolingConfig | По умолчанию | Назначение |
+|---|---:|---|
+| `seed` | 42 | Целое число в диапазоне PyTorch для инициализации линейного слоя. При `None` каждое обучение получает новый случайный seed |
+| `max_iter` | 45 | Положительный целочисленный лимит итераций L-BFGS с поиском шага strong Wolfe |
+| `l2` | 0,01 | Конечный неотрицательный коэффициент L2 для весов и q. Ноль отключает штраф |
+
+Аргумент `seed` функции `fit_interval_classifier` управляет разбиениями Logistic.
+Он не меняет `PoolingConfig.seed`. После инициализации головы восстанавливается
+состояние генератора PyTorch на CPU. Для воспроизводимости задавайте целый seed.
+
 Для `linear` среднее и стандартное отклонение считаются по объектам и времени
 для каждой координаты. При стандартном отклонении ≤ 10⁻⁶ делитель равен единице.
-Как в v2, локальная инициализация PyTorch использует seed 42. L-BFGS выполняет
-до 45 итераций с поиском шага strong Wolfe. Ошибка состоит из кросс-энтропии
-с весами, обратными частотам классов, и L2-штрафа 0,01 на веса и q.
+Ошибка состоит из кросс-энтропии с весами, обратными частотам классов, и L2-штрафа.
 Смещение классификатора в штраф не входит.
 
 ## Границы данных

@@ -8,7 +8,11 @@ import torch
 from sklearn.linear_model import LogisticRegression, LogisticRegressionCV
 
 from fedot_ind.core.models.future.enums import IntervalClassifierHead, IntervalReadout
-from fedot_ind.core.models.future.interval_classification import CLASSIFICATION_PAIRS, fit_interval_classifier
+from fedot_ind.core.models.future.interval_classification import (
+    CLASSIFICATION_PAIRS,
+    PoolingConfig,
+    fit_interval_classifier,
+)
 from fedot_ind.core.models.future.interval_readout import IntervalFeatures
 from fedot_ind.core.models.future.interval_ssl import fit_interval_fusion
 from fedot_ind.core.models.future.intervals import prepare_intervals
@@ -80,6 +84,51 @@ def test_logistic_uses_only_available_classes_and_examples():
     cv = fit_interval_classifier(x, [0, 1, 1, 1, 1, 0], head="logistic", seed=17)
     assert isinstance(cv.model, LogisticRegressionCV)
     assert cv.model.cv.n_splits == 2 and cv.model.cv.random_state == 17
+
+
+@pytest.mark.parametrize("readout", ["uniform", "content"])
+def test_pooling_settings_and_local_rng(readout, monkeypatch):
+    x = torch.randn((8, 4, 3), generator=torch.Generator().manual_seed(7))
+    before = torch.get_rng_state()
+
+    def weights(config=None, fold_seed=42):
+        fitted = fit_interval_classifier(
+            x, [2, 9] * 4, readout=readout, head="linear", seed=fold_seed, pooling_config=config,
+        )
+        return fitted.model.classifier.weight.detach()
+
+    original = weights()
+    assert torch.equal(original, weights(PoolingConfig(seed=42, max_iter=45, l2=0.01), fold_seed=103))
+    assert not torch.equal(original, weights(PoolingConfig(l2=1.0)))
+    assert not torch.equal(original, weights(PoolingConfig(max_iter=1)))
+
+    # Control the entropy source so the random mode can be tested without probabilistic assertions.
+    seeds = iter([17, 103])
+    monkeypatch.setattr("fedot_ind.core.models.future.interval_classification.randbits", lambda bits: next(seeds))
+    random_config = PoolingConfig(seed=None, max_iter=1, l2=0)
+    first, second = weights(random_config), weights(random_config)
+    assert torch.equal(first, weights(PoolingConfig(seed=17, max_iter=1, l2=0)))
+    assert torch.equal(second, weights(PoolingConfig(seed=103, max_iter=1, l2=0)))
+    assert not torch.equal(first, second)
+    assert torch.equal(before, torch.get_rng_state())
+
+
+@pytest.mark.parametrize("field, value", [
+    ("seed", True), ("seed", 0.5), ("seed", 2**64), ("seed", -(2**63) - 1),
+    ("max_iter", False), ("max_iter", 0), ("max_iter", 1.5),
+    ("l2", True), ("l2", -1), ("l2", np.nan), ("l2", np.inf),
+])
+def test_invalid_pooling_config(field, value):
+    with pytest.raises(ValueError, match=field):
+        PoolingConfig(**{field: value})
+
+
+def test_invalid_pooling_options_rejected_before_single_class_fallback():
+    x = torch.ones(1, 3, 2)
+    with pytest.raises(ValueError, match="linear"):
+        fit_interval_classifier(x, [1], pooling_config=PoolingConfig())
+    with pytest.raises(TypeError, match="PoolingConfig"):
+        fit_interval_classifier(x, [1], readout="content", head="linear", pooling_config={})
 
 
 def test_heads_leave_fused_tokens_and_encoder_untouched():
