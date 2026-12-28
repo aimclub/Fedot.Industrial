@@ -11,7 +11,7 @@ from sys import float_info
 from .json_io import read_protocol_json
 from .paper import identity
 from .paper_m4 import GROUPS, M4_GROUPS, PANEL_SHA256, REVISION, frozen_panel, series_group
-from .paper_m4_controls import GLOBAL, GRAPH, LOCAL, PRETRAINED, control_recipes, exposure
+from .paper_m4_controls import GLOBAL, GRAPH, LOCAL, control_recipes, exposure
 from .paper_m4_score import SeriesErrors, panel_report
 from .schema import ProtocolError, array, fields, integer, mapping, string
 
