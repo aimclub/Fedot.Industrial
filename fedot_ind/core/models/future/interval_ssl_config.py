@@ -10,7 +10,7 @@ from .intervals import PATCH_SIZE
 
 @dataclass(frozen=True)
 class IntervalSSLConfig:
-    """Values defaults from FUTURE v2. Only edge masks use min_visible_run."""
+    """Shared Values and Hybrid defaults from FUTURE v2. Only edge masks use min_visible_run."""
 
     masking: IntervalMasking | str = IntervalMasking.edge
     mask_fraction: float = 0.25
