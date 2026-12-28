@@ -20,7 +20,7 @@ from .interval_ssl import IntervalFit
 from .intervals import GRID_LENGTH, INTERVAL_COUNT
 from .local_tokens import LocalTokenizer
 
-_SCHEMA = 1
+_SCHEMA = 2
 _GRID = (INTERVAL_COUNT, GRID_LENGTH, SCALES)
 _FIXED_CLASSIFIERS = {
     Head.ridge: RidgeClassifier,
@@ -53,7 +53,13 @@ def _restore_fixed(state, readout, shape, model):
 
 
 def _classifier_state(head):
-    state = dict(classes=head.classes.tolist(), dtype=head.classes.dtype.str, norm=float(head.norm))
+    classes = head.classes
+    # tolist() can retain NumPy scalars, while object arrays store pointers in their raw bytes.
+    if classes.dtype.hasobject:
+        labels = [label.item() if isinstance(label, np.generic) else label for label in classes]
+    else:
+        labels = classes.tobytes()
+    state = dict(classes=labels, dtype=classes.dtype.str, norm=float(head.norm))
     if head.features is not None:
         state.update(_fixed_state(head))
     elif head.model is not None:
@@ -62,7 +68,11 @@ def _classifier_state(head):
 
 
 def _restore_classifier(state, config, shape):
-    classes = np.asarray(state["classes"], dtype=state["dtype"])
+    labels = state["classes"]
+    if isinstance(labels, bytes):
+        classes = np.frombuffer(labels, dtype=state["dtype"]).copy()
+    else:  # Version 1 and object labels.
+        classes = np.asarray(labels, dtype=state["dtype"])
     readout = config.classification_readout
     if len(classes) == 1:
         return IntervalClassifier(shape, classes, None)
@@ -97,7 +107,7 @@ def save_checkpoint(model, path):
 
 def load_checkpoint(path):
     state = torch.load(path, map_location="cpu", weights_only=True)
-    if state["schema"] != _SCHEMA or state["grid"] != _GRID:
+    if state["schema"] not in (1, _SCHEMA) or state["grid"] != _GRID:
         raise ValueError("Incompatible FUTURE interval checkpoint schema or grid")
     if state["classifier"] is None and state["forecaster"] is None:
         raise ValueError("Expected at least one fitted task head")
