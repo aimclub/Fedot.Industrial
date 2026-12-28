@@ -88,6 +88,11 @@ def _append_event(path, kind, event):
         stream.write(canonical_bytes(row) + b'\n')
 
 
+def search_profile(space, seed, binding, budget):
+    return dict(**binding, seed=seed, graph_version=VERSION, space=asdict(space), generations=budget,
+                population=POPULATION, elites=ELITES)
+
+
 def run_search(space, output, journal, *, seed, binding, batch, budget=EVOLUTION_GENERATIONS,
                capture_scalar_clock=False, clock_ns=perf_counter_ns):
     """Replay only successful checkpoints; a failed generation cannot produce descendants."""
@@ -100,8 +105,7 @@ def run_search(space, output, journal, *, seed, binding, batch, budget=EVOLUTION
     if type(budget) is not int or budget < 1:
         raise ValueError('Expected at least one evolutionary generation')
     EvaluationTask('seed-validation', seed)
-    profile = dict(**binding, seed=seed, graph_version=VERSION, space=asdict(space), generations=budget,
-                   population=POPULATION, elites=ELITES)
+    profile = search_profile(space, seed, binding, budget)
     output.mkdir(parents=True, exist_ok=True)
     terminal = output / 'search.json'
     packets = []
@@ -187,7 +191,8 @@ def tsc_recipes(inner, adaptive_batches=False):
 
 
 def run_on_development(development, receipt, output, config, seed, generations, *, dask_mode=TscDaskMode.CANDIDATE,
-                       capture_scalar_clock=False, worker_memory=None, fit_profile='native', adaptive_batches=False):
+                       capture_scalar_clock=False, worker_memory=None, fit_profile='native', adaptive_batches=False,
+                       prefix=None):
     if not isinstance(dask_mode, TscDaskMode):
         raise ValueError('Expected an explicit TSC Dask mode')
     shared = dask_mode is TscDaskMode.SHARED_CUDA_DETERMINISTIC
@@ -215,6 +220,13 @@ def run_on_development(development, receipt, output, config, seed, generations, 
     if worker_memory is not None or fit_profile != 'native':
         binding.update(worker_memory=worker_memory, fit_profile=fit_profile)
     revision = runtime_revision()
+    journal = SearchJournal(output / 'checkpoint', revision)
+    if prefix is not None:
+        if capture_scalar_clock:
+            raise ValueError('Scalar wall-clock capture requires a fresh attempt')
+        profile = search_profile(space, seed, binding, generations)
+        prefix.restore(journal, profile, folds)
+        binding['operator_source'] = prefix.source
     deadline = None if config.total_seconds is None else monotonic() + config.total_seconds
     cache, timings = (TscWorkCache(), TscWorkTimings()) if shared else (None, None)
     with ExitStack() as resources:
@@ -266,7 +278,7 @@ def run_on_development(development, receipt, output, config, seed, generations, 
                                         on_reuse=lambda item: _append_event(events, 'reuse', item), **observers)
             return execute_pilot_stages(plan, jobs, session=session, accelerator=accelerator, **observers)
 
-        return run_search(space, output, SearchJournal(output / 'checkpoint', revision), seed=seed, binding=binding,
+        return run_search(space, output, journal, seed=seed, binding=binding,
                           batch=batch, budget=generations, capture_scalar_clock=capture_scalar_clock)
 
 

@@ -121,11 +121,13 @@ def calibration_jobs(data, receipt_sha256, *, device, regression, policy_for_siz
     return jobs, aliases
 
 
-def calibration_batch(session, jobs, budget, seed, deadline, evaluator, accelerator, *, on_stage=None):
+def calibration_batch(session, jobs, budget, seed, deadline, evaluator, accelerator, *, on_stage=None, on_success=None):
     attempts, stages = [], []
     options = _batch_options(accelerator, stages)
     if on_stage is not None:
         options['on_stage'] = on_stage
+    if on_success is not None:
+        options['on_success'] = on_success
     results = _batch(session, tuple(jobs.items()), budget, seed, deadline, evaluator, attempts, **options)
     if [r.candidate_id for r in results] != list(jobs):
         raise ProtocolError('Calibration tasks differ from the requested grid')
