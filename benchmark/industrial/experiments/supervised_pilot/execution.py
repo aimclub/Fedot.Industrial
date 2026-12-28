@@ -37,14 +37,16 @@ def _batch_options(accelerator, stages):
 
 
 def _batch(session, jobs, budget, seed, deadline, evaluator, attempts, *, accelerator=None, stage_attempts=None,
-           on_success=None, on_stage=None, on_attempt=None):
+           on_success=None, on_stage=None, on_attempt=None, candidate_limits=None):
     from fedot_ind.core.optimizer.evaluation.contracts import EvaluationTask
     from fedot_ind.core.optimizer.evaluation.dask_config import DaskEvaluationPlan
     from fedot_ind.core.optimizer.evaluation.dask_executor import execute_dask_plan
 
     tasks = tuple(EvaluationTask(key, seed) for key, _ in jobs)
+    limits = () if candidate_limits is None else tuple(candidate_limits[task.candidate_id] for task in tasks)
     plan = DaskEvaluationPlan(tasks, max_workers=session.max_workers, candidate_timeout_seconds=budget.candidate_seconds,
                               total_timeout_seconds=None if deadline is None else max(.001, deadline - time()),
+                              task_timeout_seconds=limits,
                               exclude_accelerator_queue=getattr(budget, 'exclude_accelerator_queue', False))
     payloads = tuple((task, job) for task, (_, job) in zip(tasks, jobs, strict=True))
 
@@ -176,7 +178,7 @@ def calibrate(session, data, output, budget, seed, receipt_sha256, *, device='cu
 
 def search(session, data, output, budget, seed, receipt_sha256, recipe_decision, *,
            device='cuda:0', evaluator=evaluate, regression=False, accelerator=None, journal=None, branch_cache=None,
-           expanded=False, on_stage=None):
+           expanded=False, on_stage=None, graph_clock=None):
     from contextlib import nullcontext
 
     scheduler = asdict(session.config) if journal is not None else None
@@ -184,14 +186,18 @@ def search(session, data, output, budget, seed, receipt_sha256, recipe_decision,
                    development_sha256=receipt_sha256, recipes=recipe_decision, budget=asdict(budget),
                    scheduler=scheduler, workers=session.max_workers if journal is not None else None,
                    accelerator=asdict(accelerator) if accelerator is not None else None)
+    if graph_clock is not None:
+        binding['graph_clock'] = asdict(graph_clock)
     with nullcontext() if journal is None else journal.session(binding):
         return _search(session, data, output, budget, seed, receipt_sha256, recipe_decision,
                        device=device, evaluator=evaluator, regression=regression, accelerator=accelerator,
-                       journal=journal, branch_cache=branch_cache, expanded=expanded, on_stage=on_stage)
+                       journal=journal, branch_cache=branch_cache, expanded=expanded, on_stage=on_stage,
+                       graph_clock=graph_clock)
 
 
 def _search(session, data, output, budget, seed, receipt_sha256, recipe_decision, *,
-            device, evaluator, regression, accelerator, journal, branch_cache, expanded, on_stage=None):
+            device, evaluator, regression, accelerator, journal, branch_cache, expanded, on_stage=None,
+            graph_clock=None):
     from golem.core.optimisers.fitness.fitness import SingleObjFitness
     from golem.core.optimisers.objective.objective import ObjectiveInfo
     from golem.core.optimisers.opt_history_objects.individual import Individual
@@ -227,6 +233,8 @@ def _search(session, data, output, budget, seed, receipt_sha256, recipe_decision
                                      branch_cache))
                      for graph in graphs)
         options = _batch_options(accelerator, stages)
+        if graph_clock is not None:
+            options['candidate_limits'] = {key: graph_clock.seconds(job.graph) for key, job in jobs}
         if on_stage is not None:
             options['on_stage'] = on_stage
         if journal is None:
@@ -250,6 +258,8 @@ def _search(session, data, output, budget, seed, receipt_sha256, recipe_decision
         population = rank((*kept, *current))
         row = dict(index=generation, phase='tuning' if tuning else 'structure' if generation else 'initial',
                    candidates=len(graphs), evaluated=len(current), carried=len(kept))
+        if graph_clock is not None:
+            row['candidate_limits'] = options['candidate_limits']
         generation_records.append(row)
         if population:
             history.add_to_history([native[graph] for graph, _ in population], generation_metadata=row)
@@ -269,5 +279,7 @@ def _search(session, data, output, budget, seed, receipt_sha256, recipe_decision
                   attempts=[asdict(item) for item in attempts], winner=winner,
                   stages=[asdict(item) for item in stages],
                   recipes_sha256=digest(canonical_bytes(recipe_decision)))
+    if graph_clock is not None:
+        result['graph_clock'] = asdict(graph_clock)
     write_record(output / 'search.json', result)
     return result

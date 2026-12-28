@@ -460,6 +460,7 @@ def _run_loop(session, plan, payloads, evaluate, token, deadline, config, on_att
     active, finalizing, results, first_started = {}, {}, {}, {}
     # Keep wall timestamps for receipts. Only the candidate clock can pause between stages.
     budget_started = {}
+    clocks = plan.candidate_clocks()
     last_worker = {}
     run_id = uuid4().hex
     ordinal = 0
@@ -476,8 +477,7 @@ def _run_loop(session, plan, payloads, evaluate, token, deadline, config, on_att
         return plan.exclude_accelerator_queue and work.stage.accelerator_mib > 0
 
     def candidate_expired(uid, now):
-        return (plan.candidate_timeout_seconds is not None
-                and now - budget_started[uid] >= plan.candidate_timeout_seconds)
+        return clocks[uid] is not None and now - budget_started[uid] >= clocks[uid]
 
     def stop_pending(work, reason):
         uid = work.task.candidate_id
@@ -565,7 +565,7 @@ def _run_loop(session, plan, payloads, evaluate, token, deadline, config, on_att
                     flight = item.flight
                     record_finalization(uid, _failed(flight.task, reason[0], flight.started, *reason[1:]))
                 break
-            if stages is not None and plan.candidate_timeout_seconds is not None:
+            if stages is not None and (plan.candidate_timeout_seconds is not None or plan.task_timeout_seconds):
                 for _ in range(len(pending)):
                     work = pending.popleft()
                     uid = work.task.candidate_id
@@ -586,7 +586,7 @@ def _run_loop(session, plan, payloads, evaluate, token, deadline, config, on_att
                 now = monotonic()
                 expired = candidate_expired(uid, now)
                 action = flight_action(
-                    now=now, started=budget_started[uid], timeout=plan.candidate_timeout_seconds,
+                    now=now, started=budget_started[uid], timeout=clocks[uid],
                     result_ready=not expired and (flight.result_path.exists() or flight.future.done()),
                     worker_available=flight.worker in session.worker_addresses)
                 if action is FlightAction.TIMEOUT:

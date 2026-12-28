@@ -105,6 +105,7 @@ class DaskEvaluationPlan:
     candidate_timeout_seconds: float | None = None
     total_timeout_seconds: float | None = None
     exclude_accelerator_queue: bool = False
+    task_timeout_seconds: tuple[float, ...] = ()
 
     def __post_init__(self):
         if not isinstance(self.tasks, tuple) or not all(isinstance(task, EvaluationTask) for task in self.tasks):
@@ -117,3 +118,14 @@ class DaskEvaluationPlan:
             raise ValueError("exclude_accelerator_queue must be a bool")
         positive_seconds(self.candidate_timeout_seconds, "candidate_timeout_seconds")
         positive_seconds(self.total_timeout_seconds, "total_timeout_seconds")
+        if not isinstance(self.task_timeout_seconds, tuple) or (
+                self.task_timeout_seconds and len(self.task_timeout_seconds) != len(self.tasks)):
+            raise ValueError("task_timeout_seconds must be empty or aligned with tasks")
+        for seconds in self.task_timeout_seconds:
+            if seconds is None:
+                raise ValueError("task_timeout_seconds cannot disable a candidate clock")
+            positive_seconds(seconds, "task_timeout_seconds")
+
+    def candidate_clocks(self):
+        limits = self.task_timeout_seconds or (self.candidate_timeout_seconds,) * len(self.tasks)
+        return {task.candidate_id: limit for task, limit in zip(self.tasks, limits, strict=True)}

@@ -1,4 +1,5 @@
 """Operator interruptions never impersonate a deadline or authorize scoring."""
+from contextlib import nullcontext
 from dataclasses import asdict
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -9,6 +10,7 @@ import pytest
 from benchmark.industrial.experiments.paper_series import calibration, campaign, supervised, tsc_recovery
 from benchmark.industrial.experiments.paper_series.budget import tser_budget
 from benchmark.industrial.experiments.paper_series.gpu_profile import TscExecution
+from benchmark.industrial.experiments.paper_series.graph_deadlines import GraphLimitPolicy
 from benchmark.industrial.experiments.paper_series.locks import save
 from benchmark.industrial.experiments.paper_series.operator_stop import checkpoint_inventory, operator_source
 from benchmark.industrial.experiments.paper_series.tser_scaling import TserExecution
@@ -17,6 +19,7 @@ from benchmark.industrial.experiments.supervised_pilot.search_journal import Sea
 from benchmark.industrial.experiments.supervised_pilot.training import TrainingHyperparameters
 from fedot_ind.core.optimizer.evaluation.contracts import ExecutionError, ExecutionResult, ExecutionStatus
 from fedot_ind.core.optimizer.evaluation.dask_executor import DaskAttempt
+from fedot_ind.core.optimizer.evaluation.dask_stages import StageAttempt
 
 
 def grid():
@@ -150,6 +153,84 @@ def test_manual_snapshot_requires_separate_proof(tmp_path, bad):
     else:
         kept, _ = calibration.operator_successes(*args)
         assert list(kept) == ['a']
+
+
+@pytest.mark.parametrize('saved,adaptive,admitted', [
+    ([], True, False),
+    (['prepare'], True, False),
+    (['neural'], True, False),
+    (['prepare', 'neural', 'neural'], True, False),
+    (['prepare', 'neural'], True, True),
+    ([], False, True),
+])
+def test_tser_import_checks_stage_times_before_remaining_work(tmp_path, monkeypatch, saved, adaptive, admitted):
+    from benchmark.industrial.experiments.paper_series import worker_cache
+
+    def stage(key, name):
+        return StageAttempt(key, name, 1, 'w', ExecutionStatus.SUCCEEDED, 900., 2., 0)
+
+    def submit(plan, payloads, **options):
+        assert [task.candidate_id for task in plan.tasks] == ['b']
+        for name in ('prepare', 'neural'):
+            options['on_stage'](stage('b', name))
+        options['on_attempt'](DaskAttempt('b', 1, 'w', ExecutionStatus.SUCCEEDED))
+        options['on_success'](success('b'))
+        return [success('b')]
+
+    dispatch = Mock(side_effect=submit)
+    monkeypatch.setattr(worker_cache, 'worker_caches', lambda: nullcontext(None))
+    monkeypatch.setattr(worker_cache, 'verify_indexes', lambda *_: None)
+    monkeypatch.setattr(supervised, 'DaskEvaluationSession', lambda *_: nullcontext(SimpleNamespace(max_workers=1)))
+    monkeypatch.setattr(supervised.staged, 'execute_pilot_stages', dispatch)
+    monkeypatch.setattr(execution, 'calibration_jobs', lambda *a, **k: (grid(), []))
+    (tmp_path / 'prior').mkdir()
+    record = dict(**stop(), schema='operator-stop.v1', roles_sha256='roles', development_sha256='train',
+                  fit_profile=supervised.ORDERED_WINDOWS, order=['a', 'b'], reuse=['a'], outstanding=['b'],
+                  aliases=[], results=[asdict(success('a'))], stages=[asdict(stage('a', s)) for s in saved])
+    source = dict(**origin(), sha256=save(tmp_path / 'prior' / 'stop.json', record))
+
+    def calibrate():
+        return supervised.tser_stage(tmp_path, dict(development='train'), 'calibrate', runtime='a' * 64,
+                                     source=source, role_pin='roles',
+                                     limit_policy=GraphLimitPolicy() if adaptive else None)
+
+    if admitted:
+        assert calibrate()['recipes']['cnn']['learning_rate'] == .001
+        dispatch.assert_called_once()
+    else:
+        with pytest.raises(ValueError, match='timing'):
+            calibrate()
+        dispatch.assert_not_called()
+        assert not (tmp_path / 'calibration.json').exists()
+        assert not (tmp_path / 'recipes.json').exists()
+
+
+@pytest.mark.parametrize('interrupted', [True, False])
+def test_missing_local_stage_time_blocks_resume_or_recipe_publication(tmp_path, monkeypatch, interrupted):
+    def submit(plan, payloads, **options):
+        for key in grid():
+            options['on_attempt'](DaskAttempt(key, 1, 'w', ExecutionStatus.SUCCEEDED))
+            options['on_success'](success(key))
+            if interrupted:
+                raise KeyboardInterrupt
+        return [success(key) for key in grid()]
+
+    def calibrate():
+        return calibration.calibrate_tser(SimpleNamespace(max_workers=1), None, tmp_path,
+                                          tser_budget(calibration=True), 42, 'train', runtime='a' * 64,
+                                          role_pin='roles', accelerator=TserExecution().accelerator(),
+                                          require_stage_times=True)
+
+    dispatch = Mock(side_effect=submit)
+    monkeypatch.setattr(execution, 'calibration_jobs', lambda *a, **k: (grid(), []))
+    monkeypatch.setattr(supervised.staged, 'execute_pilot_stages', dispatch)
+    if interrupted:
+        with pytest.raises(KeyboardInterrupt):
+            calibrate()
+    with pytest.raises(ValueError, match='Missing stage timing'):
+        calibrate()
+    dispatch.assert_called_once()
+    assert not (tmp_path / 'recipes.json').exists()
 
 
 @pytest.mark.parametrize('seed', [42, 123])
