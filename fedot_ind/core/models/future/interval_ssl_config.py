@@ -10,7 +10,18 @@ from .intervals import PATCH_SIZE
 
 @dataclass(frozen=True)
 class IntervalSSLConfig:
-    """Shared Values and Hybrid defaults from FUTURE v2. Only edge masks use min_visible_run."""
+    """Configure Values or Hybrid training.
+
+    Args:
+        masking: IntervalMasking.edge for complete prefixes or observed for gapped windows.
+        mask_fraction: Fraction of samples to hide in each view.
+        min_visible_run: Minimum consecutive visible grid points for edge masks.
+        num_views: Number of training masks cycled across epochs.
+        epochs: Number of epochs before restoring the best checkpoint.
+        batch_size: SSL minibatch size.
+        learning_rate: AdamW learning rate.
+        weight_decay: AdamW weight decay.
+    """
 
     masking: IntervalMasking | str = IntervalMasking.edge
     mask_fraction: float = 0.25

@@ -61,6 +61,13 @@ def _gaf(cosine, observed, bins):
     return (c.unsqueeze(-1) * c.unsqueeze(-2) - s.unsqueeze(-1) * s.unsqueeze(-2)).flatten(2)
 
 
+def _validate_context(mtf_states, gaf_bins):
+    if mtf_states is not None and (type(mtf_states) is not int or mtf_states < 2):
+        raise ValueError("mtf_states must be an integer >= 2")
+    if gaf_bins is not None and (type(gaf_bins) is not int or gaf_bins < 1 or _WINDOW % gaf_bins):
+        raise ValueError(f"gaf_bins must be a positive integer divisor of {_WINDOW}")
+
+
 def prepare_local_bundle(
     inputs: IntervalInputs,
     tokenizer: LocalTokenizer,
@@ -70,10 +77,7 @@ def prepare_local_bundle(
     gaf_bins: int | None = None,
 ) -> MultimodalDataBundle:
     """Build tokens and context from the same visible view. None disables the respective map."""
-    if mtf_states is not None and (type(mtf_states) is not int or mtf_states < 2):
-        raise ValueError("mtf_states must be an integer >= 2")
-    if gaf_bins is not None and (type(gaf_bins) is not int or gaf_bins < 1 or _WINDOW % gaf_bins):
-        raise ValueError(f"gaf_bins must be a positive integer divisor of {_WINDOW}")
+    _validate_context(mtf_states, gaf_bins)
 
     grid, valid = inputs.grid, inputs.valid
     streams = {Modality.raw: tokenizer(inputs, max_lags=max_lags), Modality.stats: _stats(grid, valid)}

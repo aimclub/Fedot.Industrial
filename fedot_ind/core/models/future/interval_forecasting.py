@@ -71,11 +71,43 @@ _DEFAULTS = {
 }
 
 
+def _forecast_pair(protocol, readout, head):
+    default_readout, default_head = _DEFAULTS[protocol]
+    readout = default_readout if readout is None else Readout(readout)
+    head = default_head if head is None else Head(head)
+    if (readout, head) not in FORECAST_PAIRS:
+        raise ValueError(f"Incompatible forecast readout and head: {readout.value}/{head.value}")
+    return readout, head
+
+
 def _design(x, readout, protocol):
     # A7 already scales the two blocks of combined separately.
     if protocol is Protocol.history and readout is Readout.ordered:
         return x / np.sqrt(x.shape[1])
     return x
+
+
+def _eligible_rows(prefix, visible, protocol):
+    observed = visible.any(1)
+    if not observed.all() or not torch.isfinite(prefix[visible]).all():
+        raise ValueError("Each prefix must have finite observations")
+    if protocol is Protocol.joint:
+        # v2 tests eligibility with torch.std, separately from the safe normalization divisor.
+        if not visible.all():
+            raise ValueError("The joint protocol requires complete prefixes")
+        return prefix.std(1, correction=0) >= _SCALE_EPS
+    return observed
+
+
+def _validate_suffix(suffix, valid):
+    if not isinstance(suffix, torch.Tensor) or suffix.dtype not in (torch.float32, torch.float64):
+        raise TypeError("Expected floating-point TRAIN suffixes")
+    if suffix.ndim != 2 or len(suffix) != len(valid) or not suffix.shape[1]:
+        raise ValueError("Expected TRAIN suffixes of shape [rows, horizon] with positive horizon")
+    if not valid.any():
+        raise ValueError("No eligible TRAIN prefixes")
+    if not torch.isfinite(suffix[valid.to(suffix.device)]).all():
+        raise ValueError("Non-finite eligible TRAIN targets")
 
 
 def _prefix_stats(tokens, prefix, visible, protocol):
@@ -88,16 +120,7 @@ def _prefix_stats(tokens, prefix, visible, protocol):
     validate_interval_inputs(prefix, visible)
     if tokens.ndim != 3 or len(prefix) != len(tokens):
         raise ValueError("Expected one observed prefix per token row")
-    observed = visible.any(1)
-    if not observed.all() or not torch.isfinite(prefix[visible]).all():
-        raise ValueError("Each prefix must have finite observations")
-    if protocol is Protocol.joint:
-        # v2 tests eligibility with torch.std, separately from the safe normalization divisor.
-        if not visible.all():
-            raise ValueError("The joint protocol requires complete prefixes")
-        valid = prefix.std(1, correction=0) >= _SCALE_EPS
-    else:
-        valid = observed
+    valid = _eligible_rows(prefix, visible, protocol)
     normalized, center, scale = _normalize(prefix, visible)
     return normalized, center, scale, valid
 
@@ -141,23 +164,14 @@ def fit_interval_forecaster(
 ) -> IntervalForecaster:
     """Fit on TRAIN tokens and raw suffixes. Use only prefixes to derive normalization statistics."""
     protocol = Protocol(protocol)
-    default_readout, default_head = _DEFAULTS[protocol]
-    readout = default_readout if readout is None else Readout(readout)
-    head = default_head if head is None else Head(head)
-    if (readout, head) not in FORECAST_PAIRS:
-        raise ValueError(f"Incompatible forecast readout and head: {readout.value}/{head.value}")
+    readout, head = _forecast_pair(protocol, readout, head)
     if config is None:
         config = ForecastConfig()
     if not isinstance(config, ForecastConfig):
         raise TypeError("Expected a ForecastConfig")
 
     _, center, scale, valid = _prefix_stats(tokens, prefix, visible, protocol)
-    if not isinstance(suffix, torch.Tensor) or suffix.dtype not in (torch.float32, torch.float64):
-        raise TypeError("Expected floating-point TRAIN suffixes")
-    if suffix.ndim != 2 or len(suffix) != len(prefix) or not suffix.shape[1]:
-        raise ValueError("Expected TRAIN suffixes of shape [rows, horizon] with positive horizon")
-    if not valid.any():
-        raise ValueError("No eligible TRAIN prefixes")
+    _validate_suffix(suffix, valid)
     divisor = torch.where(scale > _SCALE_EPS, scale, 1.0)
     target = (suffix.to(center.device)[valid] - center[valid]) / divisor[valid]
     if not torch.isfinite(target).all():
