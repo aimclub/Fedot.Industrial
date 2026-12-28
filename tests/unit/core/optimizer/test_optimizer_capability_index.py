@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 import pickle
+import random
 
 import pytest
 from fedot.core.pipelines.pipeline_advisor import PipelineChangeAdvisor
@@ -25,6 +26,8 @@ from fedot_ind.core.optimizer.mutation_runtime import (
     PlannedMutation, install_extension_aware_advisor, load_runtime_operation_catalog, project_for_mutation,
 )
 from fedot_ind.core.optimizer.randomness import operator_random_scope
+from fedot_ind.core.optimizer.search_policy import ParameterGrid
+from fedot_ind.core.optimizer.search_policy.parameters import BoundedParameterMutation
 
 
 @pytest.fixture
@@ -121,3 +124,69 @@ def test_planned_mutation_uses_local_replacement_without_registration(index):
     assert child.graph.descriptive_id == _graph('encoder_b').descriptive_id
     assert params.verifier(child.graph)
     assert parent.graph.descriptive_id == _graph().descriptive_id
+
+
+def test_planned_parameter_change_uses_local_node_without_registration(index):
+    params = _params(index)
+    action = BoundedParameterMutation((ParameterGrid('encoder_a', 'states', (4, 8)),))
+    algorithm = GPAlgorithmParameters(mutation_types=[action], mutation_prob=1.)
+    operator = Mutation(algorithm, GraphRequirements(max_depth=3, max_arity=2), params)
+    mutate = PlannedMutation(operator, params, MutationPlanningPolicy())
+    graph = _graph()
+    graph.root_node.nodes_from[0].parameters = {'states': 4, 'width': 32}
+    before = graph.descriptive_id
+    with operator_random_scope(42):
+        assert action.has_candidates(graph)
+        child = mutate(Individual(graph))
+    assert params.verifier(child.graph)
+    assert child.graph.root_node.nodes_from[0].parameters == {'states': 8, 'width': 32}
+    assert graph.descriptive_id == before
+
+
+def test_parameter_change_detaches_shared_settings_on_the_selected_node():
+    shared = {'states': 4}
+    encoder = OptNode({'name': 'encoder_a', 'params': shared})
+    graph = OptGraph(OptNode({'name': 'predictor', 'params': shared}, nodes_from=[encoder]))
+    action = BoundedParameterMutation((ParameterGrid('encoder_a', 'states', (4, 8)),))
+    with operator_random_scope(42):
+        result = action(graph)
+    assert result.root_node.nodes_from[0].parameters == {'states': 8}
+    assert result.root_node.parameters == shared == {'states': 4}
+
+
+@pytest.mark.parametrize('accepted', [8, None])
+def test_parameter_filter_handles_missing_params_and_exhaustion(accepted):
+    graph = _graph()
+    grid = ParameterGrid('encoder_a', 'states', (4, 6, 8))
+    action = BoundedParameterMutation(
+        (grid,), eligible=lambda g: g.root_node.nodes_from[0].parameters['states'] == accepted,
+    )
+    with operator_random_scope(17):
+        state = random.getstate()
+        assert action.has_candidates(graph) is (accepted is not None)
+        assert random.getstate() == state
+        result = action(graph)
+    if accepted is None:
+        assert result is graph
+    else:
+        assert result.root_node.nodes_from[0].parameters == {'states': accepted}
+    assert 'params' not in graph.root_node.nodes_from[0].content
+
+
+@pytest.mark.parametrize('seed', [0, 1, 42])
+def test_parameter_change_uses_same_grid_order_and_random_draw_as_fedot(seed):
+    from fedot.core.pipelines.pipeline_builder import PipelineBuilder
+
+    settings = {'alpha': 1., 'solver': 'lsqr'}
+    pipeline = PipelineBuilder().add_node('ridge', params=settings).build()
+    graph = OptGraph(OptNode({'name': 'ridge', 'params': settings}))
+    action = BoundedParameterMutation((ParameterGrid('ridge', 'alpha', (.1, 1., 10.)),
+                                       ParameterGrid('ridge', 'solver', ('lsqr', 'svd'))))
+    expected = random.Random(seed)
+    key, value = expected.choice([('alpha', .1), ('alpha', 10.), ('solver', 'svd')])
+    for parent in (graph, pipeline):
+        with operator_random_scope(seed):
+            result = action(parent)
+            assert random.getstate() == expected.getstate()
+        assert result.root_node.parameters == {**settings, key: value}
+        assert parent.root_node.parameters == settings

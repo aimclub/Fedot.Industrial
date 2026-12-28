@@ -64,15 +64,19 @@ class BoundedParameterMutation:
         result = deepcopy(pipeline)
         node = result.nodes[index]
         current = node.parameters if isinstance(node.parameters, dict) else {}
-        node.parameters = self._updated(node.operation.operation_type, current, parameter, value)
+        updated = self._updated(node.name, current, parameter, value)
+        if hasattr(node, 'operation'):
+            node.parameters = updated
+        else:
+            # OptNode.parameters merges in place, which can affect other nodes sharing the dict.
+            node.content['params'] = updated
         return result
 
     def __call__(self, pipeline, **kwargs):
         candidates = []
         for index, node in enumerate(pipeline.nodes):
-            name = node.operation.operation_type
             current = node.parameters if isinstance(node.parameters, dict) else {}
-            candidates.extend(self._choices(index, name, current))
+            candidates.extend(self._choices(index, node.name, current))
         if not candidates:
             return pipeline
         if self.eligible is None:

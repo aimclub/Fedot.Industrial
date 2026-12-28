@@ -62,6 +62,37 @@ assert params.verifier(graph)
 Пользовательский советник сохраняет собственную политику. Регистрация операций
 в FEDOT и изменение глобальных настроек не требуются.
 
+## Изменение параметра узла GOLEM
+
+Каталог описывает совместимость операций. Допустимые значения параметров
+задаёт отдельная сетка `ParameterGrid`. Для графа из примера выше можно
+изменить число состояний кодировщика без регистрации операции в FEDOT.
+
+```python
+from fedot_ind.core.optimizer.search_policy import ParameterGrid
+from fedot_ind.core.optimizer.search_policy.parameters import BoundedParameterMutation
+
+graph.root_node.nodes_from[0].parameters = {'states': 4, 'width': 32}
+change = BoundedParameterMutation((ParameterGrid('encoder', 'states', (4, 8)),))
+assert change.has_candidates(graph)
+child = change(graph)
+assert child.root_node.nodes_from[0].parameters == {'states': 8, 'width': 32}
+assert graph.root_node.nodes_from[0].parameters == {'states': 4, 'width': 32}
+assert params.verifier(child)
+```
+
+[Оператор](../../fedot_ind/core/optimizer/search_policy/parameters.py) собирает
+варианты в порядке узлов, активных сеток и значений внутри сетки.
+Текущее значение исключается. Без фильтра оператор случайно выбирает один вариант.
+С фильтром `eligible` оператор перемешивает варианты и возвращает первый
+допустимый. Если вариантов нет или все отклонены, возвращается исходный граф.
+
+Для принятого предложения оператор меняет копию графа. У `OptNode` он заменяет
+словарь `content['params']` выбранного узла целиком, чтобы соседний узел
+с общей ссылкой на словарь сохранил свои параметры. У `PipelineNode` запись
+по-прежнему проходит через свойство `parameters` FEDOT. Правила нормализации
+параметров генераторов и составных операций сохраняются.
+
 [Тесты](../../tests/unit/core/optimizer/test_optimizer_capability_index.py)
 проверяют изоляцию каталогов, сериализацию, отклонение несовместимых графов,
-состав пула предложений и замену узла без обучения модели.
+состав пула предложений, замену узла и изменение его параметров без обучения модели.
