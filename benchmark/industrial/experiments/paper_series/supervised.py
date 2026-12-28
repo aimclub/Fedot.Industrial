@@ -25,11 +25,12 @@ from ..supervised_pilot.runtime import Job, ValidationFold
 from ..supervised_pilot.space import parse_graph
 from ..supervised_pilot.training import TrainingHyperparameters
 from ..supervised_pilot.tsc_space_v3 import EVOLUTION_GENERATIONS
-from ..supervised_pilot.tsc_v3_admission import GpuAdmission
-from ..supervised_pilot.tsc_v3_search import run_on_development
+from ..supervised_pilot.tsc_v3_search import ADAPTIVE_BATCH_POLICY, run_on_development, tsc_recipes
+from .gpu_profile import TscExecution
+from .locks import read
 
 
-ADMISSION = GpuAdmission('cuda:0', 3, 1, 8192, 8192, None, None)
+ADMISSION = TscExecution().admission()
 WORKER_MEMORY = 8 * GIB
 
 
@@ -44,20 +45,29 @@ def predict(task, job):
     return staged.finish_candidate(job, receipt, seed=task.seed)
 
 
-def tsc_search(directory, entry, output, seed):
+def tsc_search(directory, entry, output, seed, *, profile=TscExecution()):
     if entry['method'] != 'evolution' or seed not in official.SEEDS:
         raise ValueError('Not an admitted TSC search')
     return run_on_development(directory / entry['dataset'] / 'development', entry['development'],
-                              output / str(seed), ADMISSION, seed, EVOLUTION_GENERATIONS,
-                              worker_memory=WORKER_MEMORY, fit_profile=ORDERED_WINDOWS)
+                              output / str(seed), profile.admission(), seed, EVOLUTION_GENERATIONS,
+                              worker_memory=WORKER_MEMORY, fit_profile=ORDERED_WINDOWS,
+                              adaptive_batches=profile.adaptive_batches)
 
 
-def freeze_tsc(seal, name, output, runtime):
+def freeze_tsc(seal, name, output, runtime, *, profile=TscExecution(), directory=None):
     subset = dict(seal, datasets=[row for row in seal['datasets'] if row['dataset'] == name])
+    entry, = subset['datasets']
+    inner = ()
+    adaptive = profile.adaptive_batches and entry['method'] == 'evolution'
+    if adaptive:
+        inner = read(directory / name / 'development' / 'receipt.json', entry['development'])['inner']
+    expected = {key: asdict(value) for key, value in tsc_recipes(inner, adaptive).items()}
 
     def search(_, seed):
         result = execution.read_record(output / str(seed) / 'search.json')
-        if (result['accelerator'] != asdict(ADMISSION) or result['fit_profile'] != ORDERED_WINDOWS
+        if (result['accelerator'] != asdict(profile.admission()) or result['fit_profile'] != ORDERED_WINDOWS
+                or result.get('batch_policy') != (ADAPTIVE_BATCH_POLICY if profile.adaptive_batches else None)
+                or result['recipes'] != expected
                 or result['worker_memory'] != WORKER_MEMORY or result['generations'] != EVOLUTION_GENERATIONS):
             raise ValueError('TSC execution profile changed')
         return result
