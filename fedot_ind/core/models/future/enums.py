@@ -51,3 +51,22 @@ class FusionInputsParam(str, Enum):
     @property
     def excludes_raw(self) -> bool:
         return self is FusionInputsParam.n_context_inputs
+
+
+class IntervalReadout(str, Enum):
+    """Ways to read a sequence of fused interval tokens."""
+
+    combined = "combined"
+    ordered = "ordered"
+    mean_max = "mean_max"
+    uniform = "uniform"
+    content = "content"
+
+
+class IntervalClassifierHead(str, Enum):
+    """Lightweight classifiers for frozen FUTURE tokens."""
+
+    ridge = "ridge"
+    logistic = "logistic"
+    centroid = "centroid"
+    linear = "linear"
