@@ -7,11 +7,10 @@ from fedot_ind.core.multimodal.data_bundle import MultimodalDataBundle
 from fedot_ind.core.multimodal.enums import MultimodalModality as Modality
 from fedot_ind.core.multimodal.rules import ModalitySpec
 
-from .intervals import GRID_LENGTH, INTERVAL_COUNT, IntervalInputs
+from .intervals import INTERVAL_COUNT, PATCH_SIZE, IntervalInputs
 from .local_tokens import LocalTokenizer
 
-_PATCH = GRID_LENGTH // INTERVAL_COUNT
-_WINDOW = 3 * _PATCH
+_WINDOW = 3 * PATCH_SIZE
 _MTF_BINS = 8
 
 
@@ -22,7 +21,7 @@ def _sqrt(x):
 
 
 def _stats(grid, valid):
-    patches = grid.unflatten(-1, (INTERVAL_COUNT, _PATCH))
+    patches = grid.unflatten(-1, (INTERVAL_COUNT, PATCH_SIZE))
     active = valid.reshape_as(patches)
     count = active.sum(-1).clamp_min(1)
     mean = patches.sum(-1) / count
@@ -42,7 +41,7 @@ def _stats(grid, valid):
 
 
 def _windows(x):
-    return F.pad(x, (_PATCH, _PATCH)).unfold(-1, _WINDOW, _PATCH)
+    return F.pad(x, (PATCH_SIZE, PATCH_SIZE)).unfold(-1, _WINDOW, PATCH_SIZE)
 
 
 def _mtf(values, observed, states):

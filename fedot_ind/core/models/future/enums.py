@@ -23,6 +23,20 @@ class IntervalFusionMethod(str, Enum):
     bottleneck = "bottleneck"
 
 
+class IntervalTrainingMode(str, Enum):
+    """Training strategies for interval fusion."""
+
+    initial = "initial"
+    values = "values"
+
+
+class IntervalMasking(str, Enum):
+    """Choose the mask protocol independently of the training objective."""
+
+    edge = "edge"
+    observed = "observed"
+
+
 class FusionInputsParam(str, Enum):
     """Constructor argument that receives the resolved fusion input count.
 
