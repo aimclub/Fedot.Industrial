@@ -6,11 +6,22 @@
 на CPU в float32. Вызывающий код передаёт только доступный префикс длиной не менее двух отсчётов.
 
 ```python
+import torch
+from fedot_ind.core.models.future.enums import IntervalTokenizerKind
 from fedot_ind.core.models.future.intervals import prepare_intervals
 from fedot_ind.core.models.future.local_tokens import LocalTokenizer
 
-bank = LocalTokenizer("rotate").fit(prepare_intervals(x_fit, visible_fit), seed=42)
-tokens = bank(prepare_intervals(x_query, visible_query))
+x = torch.randn(14, 384, generator=torch.Generator().manual_seed(17))
+visible = torch.ones_like(x, dtype=torch.bool)
+train = prepare_intervals(x[:12], visible[:12])
+query = prepare_intervals(x[12:], visible[12:])
+bank = LocalTokenizer(IntervalTokenizerKind.rotate).fit(train, seed=42)
+tokens = bank(query)
+assert tokens.shape == (2, 16, 176)
+
+restored = LocalTokenizer("rotate")
+restored.load_state_dict(bank.state_dict())
+assert torch.equal(restored(query), tokens)
 ```
 
 В `fit` входят только обучающие объекты фолда. Для валидации, TEST и новых масок
@@ -19,14 +30,26 @@ tokens = bank(prepare_intervals(x_query, visible_query))
 
 ## Шесть вариантов из каталога v2
 
+`LocalTokenizer(kind=...)` и [fit_interval_fusion(tokenizer=...)](future_interval_ssl.md)
+принимают [IntervalTokenizerKind](../../fedot_ind/core/models/future/enums.py)
+или прежний строковый ключ. По умолчанию используется `rotate`. Неизвестный
+ключ вызывает `ValueError` до построения банка. Порядок перечисления соответствует
+первому появлению каждого варианта в каталоге v2.
+
 | `kind` | Первое поле токена | Ширина поля | Поле лагов |
 |---|---|---:|---|
-| `rotate` (базовый) | Счётчики Hydra, SVD с поворотом | 128 | Нули |
-| `unit` | Как в rotate, первый шаг свёртки равен 1 | 128 | Нули |
 | `hydra` | Счётчики Hydra, случайная проекция | 128 | Нули |
 | `filter_events` | Проекции счётчиков и статистик откликов | 256 | Нули |
+| `rotate` (базовый) | Счётчики Hydra, SVD с поворотом | 128 | Нули |
+| `unit` | Как в rotate, первый шаг свёртки равен 1 | 128 | Нули |
 | `hydra_lags` | Счётчики Hydra, случайная проекция | 128 | Значения |
 | `lags` | Синусоидальные позиции без обучения Hydra | 128 | Значения |
+
+Реестр `_TOKENIZERS` связывает каждый ключ с одной неизменяемой спецификацией.
+Она определяет использование Hydra, вид проекции, шаг первого масштаба,
+статистики откликов и заполнение поля лагов. При добавлении комбинации существующих
+операций достаточно расширить перечисление и реестр и добавить проверку токенов.
+`max_lags` остаётся отдельным числовым параметром.
 
 Во всех режимах за первым полем идут лаги и их видимость. К проекции Hydra после
 LayerNorm прибавляются синусоидальные позиции. Лаги берутся после первого прохода
@@ -53,8 +76,11 @@ LayerNorm прибавляются синусоидальные позиции. 
 20261217. При численном ранге ниже 128 вызывающий код получает `ValueError` с рангом.
 Решение об исключении кандидата принимает поиск.
 
-В `state_dict` сохраняются вариант, признак обучения, позиции, фактические фильтры,
-средние, масштабы и проекция. Для загрузки создают экземпляр того же варианта и
+Поле `bank.kind` и ключ в `state_dict["_extra_state"]` остаются обычными строками
+при обоих способах создания банка. Это сохраняет совместимость с прежними
+контрольными точками и `torch.load(..., weights_only=True)`. Вместе с ключом
+сохраняются признак обучения, позиции и, для Hydra, фильтры, средние, масштабы
+и проекция. Для загрузки создают экземпляр того же варианта и
 вызывают `load_state_dict` со строгой проверкой. Другой вариант отклоняется даже
 при совпадении размеров. Для повторного применения сохранённого банка aeon не нужен.
 
