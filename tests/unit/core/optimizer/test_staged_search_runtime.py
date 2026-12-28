@@ -17,12 +17,14 @@ from fedot_ind.core.optimizer.mutation_planning import RawInputSpec
 from fedot_ind.integration.fedot.evaluation import ConfirmedObjective, confirmed_input_from_objective
 
 
-def setup_optimizer(weights=None, task='regression'):
+def setup_optimizer(weights=None, task='regression', **policy_options):
     from golem.core.optimisers.genetic.gp_params import GPAlgorithmParameters
     from golem.core.optimisers.genetic.operators.base_mutations import MutationTypesEnum
     from golem.core.optimisers.objective import Objective
     import fedot_ind.core.optimizer.search_policy as module
     policy = parse_staged_search(json.loads(Path(module.__file__).with_name('defaults.json').read_text('utf-8')))
+    if policy_options:
+        policy = replace(policy, **policy_options)
     if weights is not None:
         policy = replace(policy, stages=tuple(replace(s, weights=weights) for s in policy.stages))
     scenario = dict(name='staged', task='regression', operations=['scaling', 'normalization', 'ridge'],
@@ -92,6 +94,63 @@ def test_policy_changes_at_time_boundaries_and_retains_family_minima():
     controller.remember(b)
     assert len(controller.families) == 1
     assert controller.survivors([], 2)[0].fitness.value == 1.
+
+
+def _candidate(graph, key, *values):
+    from golem.core.optimisers.fitness import SingleObjFitness
+    from golem.core.optimisers.opt_history_objects.individual import Individual
+    return Individual(graph, fitness=SingleObjFitness(*values),
+                      metadata={'evaluation_context': {'configuration_id': key}})
+
+
+@pytest.mark.parametrize('reverse', [False, True])
+@pytest.mark.parametrize('enabled', [False, True])
+def test_staged_selection_uses_supplementary_values_only_when_enabled(tmp_path, reverse, enabled):
+    optimizer, graph, _ = setup_optimizer(lexicographic_fitness=enabled)
+    controller = optimizer.staged_search
+    a = _candidate(graph, 'a', .25, 9.)
+    z = _candidate(graph, 'z', .25, 1.)
+    population = [z, a] if reverse else [a, z]
+    expected = z if enabled else a
+    assert controller.survivors(population, 1)[0].uid == expected.uid
+    for individual in population:
+        controller.remember(individual)
+    assert controller.survivors([], 1)[0].uid == expected.uid
+    family, = json.loads(controller.export(tmp_path).read_text('utf-8'))['families']
+    assert family['loss'] == .25
+    if enabled:
+        assert family['supplementary'] == [1.]
+    else:
+        assert 'supplementary' not in family
+
+
+@pytest.mark.parametrize('enabled', [False, True])
+def test_duplicate_scores_keep_the_last_occurrence_on_a_tie(enabled):
+    optimizer, graph, _ = setup_optimizer(lexicographic_fitness=enabled)
+    controller = optimizer.staged_search
+    first = _candidate(graph, 'a', .25, 1.)
+    controller.remember(first)
+    last = _candidate(graph, 'a', .25, 9.)
+    assert controller.survivors([last], 1)[0].uid == (first.uid if enabled else last.uid)
+    tied = _candidate(graph, 'a', .25, 1.)
+    assert controller.survivors([tied], 1)[0].uid == tied.uid
+    assert controller.survivors([_candidate(graph, 'z', .25, 1.)], 1)[0].uid == first.uid
+
+
+def test_lexicographic_family_limit_and_nonfinite_scores():
+    from copy import deepcopy
+    optimizer, graph, _ = setup_optimizer(lexicographic_fitness=True, max_families=1)
+    controller = optimizer.staged_search
+    other = deepcopy(graph)
+    next(node for node in other.nodes if node.name == 'scaling').content['name'] = 'normalization'
+    best = _candidate(other, 'z', .25, 1.)
+    worse = _candidate(graph, 'a', .25, 9.)
+    assert controller._description(best).family != controller._description(worse).family
+    controller.remember(best)
+    controller.remember(worse)
+    invalid = _candidate(other, 'z', .1, float('inf'))
+    controller.remember(invalid)
+    assert controller.survivors([invalid], 2) == [best]
 
 
 def test_stage_trace_is_exported_without_mutating_the_old_diagnostics_contract(tmp_path):
