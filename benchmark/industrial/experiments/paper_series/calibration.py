@@ -8,6 +8,7 @@ from ..supervised_pilot import execution
 from ..supervised_pilot.regression import score_regression
 from ..supervised_pilot.runtime import evaluate
 from .locks import read
+from .tser_scaling import TserExecution
 
 
 def check_training(row, job, profile):
@@ -47,11 +48,15 @@ def verified_successes(previous, spec, jobs, aliases, development, seed, profile
     return kept
 
 
-def calibrate_tser(session, data, output, budget, seed, receipt_sha256, *, accelerator, prior=None):
-    jobs, aliases = execution.calibration_jobs(data, receipt_sha256, device='cuda:0', regression=True)
+def calibrate_tser(session, data, output, budget, seed, receipt_sha256, *, accelerator, prior=None,
+                   profile=TserExecution()):
+    jobs, aliases = execution.calibration_jobs(data, receipt_sha256, device='cuda:0', regression=True,
+                                               policy_for_sizes=profile.training_policy)
     kept, previous = {}, {}
     if prior is not None:
         previous = read(output / 'prior-calibration.json', prior['sha256'])
+        if TserExecution(**previous.get('tser_execution', {})) != profile:
+            raise ValueError('Different TSER execution profile in prior calibration')
         kept = verified_successes(previous, prior, jobs, aliases, receipt_sha256, seed, accelerator.fit_profile)
     pending = {key: job for key, job in jobs.items() if key not in kept}
     if not pending:
@@ -71,4 +76,9 @@ def calibrate_tser(session, data, output, budget, seed, receipt_sha256, *, accel
     for field in ('stages', 'attempts'):
         reused = [row for row in previous.get(field, ()) if row['candidate_id'] in kept]
         receipt[field] = reused + fresh[field]
+    if profile != TserExecution():
+        receipt['tser_execution'] = asdict(profile)
+        if any(row['status'] != 'succeeded' for row in receipt['results']):
+            execution.write_record(output / 'calibration.json', receipt)
+            raise RuntimeError('Incomplete TSER calibration: no recipes released')
     return execution.finish_calibration(output, jobs, receipt)
