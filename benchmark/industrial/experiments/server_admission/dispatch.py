@@ -50,8 +50,8 @@ def _launch(job, mask, path):
                                 start_new_session=True)
 
 
-def run_block(directory, mode, jobs, *, clock=monotonic, observer=None):
-    """Stop admitting work after failure. Drain live processes without killing other clients."""
+def run_block(directory, mode, jobs, *, clock=monotonic, observer=None, isolate_failures=False):
+    """Drain live jobs on failure; optionally stop only the affected queue for job-local errors."""
     directory = Path(directory).resolve()
     measure = observe if observer is None else observer
     directory.mkdir()
@@ -70,6 +70,7 @@ def run_block(directory, mode, jobs, *, clock=monotonic, observer=None):
         masks = cpu_masks()
         free = list(masks)
         active, completed, failure = {}, [], None
+        lane_failures = {}
         started = clock()
         last_sample, healthy_since, paused = None, None, False
         missed_probe, telemetry_timeouts = False, 0
@@ -82,6 +83,17 @@ def run_block(directory, mode, jobs, *, clock=monotonic, observer=None):
                 temp = journal.with_suffix('.pending')
                 temp.write_text(json.dumps({proc.pid: job.name for proc, (_, job, _, _) in active.items()}))
                 temp.replace(journal)
+
+            def fail_job(lane, job, message):
+                nonlocal failure
+                if not isolate_failures:
+                    failure = failure or message
+                    return
+                skipped = [pending.name for pending in queues[lane]]
+                queues[lane].clear()
+                incident = dict(job=job.name, message=message, skipped=skipped)
+                lane_failures.setdefault(lane, []).append(incident)
+                event('lane_failure', lane=lane, **incident)
 
             while active or any(queues.values()):
                 now = clock()
@@ -98,7 +110,7 @@ def run_block(directory, mode, jobs, *, clock=monotonic, observer=None):
                     persist()
                     free.append(mask)
                     if code:
-                        failure = failure or f'{job.name} exited with {code}'
+                        fail_job(lane, job, f'{job.name} exited with {code}')
                 if failure:
                     if not active:
                         break
@@ -147,6 +159,7 @@ def run_block(directory, mode, jobs, *, clock=monotonic, observer=None):
                     sleep(1)
                     continue
                 capacity = 0 if paused else snapshot.available(running)
+                launch_failed = False
                 for _ in range(capacity):
                     charged = {k: sum(row['seconds'] for row in completed if row['lane'] == k) for k in LANES}
                     for lane, _, _, since in active.values():
@@ -162,17 +175,24 @@ def run_block(directory, mode, jobs, *, clock=monotonic, observer=None):
                     try:
                         proc = _launch(job, mask, directory / job.name)
                     except OSError as error:
-                        failure = f'{job.name}: {error}'
+                        launch_failed = True
+                        free.append(mask)
+                        fail_job(lane, job, f'{job.name}: {error}')
                         break
                     active[proc] = lane, job, mask, since
                     persist()
                     event('grant', job=job.name, lane=lane, pid=proc.pid, cpu=sorted(mask))
                 if not active:
                     if any(queues.values()) and not failure:
+                        if launch_failed:
+                            continue
                         failure = 'Insufficient idle capacity before dispatch'
                     break
                 sleep(1)
+        if lane_failures and not failure:
+            failure = '; '.join(item['message'] for errors in lane_failures.values() for item in errors)
         result = dict(mode=mode, seconds=clock() - started, completed=completed, failure=failure,
+                      lane_failures=lane_failures,
                       telemetry_timeouts=telemetry_timeouts)
         dump(directory / 'block.json', result)
         if failure:

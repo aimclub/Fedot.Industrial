@@ -23,7 +23,7 @@ from ..paper_m4_short import short_forecast
 from ..server_admission.forecast import verify_screen
 from ..server_admission.sweep import run
 from ..supervised_pilot.execution import write_record
-from ..supervised_pilot.protocol import tsc_protocol
+from .budget import series_budget
 
 
 TRANSFORMS = {'center': CenterWindows(), 'difference': DifferenceWindows(), 'smooth': SmoothWindows()}
@@ -161,7 +161,7 @@ def evolve(x, plan, report, output):
              if row['recipe'] == asdict(recipe_for(recipes, row['family']))}
     if set(cache) != {(Branch(key), t) for key in ARCHITECTURES for t in plan.screening}:
         raise ValueError('Incomplete selected TRAIN forecasts')
-    budget = tsc_protocol().search
+    budget = series_budget()
     rng, seen, native, population = Random(plan.seed), set(), {}, []
     history = OptHistory(ObjectiveInfo(metric_names=('rmse',)), default_save_dir=output)
     start = monotonic()
@@ -230,7 +230,7 @@ def run_series(panel, seal, seal_hash, name, row, runtime, output):
     if not report['complete']:
         return None
     pin = verify_screen(plan, report)
-    if any(trial['seconds'] > tsc_protocol().search.candidate_seconds
+    if any(trial['seconds'] > series_budget().candidate_seconds
            for stage in ('screening', 'screened', 'fixed') for trial in report[stage]):
         raise TimeoutError('M4 training exceeded the candidate budget')
     loss, key, branches = evolve(x, plan, report, output)

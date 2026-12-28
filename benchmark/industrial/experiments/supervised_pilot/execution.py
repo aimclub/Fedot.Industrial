@@ -44,7 +44,8 @@ def _batch(session, jobs, budget, seed, deadline, evaluator, attempts, *, accele
 
     tasks = tuple(EvaluationTask(key, seed) for key, _ in jobs)
     plan = DaskEvaluationPlan(tasks, max_workers=session.max_workers, candidate_timeout_seconds=budget.candidate_seconds,
-                              total_timeout_seconds=max(.001, deadline - time()))
+                              total_timeout_seconds=max(.001, deadline - time()),
+                              exclude_accelerator_queue=getattr(budget, 'exclude_accelerator_queue', False))
     payloads = tuple((task, job) for task, (_, job) in zip(tasks, jobs, strict=True))
     if accelerator is not None:
         from .staged import execute_pilot_stages

@@ -19,6 +19,16 @@ def test_priorities_do_not_expand_the_release(catalog):
     assert 'Tecator' not in names
 
 
+def test_paper_clock_is_local_to_this_series():
+    from benchmark.industrial.experiments.paper_series.budget import series_budget
+    from benchmark.industrial.experiments.supervised_pilot.protocol import tsc_protocol
+
+    budget = series_budget()
+    assert budget.exclude_accelerator_queue
+    assert (budget.candidate_seconds, budget.search_seconds, budget.process_seconds) == (720, 900, 1200)
+    assert tsc_protocol().search.candidate_seconds == 240
+
+
 def test_freeze_is_immutable_and_bound_to_task_and_plan(tmp_path):
     payload = {'graph': 'x'}
     token = freeze(tmp_path, 'plan', 'tsc', 'ACSF1', payload)
