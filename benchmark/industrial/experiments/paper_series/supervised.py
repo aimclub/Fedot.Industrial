@@ -18,7 +18,8 @@ from ...protocols.paper_tser_catalog import ARCHIVE_MD5, ARCHIVE_NAME, ARCHIVE_S
 from ..server_admission.resources import GIB
 from ..supervised_pilot import execution, staged, tsc_v3_official as official
 from ..supervised_pilot.data import Panel, _write_role, canonical_bytes, digest, read_assessment, read_development
-from ..supervised_pilot.protocol import search_space_version, tsc_protocol
+from ..supervised_pilot.protocol import search_space_version
+from .budget import series_budget
 from ..supervised_pilot.regression import exact_series_evidence, regression_splits
 from ..supervised_pilot.runtime import Job, ValidationFold
 from ..supervised_pilot.space import parse_graph
@@ -126,7 +127,7 @@ def prepare_tser(root, name, pin, temporal_seal, output):
 
 
 def tser_stage(output, role, action):
-    budget = tsc_protocol().search
+    budget = series_budget()
     accel = staged.PilotAccelerator(AcceleratorBudget(1, 8192), 8192, fit_profile=ORDERED_WINDOWS)
     with DaskEvaluationSession(3, DaskExecutionConfig(memory_limit=WORKER_MEMORY)) as session:
         args = session, output / 'development', output, budget, 42, role['development']
@@ -157,7 +158,7 @@ def freeze_tser(name, output, role):
 
 
 def verify_history(result):
-    budget = tsc_protocol().search
+    budget = series_budget()
     if (result['status'] != 'complete' or result['objective'] != 'rmse'
             or result['search_space'] != search_space_version(regression=True, expanded=True)
             or len(result['generations']) != budget.generations + 1):

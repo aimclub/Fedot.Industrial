@@ -104,6 +104,7 @@ class DaskEvaluationPlan:
     max_workers: int = 1
     candidate_timeout_seconds: float | None = None
     total_timeout_seconds: float | None = None
+    exclude_accelerator_queue: bool = False
 
     def __post_init__(self):
         if not isinstance(self.tasks, tuple) or not all(isinstance(task, EvaluationTask) for task in self.tasks):
@@ -112,5 +113,7 @@ class DaskEvaluationPlan:
             raise ValueError("candidate ids must be unique within a plan")
         if isinstance(self.max_workers, bool) or not isinstance(self.max_workers, int) or self.max_workers < 1:
             raise ValueError("max_workers must be a positive integer")
+        if not isinstance(self.exclude_accelerator_queue, bool):
+            raise ValueError("exclude_accelerator_queue must be a bool")
         positive_seconds(self.candidate_timeout_seconds, "candidate_timeout_seconds")
         positive_seconds(self.total_timeout_seconds, "total_timeout_seconds")

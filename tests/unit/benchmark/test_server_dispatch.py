@@ -102,6 +102,36 @@ def test_failed_job_blocks_further_dispatch(tmp_path, monkeypatch):
     assert json.loads((tmp_path / 'result/block.json').read_text())['failure']
 
 
+@pytest.mark.parametrize('launch_error', [False, True])
+def test_lane_failure_does_not_discard_other_queues(tmp_path, monkeypatch, launch_error):
+    monkeypatch.setattr(dispatch.Path, 'home', lambda: tmp_path)
+    monkeypatch.setattr(dispatch, '_members', lambda pid: iter([]))
+    monkeypatch.setattr(dispatch, 'sleep', lambda seconds: None)
+    monkeypatch.setattr(dispatch, 'observe', lambda path: Capacity(40441, 142, 94, 0))
+    monkeypatch.setattr(dispatch, 'cpu_masks', lambda: [{1}, {2}, {3}])
+    started = []
+
+    def start(job, mask, path):
+        started.append(job.name)
+        if launch_error and job.name == 'tser-0':
+            raise OSError('job failed to start')
+
+        class Process:
+            pid = len(started)
+
+            def poll(self):
+                return 9 if job.name == 'tser-0' else 0
+        return Process()
+
+    monkeypatch.setattr(dispatch, '_launch', start)
+    jobs = {k: [dispatch.Job(f'{k}-{i}', ('python',)) for i in range(2)] for k in LANES}
+    with pytest.raises(RuntimeError, match='tser-0'):
+        dispatch.run_block(tmp_path / 'result', 'static', jobs, isolate_failures=True)
+    report = json.loads((tmp_path / 'result/block.json').read_text())
+    assert sorted(started) == ['m4-0', 'm4-1', 'tsc-0', 'tsc-1', 'tser-0']
+    assert report['lane_failures']['tser'][0]['skipped'] == ['tser-1']
+
+
 @pytest.mark.parametrize('error', [dict(keys=[2, 1]), dict(values=[1.0, 2.1]), dict(id='wrong'),
                                    dict(metrics={'rmse': 1.01}), dict(values=[float('nan'), 2.])])
 def test_valid_time_does_not_excuse_changed_predictions(error):

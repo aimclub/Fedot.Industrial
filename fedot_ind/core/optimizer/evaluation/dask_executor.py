@@ -458,6 +458,8 @@ def _run_loop(session, plan, payloads, evaluate, token, deadline, config, on_att
                     for task, payload, chain in zip(plan.tasks, worker_payloads, chains))
     sources = {task.candidate_id: payload for task, payload in zip(plan.tasks, payloads, strict=True)}
     active, finalizing, results, first_started = {}, {}, {}, {}
+    # Keep wall timestamps for receipts. Only the candidate clock can pause between stages.
+    budget_started = {}
     last_worker = {}
     run_id = uuid4().hex
     ordinal = 0
@@ -470,9 +472,12 @@ def _run_loop(session, plan, payloads, evaluate, token, deadline, config, on_att
                                   flight.worker, status, flight.submitted - work.ready,
                                   monotonic() - flight.submitted, work.stage.accelerator_mib))
 
-    def candidate_expired(started):
+    def pause_for_gpu(work):
+        return plan.exclude_accelerator_queue and work.stage.accelerator_mib > 0
+
+    def candidate_expired(uid, now):
         return (plan.candidate_timeout_seconds is not None
-                and monotonic() - started >= plan.candidate_timeout_seconds)
+                and now - budget_started[uid] >= plan.candidate_timeout_seconds)
 
     def stop_pending(work, reason):
         uid = work.task.candidate_id
@@ -484,9 +489,9 @@ def _run_loop(session, plan, payloads, evaluate, token, deadline, config, on_att
         if on_attempt is not None and worker is not None:
             on_attempt(DaskAttempt(uid, work.attempt + 1, worker, reason[0], results[uid].error))
 
-    def finalization_stop(started):
+    def finalization_stop(uid):
         reason = _stop_reason(token, deadline)
-        if reason is None and candidate_expired(started):
+        if reason is None and candidate_expired(uid, monotonic()):
             return (ExecutionStatus.TIMED_OUT, 'EvaluationTimeout', 'Dask candidate deadline reached in finalization')
         return reason
 
@@ -499,7 +504,7 @@ def _run_loop(session, plan, payloads, evaluate, token, deadline, config, on_att
             pending.appendleft(work.retry(monotonic()))
             return
         if result.status is ExecutionStatus.SUCCEEDED:
-            reason = finalization_stop(flight.started)
+            reason = finalization_stop(uid)
             if reason is not None:
                 result = _failed(flight.task, reason[0], flight.started, *reason[1:])
             elif on_success is not None:
@@ -519,7 +524,7 @@ def _run_loop(session, plan, payloads, evaluate, token, deadline, config, on_att
                 _log_discarded_finalization(uid, future)
             else:
                 flight = item.flight
-                reason = finalization_stop(flight.started)
+                reason = finalization_stop(uid)
                 if reason is None:
                     try:
                         value = future.result()
@@ -527,19 +532,19 @@ def _run_loop(session, plan, payloads, evaluate, token, deadline, config, on_att
                     except Exception as error:
                         result = _failed(flight.task, ExecutionStatus.FAILED, flight.started,
                                          type(error).__name__, str(error))
-                    reason = finalization_stop(flight.started)
+                    reason = finalization_stop(uid)
                 if reason is not None:
                     _log_discarded_finalization(uid, future)
                     result = _failed(flight.task, reason[0], flight.started, *reason[1:])
                 record_finalization(uid, result)
         for uid, item in tuple(finalizing.items()):
             flight = item.flight
-            reason = finalization_stop(flight.started)
+            reason = finalization_stop(uid)
             if reason is not None:
                 record_finalization(uid, _failed(flight.task, reason[0], flight.started, *reason[1:]))
         if finalizing and finalizer.running is None:
             uid, item = next(iter(finalizing.items()))
-            finalizer.start(uid, sources[uid], item.receipt.value, partial(finalization_stop, item.flight.started))
+            finalizer.start(uid, sources[uid], item.receipt.value, partial(finalization_stop, uid))
 
     try:
         while pending or active or finalizing:
@@ -564,7 +569,8 @@ def _run_loop(session, plan, payloads, evaluate, token, deadline, config, on_att
                 for _ in range(len(pending)):
                     work = pending.popleft()
                     uid = work.task.candidate_id
-                    if uid in first_started and candidate_expired(first_started[uid]):
+                    now = work.ready if pause_for_gpu(work) else monotonic()
+                    if uid in first_started and candidate_expired(uid, now):
                         stop_pending(work, (ExecutionStatus.TIMED_OUT, 'EvaluationTimeout',
                                             'Dask candidate deadline reached before the next stage'))
                     else:
@@ -578,10 +584,9 @@ def _run_loop(session, plan, payloads, evaluate, token, deadline, config, on_att
             for uid, flight in tuple(active.items()):
                 cleanup_failed = False
                 now = monotonic()
-                expired = (plan.candidate_timeout_seconds is not None
-                           and now - flight.started >= plan.candidate_timeout_seconds)
+                expired = candidate_expired(uid, now)
                 action = flight_action(
-                    now=now, started=flight.started, timeout=plan.candidate_timeout_seconds,
+                    now=now, started=budget_started[uid], timeout=plan.candidate_timeout_seconds,
                     result_ready=not expired and (flight.result_path.exists() or flight.future.done()),
                     worker_available=flight.worker in session.worker_addresses)
                 if action is FlightAction.TIMEOUT:
@@ -601,8 +606,7 @@ def _run_loop(session, plan, payloads, evaluate, token, deadline, config, on_att
                     reason = _stop_reason(token, deadline)
                     if reason:
                         result = _failed(flight.task, reason[0], flight.started, *reason[1:])
-                    elif (plan.candidate_timeout_seconds is not None
-                          and monotonic() - flight.started >= plan.candidate_timeout_seconds):
+                    elif candidate_expired(uid, monotonic()):
                         result = _failed(flight.task, ExecutionStatus.TIMED_OUT, flight.started,
                                          "EvaluationTimeout", "Result arrived after the Dask candidate deadline")
                 elif action is FlightAction.WORKER_LOST:
@@ -659,9 +663,13 @@ def _run_loop(session, plan, payloads, evaluate, token, deadline, config, on_att
                 del pending[index]
                 task = work.task
                 submitted = monotonic()
-                started = first_started.setdefault(task.candidate_id, submitted)
-                if (plan.candidate_timeout_seconds is not None
-                        and submitted - started >= plan.candidate_timeout_seconds):
+                uid = task.candidate_id
+                started = first_started.setdefault(uid, submitted)
+                if uid in budget_started and pause_for_gpu(work):
+                    budget_started[uid] += submitted - work.ready
+                else:
+                    budget_started.setdefault(uid, started)
+                if candidate_expired(uid, submitted):
                     stop_pending(work, (ExecutionStatus.TIMED_OUT, 'EvaluationTimeout',
                                         'Dask candidate deadline reached before the next stage'))
                     continue
@@ -711,7 +719,8 @@ def execute_dask_plan(plan, payloads, evaluate, *, config=None, cancellation=Non
 
     Infrastructure retries are bounded and opt-in. Model exceptions are never
     retried. Startup counts against the total budget; candidate budgets start at
-    first submission and never reset between attempts. All payloads are trusted
+    first submission and never reset between attempts. Optional accelerator
+    queue exclusions never extend the total deadline. All payloads are trusted
     local Python objects, not untrusted network requests.
 
     An attempt is reported before accepting its successful result. Cancellation

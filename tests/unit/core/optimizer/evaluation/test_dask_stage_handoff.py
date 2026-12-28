@@ -112,6 +112,43 @@ def test_stopped_continuation_records_candidate_attempt_but_not_unsubmitted_stag
     assert [(s.stage, s.status) for s in stages] == [('prepare', ExecutionStatus.SUCCEEDED)]
 
 
+@pytest.mark.parametrize('exclude, total, status', [
+    (True, 900, ExecutionStatus.SUCCEEDED),
+    (False, 900, ExecutionStatus.TIMED_OUT),
+    (True, 750, ExecutionStatus.TIMED_OUT),
+])
+def test_gpu_wait_only_pauses_opted_in_candidate_clock(worker, monkeypatch, exclude, total, status):
+    clock = SimpleNamespace(now=0.)
+    monkeypatch.setattr(dask_executor, 'monotonic', lambda: clock.now)
+    monkeypatch.setattr(dask_executor, 'sleep', lambda _: None)
+    monkeypatch.setattr('fedot_ind.core.optimizer.evaluation.executors.monotonic', lambda: clock.now)
+    select = dask_executor.next_ready
+    stages = []
+
+    def queue(pending, *args, **kwargs):
+        if pending[0].stage.accelerator_mib and clock.now < 750:
+            clock.now += 750.
+            return None
+        return select(pending, *args, **kwargs)
+
+    def submit(function, task, payload, evaluate, digest, path, **kwargs):
+        function(task, payload, evaluate, digest, path, **_options(kwargs))
+        clock.now += 1.
+        return Mock(status='finished')
+
+    monkeypatch.setattr(dask_executor, 'next_ready', queue)
+    plan = DaskEvaluationPlan((EvaluationTask('candidate'),), candidate_timeout_seconds=720.,
+                              total_timeout_seconds=total, exclude_accelerator_queue=exclude)
+    result, = dask_executor.execute_dask_plan(plan, (3,), abs, stages=_chain(),
+                                              session=_session(monkeypatch, submit), on_stage=stages.append)
+    assert result.status is status
+    if status is ExecutionStatus.SUCCEEDED:
+        assert result.value == 8 and result.duration_seconds == 752.
+        assert stages[-1].queue_seconds == 750.
+    else:
+        assert len(stages) == 1
+
+
 def test_fit_failure_unwinds_before_worker_cleanup_and_receipt(worker, tmp_path):
     path = tmp_path / '1.result'
     references = []

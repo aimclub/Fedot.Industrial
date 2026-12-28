@@ -14,7 +14,7 @@ MODULE = 'benchmark.industrial.experiments.paper_series.campaign'
 def checked_plan(config):
     from ..supervised_pilot.search_journal import runtime_revision
     from ..supervised_pilot.tsc_v3_campaign import campaign_plan
-    from ..supervised_pilot.protocol import tsc_protocol
+    from .budget import series_budget
     from ...protocols.paper_tser_catalog import DATASETS
     from ...protocols.paper_m4_series import series_plan, local_coverage
     from ...protocols.paper_m4 import frozen_panel
@@ -39,7 +39,7 @@ def checked_plan(config):
                 groups=frozen_panel(), seal=seal, official_test_used=False, seed=42,
                 profile=dict(supervised=ORDERED_WINDOWS, forecast=ORDERED_REPLAY,
                              tsc=asdict(ADMISSION), worker_memory=WORKER_MEMORY,
-                             tser_and_m4={**asdict(tsc_protocol().search), 'seeds': [42]}))
+                             tser_and_m4=asdict(series_budget())))
 
 
 def prepare(directory, config_path):
@@ -116,7 +116,7 @@ def launch(directory, pin, plan):
     queues = jobs(directory, pin, plan)
     print('Queues', {key: len(rows) for key, rows in queues.items()}, pin, flush=True)
     with monitor_context():
-        run_block(directory / 'dispatch', 'static', queues)
+        run_block(directory / 'dispatch', 'static', queues, isolate_failures=True)
 
 
 def bind(directory, pin, lane, name, decision):
