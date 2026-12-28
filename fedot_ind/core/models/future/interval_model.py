@@ -38,6 +38,40 @@ def _visibility(prefix, visible):
     return visible
 
 
+def _validate_train_split(n, fit_rows, checkpoint_rows, mode):
+    fit, checkpoint = _validate_split(
+        fit_rows, checkpoint_rows, n,
+        require_checkpoint=mode is not IntervalTrainingMode.initial or checkpoint_rows is not None,
+    )
+    checkpoint_size = 0 if checkpoint is None else len(checkpoint)
+    if len(fit) + checkpoint_size != n:
+        raise ValueError("fit_rows and checkpoint_rows must cover exactly the supplied TRAIN fold")
+    return fit, checkpoint
+
+
+def _prepare_targets(prefix, visible, config, *, labels, labeled_rows, suffix):
+    """Validate task supervision and expose suffixes to the encoder only in Hybrid."""
+    if labels is None and labeled_rows is not None:
+        raise ValueError("labeled_rows requires labels")
+    if labels is not None:
+        n = len(prefix)
+        labeled_rows = torch.arange(n) if labeled_rows is None else _rows(labeled_rows, n)
+        if np.shape(labels) != (len(labeled_rows),):
+            raise ValueError("Pass only the labels corresponding to labeled_rows, in order")
+
+    if suffix is None:
+        if labels is None:
+            raise ValueError("Supply TRAIN labels or suffixes")
+        if config.mode is IntervalTrainingMode.hybrid:
+            raise ValueError("Hybrid requires raw TRAIN suffixes")
+        return labeled_rows, None
+
+    valid = _eligible_rows(prefix, visible, config.protocol)
+    _validate_suffix(suffix, valid)
+    target = HybridTarget(suffix.detach(), valid) if config.mode is IntervalTrainingMode.hybrid else None
+    return labeled_rows, target
+
+
 @torch.no_grad()
 def _encode(encoder, config, prefix, visible):
     tokens = []
@@ -91,30 +125,11 @@ class FutureIntervalModel:
         if not isinstance(config, IntervalModelConfig):
             raise TypeError("Expected an IntervalModelConfig")
         visible = _visibility(prefix, visible)
-        n = len(prefix)
-        fit, checkpoint = _validate_split(
-            fit_rows, checkpoint_rows, n,
-            require_checkpoint=config.mode is not IntervalTrainingMode.initial or checkpoint_rows is not None,
+        fit, checkpoint = _validate_train_split(len(prefix), fit_rows, checkpoint_rows, config.mode)
+        labeled_rows, target = _prepare_targets(
+            prefix, visible, config, labels=labels, labeled_rows=labeled_rows, suffix=suffix,
         )
-        if len(fit) + (0 if checkpoint is None else len(checkpoint)) != n:
-            raise ValueError("fit_rows and checkpoint_rows must cover exactly the supplied TRAIN fold")
-        if labels is None and labeled_rows is not None:
-            raise ValueError("labeled_rows requires labels")
-        if labels is not None:
-            labeled_rows = torch.arange(n) if labeled_rows is None else _rows(labeled_rows, n)
-            if np.shape(labels) != (len(labeled_rows),):
-                raise ValueError("Pass only the labels corresponding to labeled_rows, in order")
-        if labels is None and suffix is None:
-            raise ValueError("Supply TRAIN labels or suffixes")
-        if config.mode is IntervalTrainingMode.hybrid and suffix is None:
-            raise ValueError("Hybrid requires raw TRAIN suffixes")
 
-        target = None
-        if suffix is not None:
-            valid = _eligible_rows(prefix, visible, config.protocol)
-            _validate_suffix(suffix, valid)
-            if config.mode is IntervalTrainingMode.hybrid:
-                target = HybridTarget(suffix.detach(), valid)
         encoder = fit_interval_fusion(
             prefix, visible, fit, checkpoint, tokenizer=config.tokenizer, family=config.family,
             fusion_options=config.fusion_options, mode=config.mode, hybrid_target=target,

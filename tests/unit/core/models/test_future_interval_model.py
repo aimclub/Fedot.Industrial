@@ -165,6 +165,8 @@ def test_hybrid_history_ignores_hidden_train_values_and_fits_bank_on_fit_rows_on
 @pytest.mark.parametrize("kwargs,match", [
     (dict(fit_rows=range(8)), "cover"),
     (dict(checkpoint_rows=[0, 10, 11]), "disjoint"),
+    (dict(labels=None, labeled_rows=[0]), "labeled_rows requires labels"),
+    (dict(labels=None), "Supply TRAIN labels or suffixes"),
     (dict(labeled_rows=[0, 0]), "unique"),
     (dict(labeled_rows=[0, 12]), "within"),
     (dict(labeled_rows=[0, 2]), "only the labels"),
