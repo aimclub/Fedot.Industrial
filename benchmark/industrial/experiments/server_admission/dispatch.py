@@ -1,5 +1,6 @@
 """Run one predeclared cold block. Only this process may issue reservations."""
 
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 import json
 import os
@@ -62,8 +63,42 @@ def _launch(job, mask, path):
                                 start_new_session=True)
 
 
-def run_block(directory, mode, jobs, *, clock=monotonic, observer=None, isolate_failures=False):
-    """Drain live jobs on failure; optionally stop only the affected queue for job-local errors."""
+@dataclass(frozen=True)
+class InheritedJob:
+    """A running task whose original dispatcher has relinquished the host lock."""
+    lane: str
+    job: Job
+    pid: int
+    created: float
+    mask: frozenset[int]
+    receipt: Callable[[], bool]
+
+    def poll(self):
+        if any(_members(self.pid)):
+            return None
+        # A non-parent cannot waitpid. Never infer success from a vanished PID.
+        return 0 if self.receipt() else 1
+
+
+def verify_handoff(previous, inherited, masks):
+    if (not inherited or previous != {str(p.pid): p.job.name for p in inherited}
+            or len(inherited) != len(previous)
+            or len({p.mask for p in inherited}) != len(inherited)
+            or len({p.lane for p in inherited}) != len(inherited)):
+        raise ValueError('Transferred jobs differ from the live reservations')
+    for item in inherited:
+        process = psutil.Process(item.pid)
+        if (item.lane not in LANES or item.mask not in masks or process.create_time() != item.created
+                or os.getpgid(item.pid) != item.pid or frozenset(process.cpu_affinity()) != item.mask
+                or tuple(process.cmdline()) != item.job.command or not callable(item.receipt)):
+            raise ValueError('Unverified inherited job identity or CPU allocation')
+
+
+def run_block(directory, mode, jobs, *, clock=monotonic, observer=None, isolate_failures=False,
+              inherited=(), prior_seconds=None, continue_on_job_failure=False):
+    """Allow independent jobs to drain after a task error, but never ignore host failures."""
+    if continue_on_job_failure and not isolate_failures:
+        raise ValueError('Job continuation requires failure isolation')
     directory = Path(directory).resolve()
     measure = observe if observer is None else observer
     directory.mkdir()
@@ -73,10 +108,16 @@ def run_block(directory, mode, jobs, *, clock=monotonic, observer=None, isolate_
     with FileLock(str(lock), timeout=0):
         journal = lock.with_suffix('.leases')
         previous = _read_leases(journal)
-        if any(any(_members(int(pid))) for pid in previous):
+        if inherited:
+            if mode != 'static':
+                raise ValueError('Only static queues support live handoff')
+            verify_handoff(previous, inherited, cpu_masks())
+        elif any(any(_members(int(pid))) for pid in previous):
             raise RuntimeError('A previous coordinator still owns live processes')
         queues = {k: list(jobs.get(k, ())) for k in LANES}
-        if len({job.name for queue in queues.values() for job in queue}) != sum(map(len, queues.values())):
+        names = [job.name for queue in queues.values() for job in queue]
+        names.extend(p.job.name for p in inherited)
+        if len(set(names)) != len(names):
             raise ValueError('Duplicate task')
         masks = cpu_masks()
         free = list(masks)
@@ -95,16 +136,23 @@ def run_block(directory, mode, jobs, *, clock=monotonic, observer=None, isolate_
                 temp.write_text(json.dumps({proc.pid: job.name for proc, (_, job, _, _) in active.items()}))
                 temp.replace(journal)
 
-            def fail_job(lane, job, message):
+            def fail_job(lane, job, message, *, launched=False):
                 nonlocal failure
                 if not isolate_failures:
                     failure = failure or message
                     return
-                skipped = [pending.name for pending in queues[lane]]
-                queues[lane].clear()
+                keep_queue = launched and continue_on_job_failure
+                skipped = [] if keep_queue else [pending.name for pending in queues[lane]]
+                if not keep_queue:
+                    queues[lane].clear()
                 incident = dict(job=job.name, message=message, skipped=skipped)
                 lane_failures.setdefault(lane, []).append(incident)
-                event('lane_failure', lane=lane, **incident)
+                event('job_failure' if keep_queue else 'lane_failure', lane=lane, **incident)
+
+            for item in inherited:
+                free.remove(item.mask)
+                active[item] = item.lane, item.job, item.mask, started
+                event('adopt', lane=item.lane, job=item.job.name, pid=item.pid, cpu=sorted(item.mask))
 
             while active or any(queues.values()):
                 now = clock()
@@ -121,7 +169,7 @@ def run_block(directory, mode, jobs, *, clock=monotonic, observer=None, isolate_
                     persist()
                     free.append(mask)
                     if code:
-                        fail_job(lane, job, f'{job.name} exited with {code}')
+                        fail_job(lane, job, f'{job.name} exited with {code}', launched=True)
                 if failure:
                     if not active:
                         break
@@ -172,7 +220,8 @@ def run_block(directory, mode, jobs, *, clock=monotonic, observer=None, isolate_
                 capacity = 0 if paused else snapshot.available(running)
                 launch_failed = False
                 for _ in range(capacity):
-                    charged = {k: sum(row['seconds'] for row in completed if row['lane'] == k) for k in LANES}
+                    charged = {k: (prior_seconds or {}).get(k, 0.) +
+                               sum(row['seconds'] for row in completed if row['lane'] == k) for k in LANES}
                     for lane, _, _, since in active.values():
                         charged[lane] += max(0., now - since)
                     lane = next_lane(mode, queues, [item[0] for item in active.values()], charged)

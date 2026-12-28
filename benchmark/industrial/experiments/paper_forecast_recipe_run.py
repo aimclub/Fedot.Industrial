@@ -14,11 +14,15 @@ from benchmark.industrial.protocols.paper_forecast_recipes import ARCHITECTURES,
 
 @dataclass
 class _Budget:
-    limit: float
+    limit: float | None
     spent: float = 0.
 
+    @property
+    def available(self):
+        return self.limit is None or self.spent < self.limit
+
     def run(self, action):
-        if self.spent >= self.limit:
+        if not self.available:
             return dict(status='not_admitted', reason='Full budget exhausted', seconds=0.)
         return self.charge(measure(action))
 
@@ -27,7 +31,7 @@ class _Budget:
         if not isfinite(duration) or duration < 0:
             raise ValueError('Invalid measured fit duration')
         self.spent += duration
-        if self.spent > self.limit:
+        if self.limit is not None and self.spent > self.limit:
             previous = result.get('reason')
             return dict(status='over_budget', seconds=duration, reason='Full budget expired during this job'
                         + (f'; job also failed: {previous}' if previous is not None else ''))

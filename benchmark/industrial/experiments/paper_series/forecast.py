@@ -212,20 +212,26 @@ def evolve(x, plan, report, output):
     return population[0]
 
 
-def run_series(panel, seal, seal_hash, name, row, runtime, output):
+def run_series(panel, seal, seal_hash, name, row, runtime, output, *, resume=None, start_deadline=None):
+    from .grid_recovery import GridJournal
     n, h, s = row['length'], row['horizon'], row['season']
     asset = LocalAsset(f'{name}/forecast-train.npy', row['train_sha256'])
     x = load_train_vector(panel, asset, n)
     result = dict(method=row['method'], graph=None, coverage=asdict(local_coverage(name, n)))
     if row['method'] == SHORT:
+        if resume is not None:
+            raise ValueError('Short series have no grid to resume')
+        if start_deadline:
+            start_deadline()
         check_decision(name, n, SHORT, None)
         for role in ('assessment', 'final'):
             values = short_forecast(panel, seal, seal_hash, name, role=role)
             result[role] = values.tolist()
         return result
     plan = Plan(name, row['train_sha256'], runtime, n, h, s, ADMISSION_CONTEXT, 42,
-                'cuda:0', *admission_origins(n, h), 900, ORDERED_REPLAY)
-    report = run(panel, asset, plan, plan.key)
+                'cuda:0', *admission_origins(n, h), None, ORDERED_REPLAY)
+    journal = GridJournal(output, plan, x, resume)
+    report = run(panel, asset, plan, plan.key, journal=journal)
     write_record(output / 'grid.json', report)
     if not report['complete']:
         return None
@@ -233,6 +239,8 @@ def run_series(panel, seal, seal_hash, name, row, runtime, output):
     if any(trial['seconds'] > series_budget().candidate_seconds
            for stage in ('screening', 'screened', 'fixed') for trial in report[stage]):
         raise TimeoutError('M4 training exceeded the candidate budget')
+    if start_deadline:
+        start_deadline()
     loss, key, branches = evolve(x, plan, report, output)
     spec = graph(branches, report['recipe'])
     check_decision(name, n, FULL, spec)

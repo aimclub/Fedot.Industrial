@@ -12,7 +12,7 @@ from ...protocols.paper import identity
 from ...protocols.paper_m4 import REVISION, series_group
 from ...protocols.paper_m4_series import FULL, check_decision
 from ..paper_forecast_recipe_run import load_train_vector
-from .locks import locked, reserve, save
+from .locks import locked, read, reserve, save
 
 TEST_BLOBS = {
     'Daily': (576459, '141594f92a932b99000c0566d94f0130ee3ec635'),
@@ -49,9 +49,24 @@ def compare(x, truth, values, season):
                 mase_exclusion='zero_scale' if mase is None else None)
 
 
-def score_group(panel, directory, group, rows, plan_pin, pins, read_targets=official_targets):
+def score_group(panel, directory, group, rows, plan_pin, pins, read_targets=official_targets,
+                *, prior_directory=None, coverage_pin=None):
     expected = {key for key in rows if series_group(key) == group}
-    if set(pins) != expected or len(expected) != 100:
+    if len(expected) != 100:
+        raise ValueError('Expected the entire pinned M4 frequency')
+    carried = set()
+    if prior_directory is not None or coverage_pin is not None:
+        if prior_directory is None or coverage_pin is None:
+            raise ValueError('Supplement requires a pinned coverage report')
+        previous = read(prior_directory / group / 'coverage.json', coverage_pin)
+        missing = set(previous['missing'])
+        carried = {key for key in expected if (prior_directory / key / 'score.json').exists()}
+        if (previous != dict(total=len(expected), scored=len(carried), missing=sorted(expected - carried))
+                or not missing or set(pins) != missing):
+            raise ValueError('Supplement must include only the entire unscored remainder')
+    if any((directory / key / 'score.json').exists() for key in pins):
+        raise FileExistsError('Refusing to evaluate a scored series again')
+    if set(pins) != expected - carried:
         raise ValueError('Need a terminal TRAIN record for every series of this frequency')
     decisions = {}
     for name in sorted(pins):
@@ -78,5 +93,5 @@ def score_group(panel, directory, group, rows, plan_pin, pins, read_targets=offi
         values = compare(x, targets[name], item['final'], row['season'])
         save(directory / name / 'score.json', dict(freeze_sha256=pins[name], dataset=name,
              official_test_used=True, method=item['method'], release=TEST_BLOBS[group][1], **values))
-    save(guard / 'coverage.json', dict(total=len(expected), scored=len(decisions),
-                                       missing=sorted(expected - set(decisions))))
+    save(guard / 'coverage.json', dict(total=len(expected), scored=len(carried) + len(decisions),
+                                       missing=sorted(expected - carried - set(decisions))))
