@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from types import MappingProxyType
+
 from fedot_ind.core.models.composite_templates import CompositeHorizonError
 from fedot_ind.core.optimizer.graph_validation.adapters import project_runtime_graph
 from fedot_ind.core.optimizer.graph_validation.contracts import (
     ModelFeatureFlow,
+    OperationCapabilities,
     ValidationIssue,
     ValidationIssueCode,
     ValidationReport,
@@ -23,7 +27,13 @@ EXPECTED_GRAPH_ADAPTATION_ERRORS = (
 
 
 class IndustrialGraphVerifier:
-    """Expose the historical bool verifier API and retain a complete report."""
+    """Validate graphs and retain the latest report.
+
+    An optional capability index replaces Industrial declarations for this
+    verifier and its mutation planner. Only the node factory enables proposals.
+    """
+
+    _capability_index: dict[str, OperationCapabilities] | None = None
 
     def __init__(
             self,
@@ -36,7 +46,17 @@ class IndustrialGraphVerifier:
             legacy_verifier: object | None = None,
             input_data_type: object | None = None,
             model_feature_flow: ModelFeatureFlow = ModelFeatureFlow.DECLARED_OUTPUT,
+            capability_index: Mapping[str, OperationCapabilities] | None = None,
     ) -> None:
+        if capability_index is not None:
+            if not isinstance(capability_index, Mapping):
+                raise TypeError("Expected a mapping of operation names to capabilities")
+            for name, capability in capability_index.items():
+                if not isinstance(capability, OperationCapabilities):
+                    raise TypeError("Expected OperationCapabilities in capability_index")
+                if name != capability.name:
+                    raise ValueError("Capability index key must match the operation name")
+            self._capability_index = dict(capability_index)
         self.adapter = adapter
         self.task_type = task_type
         self.forecast_horizon = forecast_horizon
@@ -46,6 +66,11 @@ class IndustrialGraphVerifier:
         self.input_data_type = input_data_type
         self.model_feature_flow = model_feature_flow
         self.last_report: ValidationReport | None = None
+
+    @property
+    def capability_index(self) -> Mapping[str, OperationCapabilities] | None:
+        """Expose a read-only view while keeping the verifier picklable."""
+        return None if self._capability_index is None else MappingProxyType(self._capability_index)
 
     def __call__(self, graph: object) -> bool:
         return self.verify(graph)
@@ -76,6 +101,7 @@ class IndustrialGraphVerifier:
                 require_serializable=self.require_serializable,
                 input_data_type=self.input_data_type,
                 model_feature_flow=self.model_feature_flow,
+                capability_index=self.capability_index,
             )
         except CompositeHorizonError as error:
             self.last_report = ValidationReport(

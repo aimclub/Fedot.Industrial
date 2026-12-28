@@ -15,7 +15,7 @@ from golem.core.optimisers.graph import OptGraph, OptNode
 
 from fedot_ind.core.optimizer.graph_validation.adapters import infer_forecast_horizon, project_runtime_graph
 from fedot_ind.core.optimizer.graph_validation import (
-    GraphSpec, ModelFeatureFlow, NodePosition, OperationCapabilities, OperationKind,
+    GraphSpec, IndustrialGraphVerifier, ModelFeatureFlow, NodePosition, OperationCapabilities, OperationKind,
     capabilities_from_runtime_node, industrial_capability_index, infer_validation_context,
 )
 from fedot_ind.core.optimizer.configuration import MutationPlanningPolicy
@@ -38,6 +38,11 @@ class RuntimeOperationCatalog:
     unavailable: tuple[str, ...] = ()
 
 
+def _local_capabilities(graph_generation_params):
+    verifier = getattr(graph_generation_params, 'verifier', None)
+    return verifier.capability_index if isinstance(verifier, IndustrialGraphVerifier) else None
+
+
 def load_runtime_operation_catalog(graph_generation_params) -> RuntimeOperationCatalog:
     """Project enabled operations, never introduce operations from a global pool.
 
@@ -53,14 +58,15 @@ def load_runtime_operation_catalog(graph_generation_params) -> RuntimeOperationC
         getter = getattr(factory, "get_all_available_operations", None)
         names = tuple(getter() or ()) if callable(getter) else ()
         primary, secondary = set(names), set(names)
-    declared = industrial_capability_index()
+    local = _local_capabilities(graph_generation_params)
+    declared = industrial_capability_index() if local is None else local
     result, unavailable = [], []
     for name in sorted(primary | secondary):
         if not isinstance(name, str):
             unavailable.append(str(name))
             continue
         capability = declared.get(name)
-        if capability is None:
+        if capability is None and local is None:
             from fedot.core.pipelines.node import PipelineNode
             capability = capabilities_from_runtime_node(PipelineNode(name), capability_index=declared)
         if capability is None or capability.kind is OperationKind.UNKNOWN:
@@ -99,7 +105,9 @@ def install_extension_aware_advisor(graph_generation_params) -> None:
     if type(previous) is not PipelineChangeAdvisor:
         return
     task, _ = infer_validation_context(graph_generation_params)
-    declared = industrial_capability_index()
+    declared = _local_capabilities(graph_generation_params)
+    if declared is None:
+        declared = industrial_capability_index()
     catalog = load_runtime_operation_catalog(graph_generation_params)
     enabled = tuple(capability for capability in catalog.capabilities
                     if capability.name in declared and task in capability.task_types)
@@ -125,6 +133,7 @@ def project_for_mutation(graph, graph_generation_params) -> GraphSpec:
     _, spec = project_runtime_graph(
         graph, adapter=graph_generation_params.adapter, task_type=task, requested_device=device,
         forecast_horizon=infer_forecast_horizon(graph_generation_params),
+        capability_index=_local_capabilities(graph_generation_params),
         input_data_type=getattr(verifier, 'input_data_type', None),
         model_feature_flow=getattr(verifier, 'model_feature_flow',
                                    ModelFeatureFlow.DECLARED_OUTPUT))
