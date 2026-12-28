@@ -6,7 +6,6 @@ from importlib.metadata import version
 from pathlib import Path
 import subprocess
 
-import numpy as np
 
 from ...protocols.json_io import read_protocol_json
 from ...protocols.paper_tsc_controls import LOCAL_MANTIS, MANTIS_REVISION, local_controls
