@@ -1,5 +1,6 @@
 from dataclasses import replace
 from copy import deepcopy
+import random
 from types import SimpleNamespace
 
 import pytest
@@ -431,6 +432,70 @@ def test_runtime_verifier_can_reject_a_structurally_valid_plan_once():
     assert operator.last_execution.status is MutationExecutionStatus.REJECTED
 
 
+def test_proposal_filter_keeps_the_available_replacement_before_sampling():
+    operator, parent = _planned([MutationTypesEnum.single_change])
+    original = deepcopy(parent.graph)
+    operator.proposal_eligible = lambda graph: graph.root_node.name == 'dtreg'
+    with operator_random_scope(42):
+        child = operator(parent)
+    assert child.graph.root_node.name == 'dtreg'
+    assert parent.graph == original
+    execution = operator.last_execution
+    assert execution.admissible == 1
+    report = execution.to_record()['planning']
+    assert report['reason_counts']['search_admission_filtered'] == 1
+    assert report['status_counts']['accepted'] == 1
+    assert sum(report['status_counts'].values()) == report['examined']
+
+
+def test_proposal_filter_can_exhaust_the_pool_without_submitting_a_child():
+    operator, parent = _planned([MutationTypesEnum.single_change],
+                                verifier=lambda graph: pytest.fail("unexpected final verification"))
+    operator.proposal_eligible = lambda graph: False
+    operator.candidate_observer = lambda child: pytest.fail("unexpected candidate")
+    assert operator(parent) == []
+    assert operator.last_execution.parent_exhausted
+    report = operator.last_execution.to_record()['planning']
+    assert report['reason_counts']['search_admission_filtered'] == 2
+
+
+def test_permissive_proposal_filter_preserves_sampling_and_final_verification():
+    verified = []
+    operator, parent = _planned(verifier=lambda graph: verified.append(graph) or True)
+    with operator_random_scope(17):
+        original = operator(parent)
+        state = random.getstate()
+    operator.proposal_eligible = lambda graph: True
+    with operator_random_scope(17):
+        child = operator(parent)
+        assert random.getstate() == state
+    assert child.graph == original.graph
+    assert child.metadata["mutation_execution"] == original.metadata["mutation_execution"]
+    assert verified == [original.graph, child.graph]
+
+
+def test_proposal_filter_does_not_override_advisor_vetoes():
+    operator, parent = _planned([MutationTypesEnum.single_change])
+    operator.graph_generation_params.advisor.propose_change = lambda node, candidates: []
+    operator.proposal_eligible = lambda graph: pytest.fail("advisor vetoed this replacement")
+    assert operator(parent) == []
+    assert operator.last_execution.to_record()['planning']['reason_counts']['advisor_rejected'] == 2
+
+
+def test_filtered_structural_actions_leave_parameter_mutation_available():
+    from fedot_ind.core.optimizer.search_policy import ParameterGrid
+    from fedot_ind.core.optimizer.search_policy.parameters import BoundedParameterMutation
+
+    change = BoundedParameterMutation((ParameterGrid('ridge', 'alpha', (7.,)),))
+    operator, parent = _planned([MutationTypesEnum.single_change, change])
+    operator.proposal_eligible = lambda graph: False
+    with operator_random_scope(103):
+        child = operator(parent)
+    assert child.graph.root_node.parameters['alpha'] == 7.
+    assert operator.last_execution.action == 'parameter_change_mutation'
+    assert operator.last_execution.to_record()['planning']['reason_counts']['search_admission_filtered'] == 2
+
+
 def test_parameter_callback_executes_once_on_a_copy():
     calls = []
 
@@ -477,8 +542,11 @@ def test_planned_operator_worker_state_does_not_capture_coordinator_callback():
     import cloudpickle
     operator, parent = _planned()
     operator.observer = lambda execution: pytest.fail("coordinator callback copied to worker")
+    operator.proposal_eligible = lambda graph: False
     restored = cloudpickle.loads(cloudpickle.dumps(operator))
     assert restored.observer is None
+    assert restored.proposal_eligible is None
+    assert operator.proposal_eligible is not None
     assert operator.observer is not None
     assert isinstance(restored(parent), Individual)
 

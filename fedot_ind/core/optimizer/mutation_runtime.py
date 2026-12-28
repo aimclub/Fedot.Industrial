@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from enum import Enum
@@ -270,7 +271,11 @@ class PlannedMutation:
     Existing parameter/custom callbacks execute once and pass the same verifier.
     RandomAgent weights are masked to actions with an admissible proposal;
     trained agents retain their own choice and receive explicit failed experience.
+    Set proposal_eligible on the coordinator to screen structural graphs after
+    advisor checks and before sampling. Parameter callbacks keep their own filters.
     """
+
+    proposal_eligible: Callable[[OptGraph], bool] | None = None
 
     def __init__(self, operator, graph_generation_params, policy: MutationPlanningPolicy, observer=None,
                  *, raw_input: RawInputSpec | None = None):
@@ -289,7 +294,7 @@ class PlannedMutation:
 
     def __getstate__(self):
         # The coordinator callback captures an optimizer, never a worker payload.
-        return {**self.__dict__, "observer": None, "candidate_observer": None}
+        return {**self.__dict__, "observer": None, "candidate_observer": None, "proposal_eligible": None}
 
     def _record(self, execution: MutationExecution):
         self.last_execution = execution
@@ -354,17 +359,20 @@ class PlannedMutation:
                       RewriteChain: MutationKind.REWRITE, ForkFeatureBranch: MutationKind.REWRITE,
                       ForkForecastBranch: MutationKind.REWRITE,
                       PruneFeatureBranch: MutationKind.REWRITE}
-        vetoed = set()
+        rejected = {}
         for plan in candidates.plans:
+            edit = plan.edits[0]
             outcome = enumeration.outcome_for(plan, prepared, limits, self.raw_input)
-            if isinstance(outcome, AppliedMutation) and advisor_allows_plan(
+            if not isinstance(outcome, AppliedMutation) or not advisor_allows_plan(
                     before, outcome.graph, parent.graph, self.graph_generation_params.advisor):
-                plans_by_kind[edit_kinds[type(plan.edits[0])]].append(plan)
+                rejected[edit] = dict(stage=DecisionStage.ADVISOR, reason_codes=("advisor_rejected",))
+            elif self.proposal_eligible is not None and not self.proposal_eligible(
+                    interpret_graph_spec(parent.graph, before, outcome.graph)):
+                rejected[edit] = dict(stage=DecisionStage.RUNTIME, reason_codes=("search_admission_filtered",))
             else:
-                vetoed.add(plan.edits[0])
+                plans_by_kind[edit_kinds[type(edit)]].append(plan)
         candidates = replace(candidates, diagnostics=tuple(
-            replace(item, status=CandidateStatus.REJECTED, stage=DecisionStage.ADVISOR,
-                    reason_codes=("advisor_rejected",)) if item.edit in vetoed else item
+            replace(item, status=CandidateStatus.REJECTED, **rejected[item.edit]) if item.edit in rejected else item
             for item in candidates.diagnostics))
         pools = {kind: replace(candidates, plans=tuple(plans)) for kind, plans in plans_by_kind.items()}
         examined = candidates.examined + repair.examined
