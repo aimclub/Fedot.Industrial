@@ -140,6 +140,8 @@ def tser_stage(output, role, action):
 
 
 def freeze_tser(name, output, role):
+    from .tser_evidence import verify_winner
+
     result = execution.read_record(output / 'search.json')
     recipes = execution.read_record(output / 'recipes.json')
     if (result['dataset'] != name or result['seed'] != 42 or result['official_test_used'] is not False
@@ -150,11 +152,9 @@ def freeze_tser(name, output, role):
     if result['status'] == 'incomplete':
         return None
     verify_history(result)
-    winner = result['winner']
-    graph = parse_graph(winner['graph'])
-    if graph.key != winner['graph_sha256'] or not np.isfinite(winner['loss']):
-        raise ValueError('Invalid TSER winner')
-    return dict(winner=winner, role=role, recipes=recipes['recipes'], search_sha256=digest(canonical_bytes(result)))
+    evidence = verify_winner(output, role, result)
+    return dict(winner=result['winner'], role=role, recipes=recipes['recipes'],
+                search_sha256=digest(canonical_bytes(result)), generations_sha256=evidence)
 
 
 def verify_history(result):
