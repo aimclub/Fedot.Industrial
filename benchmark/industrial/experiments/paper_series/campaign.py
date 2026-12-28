@@ -24,6 +24,7 @@ def checked_plan(config):
     from ...protocols.paper_m4 import frozen_panel
     from ...protocols.paper_forecast_recipes import ORDERED_REPLAY, ORDERED_WINDOWS
     from .supervised import ADMISSION, WORKER_MEMORY
+    from .tser_scaling import TserExecution
 
     ucr = read(config['ucr'] + '/seal.json', config['ucr_sha256'])
     pins = read('inputs/tser-v2/train-pins.json', config['tser_sha256'])
@@ -43,6 +44,7 @@ def checked_plan(config):
                 groups=frozen_panel(), seal=seal, official_test_used=False, seed=42,
                 profile=dict(supervised=ORDERED_WINDOWS, forecast=ORDERED_REPLAY,
                              tsc=asdict(ADMISSION), worker_memory=WORKER_MEMORY,
+                             tser_execution=asdict(TserExecution(**config.get('tser_execution', {}))),
                              tser_calibration=asdict(tser_budget(calibration=True)), m4_grid_seconds=None,
                              tser_search=asdict(tser_budget()), m4=asdict(series_budget())))
 
@@ -248,6 +250,7 @@ def main(args):
         return score(directory, pin, plan, lane, name, *tokens)
     if operation in ('calibrate', 'search'):
         from .supervised import tser_stage
+        from .tser_scaling import TserExecution
         output = directory / 'tser' / name
         from .budget import tser_budget
         from ..supervised_pilot.data import canonical_bytes
@@ -259,7 +262,8 @@ def main(args):
             raise ValueError('Unexpected TSER runtime or search budget')
         key = 'calibration_resume' if operation == 'calibrate' else 'search_resume'
         prior = plan.get(key, {}).get(name)
-        return tser_stage(output, read(output / 'roles.json', tokens[0]), operation, prior=prior)
+        profile = TserExecution(**plan['profile'].get('tser_execution', {}))
+        return tser_stage(output, read(output / 'roles.json', tokens[0]), operation, prior=prior, profile=profile)
     raise ValueError(operation)
 
 

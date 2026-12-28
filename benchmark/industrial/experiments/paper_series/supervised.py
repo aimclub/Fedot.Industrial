@@ -9,7 +9,6 @@ import numpy as np
 from fedot_ind.core.optimizer.evaluation.contracts import EvaluationTask
 from fedot_ind.core.optimizer.evaluation.dask_config import DaskExecutionConfig
 from fedot_ind.core.optimizer.evaluation.dask_executor import DaskEvaluationSession
-from fedot_ind.core.optimizer.evaluation.dask_stages import AcceleratorBudget
 
 from ...datasets.local_io import load_local_ts_cases
 from ...protocols.paper_forecast_recipes import ORDERED_WINDOWS
@@ -20,6 +19,7 @@ from ..supervised_pilot import execution, staged, tsc_v3_official as official
 from ..supervised_pilot.data import Panel, _write_role, canonical_bytes, digest, read_assessment, read_development
 from ..supervised_pilot.protocol import search_space_version
 from .budget import tser_budget
+from .tser_scaling import WORKERS, TserExecution
 from ..supervised_pilot.regression import exact_series_evidence, regression_splits
 from ..supervised_pilot.runtime import Job, ValidationFold
 from ..supervised_pilot.space import parse_graph
@@ -126,21 +126,24 @@ def prepare_tser(root, name, pin, temporal_seal, output):
                 epoch_validation=list(validation), epoch_fit=list(fields['development']))
 
 
-def tser_stage(output, role, action, *, prior=None):
+def tser_stage(output, role, action, *, prior=None, profile=TserExecution()):
     from .worker_cache import verify_indexes, worker_caches
 
     budget = tser_budget(calibration=action == 'calibrate')
-    accel = staged.PilotAccelerator(AcceleratorBudget(1, 8192), 8192, fit_profile=ORDERED_WINDOWS)
+    accel = profile.accelerator()
+    if action == 'search':
+        recipes = execution.read_record(output / 'recipes.json')
+        if TserExecution(**recipes.get('tser_execution', {})) != profile:
+            raise ValueError('Different TSER execution profile in recipes')
     config = DaskExecutionConfig(memory_limit=WORKER_MEMORY)
-    with worker_caches() as cache_root, DaskEvaluationSession(3, config) as session:
+    with worker_caches() as cache_root, DaskEvaluationSession(WORKERS, config) as session:
         verify_indexes(session, cache_root)
         args = session, output / 'development', output, budget, 42, role['development']
         if action == 'calibrate':
             from .calibration import calibrate_tser
-            return calibrate_tser(*args, accelerator=accel, prior=prior)
+            return calibrate_tser(*args, accelerator=accel, prior=prior, profile=profile)
         if action != 'search':
             raise ValueError(action)
-        recipes = execution.read_record(output / 'recipes.json')
         from .search_recovery import tser_journal
         journal = tser_journal(output, role, recipes, prior)
         return execution.search(*args, recipes, regression=True, accelerator=accel, expanded=True,

@@ -101,12 +101,14 @@ def cuda_admission(session, data, output, budget, seed, receipt_sha256, *, regre
                for result in results)
 
 
-def calibration_jobs(data, receipt_sha256, *, device, regression):
+def calibration_jobs(data, receipt_sha256, *, device, regression, policy_for_sizes=None):
     panel, description = read_development(data, receipt_sha256)
     folds = _folds(panel, description)
     training_sizes = [count for fold in folds for count in (len(fold.fit.rows),
                                                             len(fold.fit.rows) - len(fold.epoch_validation))]
     policy = training_policy()
+    if policy_for_sizes is not None:
+        policy = policy_for_sizes(policy, training_sizes)
     jobs, aliases = {}, []
     for graph in initial(regression=regression):
         if not graph.requires_cuda:
@@ -147,6 +149,8 @@ def finish_calibration(output, jobs, receipt):
     decision = dict(development_sha256=receipt['development_sha256'],
                     recipes={family: asdict(TrainingHyperparameters(*min(rows)[1:]))
                              for family, rows in successful.items()})
+    if 'tser_execution' in receipt:
+        decision['tser_execution'] = receipt['tser_execution']
     write_record(output / 'recipes.json', decision)
     return decision
 
