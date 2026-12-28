@@ -7,6 +7,13 @@ environment, CPUs, source revision, operator-approved run plan and all parent
 pins outside the output tree. Never pass an official evaluation bundle to this
 driver.
 
+> **Restart limitation:** Do not restart the dispatcher after losing its
+> coordinator until the recorded process groups have been checked for live
+> workers. JSON decodes the journal's process group IDs as strings, but the
+> operating system reports numeric IDs. The current restart check can miss
+> a surviving worker and grant its reservation twice. An existing journal
+> is not evidence that the earlier work has stopped.
+
 ## Inputs
 
 * `inputs/fedot_ind/data/<case>/<case>_TRAIN.tsv`: the four hashed sources
