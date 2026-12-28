@@ -17,7 +17,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from .enums import IntervalClassifierHead as Head, IntervalReadout as Readout
-from .interval_readout import FIXED_READOUTS, IntervalFeatures, frozen_tokens
+from .interval_readout import FIXED_READOUTS, IntervalFeatures, frozen_tokens, validate_tokens
 
 
 @dataclass(frozen=True)
@@ -75,14 +75,15 @@ class _PoolClassifier(nn.Module):
         self.register_buffer("center", train.mean((0, 1)))
         scale = train.std((0, 1), correction=0)
         self.register_buffer("scale", torch.where(scale > 1e-6, scale, 1.0))
-        self.query = nn.Parameter(torch.zeros(width)) if method is Readout.content else None
-        self.classifier = nn.Linear(width, classes)
+        self.query = nn.Parameter(train.new_zeros(width)) if method is Readout.content else None
+        # Initialize with the isolated generator before moving the layer to the token device.
+        self.classifier = nn.Linear(width, classes, device=torch.default_generator.device)
 
     def normalize(self, tokens):
         return (tokens.to(self.center) - self.center) / self.scale
 
     def predict(self, tokens):
-        return self(self.normalize(tokens)).argmax(dim=1).numpy()
+        return self(self.normalize(tokens)).argmax(dim=1).cpu().numpy()
 
     def forward(self, tokens):
         if self.query is None:
@@ -95,7 +96,7 @@ class _PoolClassifier(nn.Module):
 
 @torch.enable_grad()
 def _fit_pool(tokens, codes, method, config: PoolingConfig):
-    target = torch.as_tensor(codes, dtype=torch.long)
+    target = torch.as_tensor(codes, dtype=torch.long, device=tokens.device)
     weights = 1.0 / torch.bincount(target).to(tokens.dtype)
     with torch.random.fork_rng(devices=[]):
         torch.default_generator.manual_seed(config.seed if config.seed is not None else randbits(64))
@@ -129,13 +130,13 @@ class IntervalClassifier:
 
     @torch.no_grad()
     def predict(self, tokens: torch.Tensor) -> np.ndarray:
+        if self.features is not None:
+            x = self.features.transform(tokens)
+            return self.model.predict(x / self.norm if self.norm != 1.0 else x)
         tokens = frozen_tokens(tokens, self.shape)
         if self.model is None:
             return np.full(len(tokens), self.classes[0])
-        if isinstance(self.model, _PoolClassifier):
-            return self.classes[self.model.predict(tokens)]
-        x = self.features.transform(tokens)
-        return self.model.predict(x / self.norm if self.norm != 1.0 else x)
+        return self.classes[self.model.predict(tokens)]
 
 
 def fit_interval_classifier(
@@ -156,21 +157,24 @@ def fit_interval_classifier(
             raise ValueError("pooling_config requires a linear head")
         if not isinstance(pooling_config, PoolingConfig):
             raise TypeError("Expected a PoolingConfig")
-    train = frozen_tokens(tokens)
+    if isinstance(labels, torch.Tensor):
+        labels = labels.detach().cpu().numpy()
     labels = np.asarray(labels)
-    if labels.shape != (len(train),):
+    if not isinstance(tokens, torch.Tensor):
+        raise TypeError("Expected a token tensor")
+    if labels.ndim != 1 or labels.shape != tokens.shape[:1]:
         raise ValueError("Expected one class label per TRAIN row")
     check_classification_targets(labels)
     classes, codes = np.unique(labels, return_inverse=True)
-    shape = train.shape[1:]
+    shape = tokens.shape[1:]
     if len(classes) == 1:
+        validate_tokens(tokens)
         return IntervalClassifier(shape, classes, None)
     if head is Head.linear:
-        model = _fit_pool(train, codes, readout, pooling_config or PoolingConfig())
+        model = _fit_pool(frozen_tokens(tokens), codes, readout, pooling_config or PoolingConfig())
         return IntervalClassifier(shape, classes, model)
 
-    features = IntervalFeatures.fit(train, readout)
-    x = features.transform(train)
+    features, x = IntervalFeatures.fit_transform(tokens, readout)
     norm = 1.0
     if head is Head.logistic:
         norm = np.sqrt(max(1.0, float(np.square(x).sum(axis=1).mean())))

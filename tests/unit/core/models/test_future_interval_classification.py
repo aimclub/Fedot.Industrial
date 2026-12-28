@@ -13,7 +13,7 @@ from fedot_ind.core.models.future.interval_classification import (
     PoolingConfig,
     fit_interval_classifier,
 )
-from fedot_ind.core.models.future.interval_readout import IntervalFeatures
+from fedot_ind.core.models.future.interval_readout import FIXED_READOUTS, IntervalFeatures, frozen_tokens
 from fedot_ind.core.models.future.interval_ssl import fit_interval_fusion
 from fedot_ind.core.models.future.intervals import prepare_intervals
 from fedot_ind.core.models.future.local_context import prepare_local_bundle
@@ -68,6 +68,61 @@ def test_combined_scales_blocks_separately_using_only_train():
     features = IntervalFeatures.fit(x, "combined")
     # Query mean 2.5, maximum 5. TRAIN means [1.5, 4.5] and maxima [2, 6].
     np.testing.assert_allclose(features.transform(q), np.array([[3, -2, -1 / 3, 0.5]]) / np.sqrt(2), rtol=1e-6)
+
+
+@pytest.mark.parametrize("method", FIXED_READOUTS)
+def test_direct_readout_accepts_autograd_and_checks_the_original_layout(method):
+    x = torch.arange(48, dtype=torch.float64).reshape(4, 3, 4).requires_grad_()
+    q = x[:2] + 1
+    features = IntervalFeatures.fit(x, method)
+    fitted, train = IntervalFeatures.fit_transform(x, method)
+    np.testing.assert_array_equal(train, features.transform(x))
+    np.testing.assert_array_equal(fitted.transform(q), features.transform(q))
+    expected = IntervalFeatures.fit(x.detach(), method).transform(q.detach())
+    np.testing.assert_array_equal(features.transform(q), expected)
+    assert x.requires_grad and q.requires_grad and x.grad is None
+    # Same flattened width or same channel count can hide a changed interval layout.
+    for invalid in (q.reshape(2, 4, 3), q[:, :1]):
+        with pytest.raises(ValueError, match="width"):
+            features.transform(invalid)
+
+
+def test_direct_readout_validates_fit_and_transform():
+    x = torch.ones(2, 3, 4)
+    features = IntervalFeatures.fit(x, "ordered")
+    for invalid in (x[:0], x[:, 0], x * torch.nan, x * torch.inf):
+        with pytest.raises(ValueError):
+            IntervalFeatures.fit(invalid, "ordered")
+        with pytest.raises(ValueError):
+            features.transform(invalid)
+    with pytest.raises(TypeError):
+        IntervalFeatures.fit(x.long(), "ordered")
+    with pytest.raises(TypeError):
+        features.transform(x.long())
+
+
+def test_freezing_only_detaches_and_preserves_storage(monkeypatch):
+    x = torch.ones(2, 3, 4, requires_grad=True)
+
+    def unexpected_cpu(*args, **kwargs):
+        pytest.fail("Freezing must not request a CPU transfer")
+
+    monkeypatch.setattr(torch.Tensor, "cpu", unexpected_cpu)
+    frozen = frozen_tokens(x)
+    assert frozen.device == x.device and frozen.data_ptr() == x.data_ptr()
+    assert not frozen.requires_grad and x.requires_grad
+
+
+@pytest.mark.parametrize("device", ["cpu"] + (["cuda"] if torch.cuda.is_available() else []))
+def test_heads_accept_tensor_labels_and_keep_pooling_on_token_device(device):
+    x = torch.arange(48, device=device, dtype=torch.float32).reshape(6, 4, 2).requires_grad_()
+    labels = torch.tensor([0, 1, 0, 1, 0, 1], device=device)
+    pooled = fit_interval_classifier(x, labels, readout="content", head="linear")
+    assert all(t.device == x.device for t in (*pooled.model.parameters(), *pooled.model.buffers()))
+    fixed = fit_interval_classifier(x, labels)
+    for model in (fixed, pooled):
+        assert isinstance(model.predict(x), np.ndarray)
+    assert x.grad is None
 
 
 @pytest.mark.parametrize("pair", CLASSIFICATION_PAIRS)
