@@ -1,0 +1,125 @@
+"""Frozen classification heads, v2 catalog order and TRAIN boundaries."""
+
+from itertools import product
+
+import numpy as np
+import pytest
+import torch
+from sklearn.linear_model import LogisticRegression, LogisticRegressionCV
+
+from fedot_ind.core.models.future.enums import IntervalClassifierHead, IntervalReadout
+from fedot_ind.core.models.future.interval_classification import CLASSIFICATION_PAIRS, fit_interval_classifier
+from fedot_ind.core.models.future.interval_readout import IntervalFeatures
+from fedot_ind.core.models.future.interval_ssl import fit_interval_fusion
+from fedot_ind.core.models.future.intervals import prepare_intervals
+from fedot_ind.core.models.future.local_context import prepare_local_bundle
+
+_PAIRS = (
+    *product(("combined", "ordered", "mean_max"), ("ridge", "logistic", "centroid")),
+    ("uniform", "linear"),
+    ("content", "linear"),
+)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def single_thread():
+    threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    yield
+    torch.set_num_threads(threads)
+
+
+def test_v2_order_and_registry_coverage():
+    assert CLASSIFICATION_PAIRS == _PAIRS
+    assert {r for r, _ in CLASSIFICATION_PAIRS} == set(IntervalReadout)
+    assert {h for _, h in CLASSIFICATION_PAIRS} == set(IntervalClassifierHead)
+
+
+# Predictions recorded with c4e3c688, including non-contiguous class labels.
+_EXPECTED = (
+    [9, 5, 2, 5, 9, 5], [9, 9, 2, 5, 9, 5], [9, 2, 2, 5, 9, 5],
+    [2, 9, 5, 5, 9, 5], [2, 9, 2, 2, 9, 5], [2, 9, 2, 5, 9, 5],
+    [9, 5, 2, 5, 9, 5], [2, 9, 2, 5, 9, 2], [9, 2, 2, 5, 9, 2],
+    [9, 5, 2, 5, 2, 5], [2, 2, 2, 5, 2, 5],
+)
+
+
+@pytest.mark.parametrize(("pair", "expected"), list(zip(_PAIRS, _EXPECTED, strict=True)))
+def test_v2_predictions_and_query_isolation(pair, expected):
+    data = np.random.default_rng(10).integers(-100, 101, size=(24, 16, 5))
+    x = torch.from_numpy(data.astype(np.float32))
+    before = torch.get_rng_state()
+    model = fit_interval_classifier(x[:18], [2, 5, 9] * 6, readout=pair[0], head=pair[1])
+    q = x[18:].clone()
+    np.testing.assert_array_equal(model.predict(q), expected)
+    q[1:] = 1e4
+    assert model.predict(q)[0] == expected[0]
+    np.testing.assert_array_equal(model.predict(x[18:]), expected)
+    assert torch.equal(before, torch.get_rng_state())
+
+
+def test_combined_scales_blocks_separately_using_only_train():
+    x = torch.tensor([[[1.], [2.]], [[3.], [6.]]])
+    q = torch.tensor([[[5.], [0.]]])
+    features = IntervalFeatures.fit(x, "combined")
+    # Query mean 2.5, maximum 5. TRAIN means [1.5, 4.5] and maxima [2, 6].
+    np.testing.assert_allclose(features.transform(q), np.array([[3, -2, -1 / 3, 0.5]]) / np.sqrt(2), rtol=1e-6)
+
+
+@pytest.mark.parametrize("pair", CLASSIFICATION_PAIRS)
+def test_single_class_is_constant_for_every_valid_pair(pair):
+    x = torch.zeros(1, 3, 2)
+    model = fit_interval_classifier(x, ["only"], readout=pair[0], head=pair[1])
+    np.testing.assert_array_equal(model.predict(x.expand(2, -1, -1)), ["only", "only"])
+
+
+def test_logistic_uses_only_available_classes_and_examples():
+    x = torch.randn((6, 4, 2), generator=torch.Generator().manual_seed(3))
+    rare = fit_interval_classifier(x, [0, 1, 1, 1, 1, 1], head="logistic")
+    assert isinstance(rare.model, LogisticRegression) and rare.model.C == 10
+    cv = fit_interval_classifier(x, [0, 1, 1, 1, 1, 0], head="logistic", seed=17)
+    assert isinstance(cv.model, LogisticRegressionCV)
+    assert cv.model.cv.n_splits == 2 and cv.model.cv.random_state == 17
+
+
+def test_heads_leave_fused_tokens_and_encoder_untouched():
+    x = torch.randn((12, 61), generator=torch.Generator().manual_seed(9))
+    visible = torch.ones_like(x, dtype=torch.bool)
+    fitted = fit_interval_fusion(x[:10], visible[:10], range(8), [8, 9], tokenizer="lags", family="film", epochs=1)
+    bundle = prepare_local_bundle(prepare_intervals(x, visible), fitted.tokenizer)
+    fusion = fitted.fusion
+    before = {k: v.clone() for k, v in fusion.state_dict().items()}
+    fusion.zero_grad(set_to_none=True)
+    tokens = fusion(bundle)
+    snapshot = tokens.detach().clone()
+    labeled = [8, 4, 0, 3, 6, 2]
+    for readout, head in CLASSIFICATION_PAIRS:
+        model = fit_interval_classifier(tokens[labeled], ["a", "b"] * 3, readout=readout, head=head)
+        assert set(model.predict(tokens[10:])) <= {"a", "b"}
+    assert all(p.grad is None for p in fusion.parameters())
+    assert not fusion.training
+    assert all(torch.equal(before[k], v) for k, v in fusion.state_dict().items())
+    assert torch.equal(tokens, snapshot) and torch.equal(fusion(bundle), snapshot)
+
+
+@pytest.mark.parametrize("pair", [
+    ("uniform", "ridge"), ("ordered", "linear"), ("invalid", "logistic"), ("content", "invalid"),
+])
+def test_invalid_pair_rejected_even_for_one_class(pair):
+    with pytest.raises(ValueError):
+        fit_interval_classifier(torch.ones(1, 2, 3), [0], readout=pair[0], head=pair[1])
+
+
+def test_rejects_misaligned_or_invalid_inputs():
+    x = torch.ones(2, 4, 3)
+    for invalid in (x[:0], x[:, 0], x * torch.nan):
+        with pytest.raises(ValueError):
+            fit_interval_classifier(invalid, [0, 1])
+    with pytest.raises(TypeError):
+        fit_interval_classifier(x.long(), [0, 1])
+    for labels in ([0], [[0], [1]], [0.1, 0.5]):
+        with pytest.raises(ValueError):
+            fit_interval_classifier(x, labels)
+    model = fit_interval_classifier(x, [0, 0])
+    with pytest.raises(ValueError, match="width"):
+        model.predict(x.reshape(2, 3, 4))
