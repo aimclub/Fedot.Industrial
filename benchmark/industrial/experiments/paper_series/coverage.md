@@ -8,8 +8,10 @@ is **not** a dry run. No raw target files belong in Git.
   are fixed 1-NN decisions. Count searches and scored datasets separately.
 * TSER v2: 63 datasets. Tecator belongs to technical admission only.
   Check generation count, phases, roles and configuration before scoring.
-  Remaining audit item: reconstruct the global winner from saved candidate
-  rows as well as validating the summary counts.
+  At freeze and again before scoring, replay proposals in seed order and
+  recompute each fold RMSE from the saved predictions and sealed TRAIN rows.
+  Require the global minimum (graph key breaks ties). Bind every generation
+  to the decision; a historical summary alone cannot authorize scoring.
 * M4: 402 searches and 198 short-history decisions. A failed search is
   never a reason to take the short route. A frequency is scored only
   after all 100 terminal records are available. An interrupted score must
