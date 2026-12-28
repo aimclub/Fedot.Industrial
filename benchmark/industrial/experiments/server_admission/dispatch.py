@@ -10,6 +10,7 @@ from time import monotonic, sleep, time
 from filelock import FileLock
 import psutil
 
+from ...protocols.json_io import read_protocol_json
 from .resources import GIB, LANES, RAM_GIB, cpu_masks, next_lane, observe
 
 
@@ -27,6 +28,17 @@ class Job:
 def dump(path, result):
     with path.open('x', encoding='utf-8') as stream:
         json.dump(result, stream, sort_keys=True, allow_nan=False)
+
+
+def _read_leases(journal):
+    previous = read_protocol_json(journal) if journal.exists() else {}
+    if not isinstance(previous, dict):
+        raise ValueError('Expected a process group journal')
+    for pid, name in previous.items():
+        if (not pid.isascii() or not pid.isdecimal() or pid.startswith('0')
+                or len(pid) > 10 or int(pid) > 2**31 - 1 or not isinstance(name, str) or not name):
+            raise ValueError('Invalid process group reservation')
+    return previous
 
 
 def _members(group):
@@ -59,10 +71,9 @@ def run_block(directory, mode, jobs, *, clock=monotonic):
     lock = Path.home() / '.industrial-server-admission.lock'
     with FileLock(str(lock), timeout=0):
         journal = lock.with_suffix('.leases')
-        if journal.exists():
-            previous = json.loads(journal.read_text())
-            if any(list(_members(pid)) for pid in previous):
-                raise RuntimeError('A previous coordinator still owns live processes')
+        previous = _read_leases(journal)
+        if any(any(_members(int(pid))) for pid in previous):
+            raise RuntimeError('A previous coordinator still owns live processes')
         queues = {k: list(jobs.get(k, ())) for k in LANES}
         if len({job.name for queue in queues.values() for job in queue}) != sum(map(len, queues.values())):
             raise ValueError('Duplicate task')
