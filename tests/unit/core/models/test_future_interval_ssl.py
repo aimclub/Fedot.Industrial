@@ -5,7 +5,7 @@ import torch
 
 from fedot_ind.core.models.future import interval_ssl as ssl
 from fedot_ind.core.models.future._interval_masks import make_masks
-from fedot_ind.core.models.future.enums import IntervalMasking, IntervalTrainingMode
+from fedot_ind.core.models.future.enums import IntervalMasking, IntervalTokenizerKind, IntervalTrainingMode
 from fedot_ind.core.models.future.interval_ssl import IntervalSSLConfig
 from fedot_ind.core.models.future.intervals import prepare_intervals
 from fedot_ind.core.models.future.local_tokens import LocalTokenizer
@@ -78,7 +78,7 @@ def test_initial_skips_masks_optimizer_and_checkpoint(data, monkeypatch):
     monkeypatch.setattr(ssl, "make_masks", unexpected)
     monkeypatch.setattr(torch.optim, "AdamW", unexpected)
     rng = torch.get_rng_state()
-    result = ssl.fit_interval_fusion(*data, range(6), tokenizer="lags", mode="initial", epochs=0)
+    result = ssl.fit_interval_fusion(*data, range(6), tokenizer=IntervalTokenizerKind.lags, mode="initial", epochs=0)
     assert torch.get_rng_state().equal(rng)
     assert result.best_epoch == 0 and result.validation_losses == ()
     assert not result.fusion.training
