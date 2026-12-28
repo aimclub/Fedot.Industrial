@@ -89,6 +89,21 @@ def test_joint_scales_all_train_prefixes_but_ignores_ineligible_targets(data):
     np.testing.assert_allclose(b.predict(q, observed)[1], [3e-7] * 3, atol=1e-13)
 
 
+@pytest.mark.parametrize("readout,head", FORECAST_PAIRS)
+@pytest.mark.parametrize("level", [100.1, 100.3])
+def test_history_flat_prefix_uses_unit_training_divisor_and_zero_prediction_amplitude(readout, head, level):
+    tokens = torch.zeros(4, 4, 2, dtype=torch.float32)
+    prefix = torch.full((4, 48), level, dtype=torch.float32)
+    model = fit_interval_forecaster(
+        tokens, prefix, prefix[:, :2] + 1, protocol="history", readout=readout, head=head,
+    )
+    query = prefix[:2].clone()
+    query[0, ::2], query[0, 1::2] = 99., 101.
+    prediction = model.predict(tokens[:2], query)
+    np.testing.assert_allclose(prediction[0], [101., 101.], rtol=1e-6)
+    np.testing.assert_array_equal(prediction[1], prefix[1, :2].numpy())
+
+
 def test_history_ignores_hidden_prefix_values_and_restores_observed_scale(data):
     train, prefix, suffix, q, observed = data
     mask = torch.ones_like(prefix, dtype=torch.bool)
