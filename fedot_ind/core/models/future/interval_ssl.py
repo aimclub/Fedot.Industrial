@@ -59,7 +59,7 @@ class HybridTarget(NamedTuple):
                 raise ValueError(f"Non-finite eligible suffix in {name}")
 
 
-class _Forecast(NamedTuple):
+class _ForecastView(NamedTuple):
     inputs: MultimodalDataBundle
     target: torch.Tensor
     valid: torch.Tensor
@@ -75,14 +75,14 @@ def _forecast_view(inputs: IntervalInputs, target: HybridTarget, rows, tokenizer
     normalized[valid] = ((suffix - inputs.center[valid]) / inputs.divisor[valid]).to(clean.dtype)
     if not torch.isfinite(normalized).all():
         raise ValueError("Non-finite normalized TRAIN suffix")
-    return _Forecast(clean, normalized, valid)
+    return _ForecastView(clean, normalized, valid)
 
 
-class _View(NamedTuple):
+class _MaskedView(NamedTuple):
     inputs: MultimodalDataBundle
     target: torch.Tensor
     hidden: torch.Tensor
-    forecast: _Forecast | None = None
+    forecast: _ForecastView | None = None
 
 
 @torch.no_grad()
@@ -92,11 +92,11 @@ def _masked_view(values, visible, hidden, tokenizer, options):
     # Targets use the first normalization, before native tokenization.
     indices = inputs.indices.clamp_min(0)
     target = ((values - inputs.center) / inputs.divisor)[:, indices]
-    return _View(bundle, target, hidden[:, indices] & (inputs.indices >= 0))
+    return _MaskedView(bundle, target, hidden[:, indices] & (inputs.indices >= 0))
 
 
 class _Values(nn.Module):
-    def __init__(self, example: _View):
+    def __init__(self, example: _MaskedView):
         super().__init__()
         tokens = example.inputs.modalities[MultimodalModality.raw]
         self.decoder = nn.Linear(tokens.shape[-1], example.target.shape[-1]).to(tokens)
@@ -113,7 +113,7 @@ class _Values(nn.Module):
 
 
 class _Hybrid(_Values):
-    def __init__(self, example: _View):
+    def __init__(self, example: _MaskedView):
         super().__init__(example)
         tokens = example.inputs.modalities[MultimodalModality.raw]
         self.forecaster = nn.Linear(tokens[0].numel(), example.forecast.target.shape[1]).to(tokens)
@@ -153,6 +153,7 @@ def _train(fusion, objective, views, validation, seed, config: IntervalSSLConfig
     optimizer = torch.optim.AdamW(
         chain(fusion.parameters(), objective.parameters()), lr=config.learning_rate, weight_decay=config.weight_decay
     )
+    # Preserve v2 batch order regardless of decoder initialization and dropout draws.
     generator = torch.Generator().manual_seed(seed + SSL_SEED_OFFSET)
     objective.calibrate(fusion, views[0], config.batch_size)
     losses = []
