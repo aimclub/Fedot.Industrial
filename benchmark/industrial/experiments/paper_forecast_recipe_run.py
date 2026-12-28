@@ -9,7 +9,7 @@ from time import perf_counter
 import numpy as np
 
 from benchmark.industrial.protocols.assets import LocalAsset, read_checked_asset
-from benchmark.industrial.protocols.paper_forecast_recipes import ARCHITECTURES, CONTROL, Plan, Trial, choose, grid
+from benchmark.industrial.protocols.paper_forecast_recipes import ARCHITECTURES, CONTROL, Plan, Recipe, Trial, choose, grid
 
 
 @dataclass
@@ -20,18 +20,27 @@ class _Budget:
     def run(self, action):
         if self.spent >= self.limit:
             return dict(status='not_admitted', reason='Full budget exhausted', seconds=0.)
-        started = perf_counter()
-        try:
-            value = action()
-        except (ValueError, RuntimeError, FloatingPointError, TimeoutError) as error:
-            value = dict(status='failed', reason=f'{type(error).__name__}: {error}')
-        duration = perf_counter() - started
+        return self.charge(measure(action))
+
+    def charge(self, result):
+        duration = result['seconds']
+        if not isfinite(duration) or duration < 0:
+            raise ValueError('Invalid measured fit duration')
         self.spent += duration
         if self.spent > self.limit:
-            previous = value.get('reason')
-            value = dict(status='over_budget', reason='Full budget expired during this job'
-                         + (f'; job also failed: {previous}' if previous is not None else ''))
-        return dict(**value, seconds=duration)
+            previous = result.get('reason')
+            return dict(status='over_budget', seconds=duration, reason='Full budget expired during this job'
+                        + (f'; job also failed: {previous}' if previous is not None else ''))
+        return result
+
+
+def measure(action):
+    started = perf_counter()
+    try:
+        value = action()
+    except (ValueError, RuntimeError, FloatingPointError, TimeoutError) as error:
+        value = dict(status='failed', reason=f'{type(error).__name__}: {error}')
+    return dict(**value, seconds=perf_counter() - started)
 
 
 def _fit(prefix, plan, family, recipe):
@@ -93,29 +102,49 @@ def _runtime():
     return runtime_revision()
 
 
-def run_on_train(root, asset, plan, pin):
-    """Run only the pinned TRAIN contrast; caller authorization is required."""
+def load_train(root, asset, plan, pin):
+    """Check source, runtime and content before launching workers."""
     if not isinstance(plan, Plan) or plan.key != pin or _runtime() != plan.runtime_sha256:
         raise ValueError('Expected the independently pinned recipe plan and runtime')
     if (not isinstance(asset, LocalAsset) or PurePosixPath(asset.path).name != 'forecast-train.npy'
             or asset.sha256 != plan.train_sha256):
         raise ValueError('Expected the independently pinned forecast-train.npy asset')
+    return load_train_vector(root, asset, plan.train_length)
+
+
+def load_train_vector(root, asset, expected_length):
+    """Decode only verified TRAIN bytes, with no object or archive support."""
     _, payload = read_checked_asset(root, asset)
     series = np.load(BytesIO(payload), allow_pickle=False)
     if not isinstance(series, np.ndarray):
         series.close()
         raise ValueError('Expected a single, not archived, TRAIN series array')
-    if (series.shape != (plan.train_length,) or series.dtype.kind not in 'iuf' or not np.isfinite(series).all()):
+    if (series.shape != (expected_length,) or series.dtype.kind not in 'iuf' or not np.isfinite(series).all()):
         raise ValueError('TRAIN length or numeric contract differs from the frozen plan')
-    series = series.astype(float)
+    return series.astype(float)
+
+
+def select_recipes(plan, screening):
+    trials = [Trial(r['family'], Recipe(**r['recipe']), r['origin'], r['seconds'], r.get('rmse'), r.get('reason'))
+              for r in screening]
+    return choose(plan, trials)
+
+
+def report(plan, screening, frozen, missing, fixed, screened, screen_budget, fixed_budget):
+    return dict(question='Q-RECIPE', plan_sha256=plan.key, task=plan.task, role='train_only',
+                screening=screening, recipe={} if frozen is None else frozen.config(plan),
+                missing_architectures=missing, fixed=fixed, screened=screened,
+                total_seconds=dict(cap=plan.total_seconds, screened=screen_budget.spent, fixed=fixed_budget.spent),
+                **_report(plan, fixed, screened))
+
+
+def run_on_train(root, asset, plan, pin):
+    """Run only the pinned TRAIN contrast; caller authorization is required."""
+    series = load_train(root, asset, plan, pin)
     screen_budget, fixed_budget = (_Budget(plan.total_seconds), _Budget(plan.total_seconds))
-    screening, trials = [], []
-    for family, recipe in grid():
-        for origin in plan.screening:
-            row = _evaluate(series, plan, family, recipe, origin, screen_budget)
-            screening.append(row)
-            trials.append(Trial(family, recipe, origin, row['seconds'], row.get('rmse'), row.get('reason')))
-    frozen, missing = choose(plan, trials)
+    screening = [_evaluate(series, plan, family, recipe, origin, screen_budget)
+                 for family, recipe in grid() for origin in plan.screening]
+    frozen, missing = select_recipes(plan, screening)
     screened, fixed = [], []
     selection = {} if frozen is None else dict(frozen.choices)
     for origin in plan.assessment:
@@ -126,8 +155,4 @@ def run_on_train(root, asset, plan, pin):
                                      reason='A recipe could not be selected for each architecture'))
             else:
                 screened.append(_evaluate(series, plan, family, selection[family], origin, screen_budget))
-    return dict(question='Q-RECIPE', plan_sha256=pin, task=plan.task, role='train_only',
-                screening=screening, recipe={} if frozen is None else frozen.config(plan),
-                missing_architectures=missing, fixed=fixed, screened=screened,
-                total_seconds=dict(cap=plan.total_seconds, screened=screen_budget.spent, fixed=fixed_budget.spent),
-                **_report(plan, fixed, screened))
+    return report(plan, screening, frozen, missing, fixed, screened, screen_budget, fixed_budget)

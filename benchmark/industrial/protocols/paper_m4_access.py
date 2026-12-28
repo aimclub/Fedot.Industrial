@@ -11,7 +11,7 @@ from sys import float_info
 from .json_io import read_protocol_json
 from .paper import identity
 from .paper_m4 import GROUPS, M4_GROUPS, PANEL_SHA256, REVISION, frozen_panel, series_group
-from .paper_m4_controls import GLOBAL, GRAPH, LOCAL, PRETRAINED, control_recipes, exposure
+from .paper_m4_controls import GLOBAL, GRAPH, LOCAL, control_recipes, exposure
 from .paper_m4_score import SeriesErrors, panel_report
 from .schema import ProtocolError, array, fields, integer, mapping, string
 
@@ -71,6 +71,15 @@ def _prefixes(seal, seal_sha256, panel):
             raise ProtocolError(f'{series_id}: TRAIN prefix must come from the pinned M4 source and panel')
         integer(row['length'], 'sealed prefix length')
         _digest(row['sha256'], 'sealed prefix digest')
+    return prefixes
+
+
+def verified_panel_prefixes(seal, seal_sha256):
+    """Require the complete sealed panel, unlike a single local model's access."""
+    panel = _panel()
+    prefixes = _prefixes(seal, seal_sha256, panel)
+    if prefixes.keys() != {name for ids in panel.values() for name in ids}:
+        raise ProtocolError('Routing requires every series of the frozen M4 panel')
     return prefixes
 
 
