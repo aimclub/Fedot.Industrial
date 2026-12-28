@@ -1,6 +1,13 @@
-# Proposed short-history procedure for M4 (#421)
+# Approved short-history procedure for M4 (#421)
 
-Separate engineering proposal, not a change to the published controls, the
+Approved on 2026-12-21 for 198 of the original 600 series. Keep the 402
+searches and the 198 fixed decisions as separate denominators. Report their
+union only as procedure coverage. The legacy name of the route is retained
+for compatibility with the sealed TRAIN metadata. Never include HAVOK or a
+hybrid containing it in search. The earlier Industrial hybrid is a separate
+control, with explicit CPU placement and recorded exclusions for insufficient
+embedding length at calibration or fit. Record the actual Ridge window.
+This is not a change to the published controls, the
 PAPER-08 comparison or the active timing cohort. Never replace a failed
 search with a short-history model. Never count it as an evolved DAG.
 
@@ -27,8 +34,7 @@ weights, parameters or routes on the diagnostic horizon. There is no
 TEST reader here. Validate against analytic examples, the shortest
 feasible series and a perturbation of the unavailable suffix. Require
 all 600 official IDs exactly once and keep short-route coverage separate.
-Report the method as a new procedure only after explicit scientific
-approval. A complete routing manifest is not a forecast or score.
+A complete routing manifest is not a forecast or score.
 
 Generate the manifest from metadata only, using the independent seal
 identity from the pinned cohort (not the raw JSON file digest):
