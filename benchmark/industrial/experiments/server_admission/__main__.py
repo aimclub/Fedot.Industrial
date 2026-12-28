@@ -1,6 +1,7 @@
 """Freeze and compare the three host scheduling policies on identical TRAIN tasks."""
 
 import argparse
+from contextlib import nullcontext
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -9,9 +10,12 @@ import sys
 import numpy as np
 
 from benchmark.industrial.protocols.paper import identity
+from benchmark.industrial.protocols.paper_forecast_recipes import ORDERED_WINDOWS
 
 from .comparison import check_rows, compare, summarize
 from .dispatch import Job, dump, run_block
+from .live_probe import live_probe
+from .monitor_context import monitor_context
 from .resources import LANES, ROTATIONS
 
 
@@ -55,7 +59,7 @@ def harness():
     return {path.name: sha256(path.read_bytes()).hexdigest() for path in Path(__file__).parent.glob('*.py')}
 
 
-def freeze(root, selection_pin, archive_pin, pilot_pin):
+def freeze(root, selection_pin, archive_pin, pilot_pin, *, resident_monitor=False):
     from benchmark.industrial.experiments.supervised_pilot.paper_admission import NAMES
     from benchmark.industrial.experiments.supervised_pilot.search_journal import runtime_revision
     from .forecast import task, verify_screen
@@ -77,7 +81,8 @@ def freeze(root, selection_pin, archive_pin, pilot_pin):
     seal, checks = _regression(root, archive_pin, pilot_pin)
     cases = dict(tsc=list(NAMES), tser=list(checks), m4=sorted(tasks))
     plan = dict(runtime=runtime_revision(), cases=cases, selection=selection_pin, tser_seal=seal,
-                checks=checks, harness=harness(), modes=ROTATIONS, role='train', cold=True)
+                checks=checks, harness=harness(), modes=ROTATIONS, role='train', cold=True,
+                supervised_fit_profile=ORDERED_WINDOWS, resident_monitor=resident_monitor)
     dump(root / 'packets.json', plan)
     return identity(plan)
 
@@ -106,6 +111,8 @@ def run(root, pin, output):
     plan = read(root / 'packets.json')
     if identity(plan) != pin or plan['harness'] != harness() or plan['role'] != 'train':
         raise ValueError('Unexpected packet plan or code')
+    if type(plan.get('resident_monitor')) is not bool:
+        raise ValueError('Expected a pinned boolean monitor policy')
     expected = {f'{lane}-{case}': lane for lane, names in plan['cases'].items() for case in names}
     output.mkdir()
     baseline, rows = None, []
@@ -113,7 +120,11 @@ def run(root, pin, output):
         group = {}
         for mode in order:
             folder = output / f'{repetition}-{mode}'
-            block = run_block(folder, mode, _jobs(root, folder, plan['cases'], pin))
+            lifetime = monitor_context() if plan['resident_monitor'] else nullcontext()
+            with lifetime as info, live_probe() as observer:
+                block = run_block(folder, mode, _jobs(root, folder, plan['cases'], pin), observer=observer)
+            if info is not None:
+                dump(folder / 'monitor.json', info)
             result = summarize(block, expected)
             observed = dict(_read_block(folder, expected, pin))
             if baseline is None:
@@ -131,6 +142,8 @@ def main():
     parser.add_argument('root', type=Path)
     sub = parser.add_subparsers(dest='action', required=True)
     prepare = sub.add_parser('freeze')
+    prepare.add_argument('--resident-monitor', action='store_true',
+                         help='Retain a CUDA context in the observer for each block, not in the cold workers')
     for name in ('selection_pin', 'archive_pin', 'pilot_pin'):
         prepare.add_argument(name)
     execute = sub.add_parser('run')
@@ -138,7 +151,8 @@ def main():
     execute.add_argument('output', type=Path)
     args = parser.parse_args()
     if args.action == 'freeze':
-        print('packets', freeze(args.root.resolve(), args.selection_pin, args.archive_pin, args.pilot_pin))
+        print('packets', freeze(args.root.resolve(), args.selection_pin, args.archive_pin, args.pilot_pin,
+                                resident_monitor=args.resident_monitor))
     else:
         run(args.root.resolve(), args.pin, args.output.resolve())
 

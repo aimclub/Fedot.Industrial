@@ -25,14 +25,18 @@ from benchmark.industrial.experiments.supervised_pilot.tsc_runtime_v3 import (
     TscJob, classical_dag_outputs, evaluate_tsc, linear_output, validate_job,
 )
 from benchmark.industrial.experiments.supervised_pilot.tsc_tuning import scalogram_spec, training_recipe
+from benchmark.industrial.protocols.paper_forecast_recipes import ORDERED_WINDOWS
 
 
 @dataclass(frozen=True)
 class PilotAccelerator:
     budget: AcceleratorBudget
     stage_mib: int
+    fit_profile: str = 'native'
 
     def __post_init__(self):
+        if self.fit_profile not in ('native', ORDERED_WINDOWS):
+            raise ValueError('Unknown supervised fit profile')
         EvaluationStage('neural', fit_heads, self.stage_mib)
         if not isinstance(self.budget, AcceleratorBudget):
             raise ValueError(f'Pilot accelerator budget {self.budget!r} must be an AcceleratorBudget')
@@ -148,14 +152,15 @@ def _predict_classical(payload):
     return StagedReceipt(prepare_candidate(payload).folds, None)
 
 
-def _fit_head(head, regression):
+def _fit_head(head, regression, fit_profile):
     model_class = neural_regressor if regression else NeuralClassifier
     if 'image_shape' in head.params:
         from benchmark.industrial.experiments.supervised_pilot.scalogram import ScalogramClassifier
 
         model_class = ScalogramClassifier
-    model = model_class(head.name, head.params)
-    model.fit(head.params['fit_rows'], head.fit, head.target, head.params)
+    params = head.params if fit_profile == 'native' else {**head.params, 'fit_profile': fit_profile}
+    model = model_class(head.name, params)
+    model.fit(params['fit_rows'], head.fit, head.target, params)
     result = model.predict(head.score) if regression else model.predict_proba(head.score)
     return result, _training_trace(model.trace, head.params['device']), False
 
@@ -178,10 +183,12 @@ def _deterministic_cuda_scope():
         cudnn.deterministic = deterministic
 
 
-def fit_heads(prepared, *, reservation_mib=0, deterministic_cuda=False):
+def fit_heads(prepared, *, reservation_mib=0, deterministic_cuda=False, fit_profile='native'):
     def run():
-        return tuple(tuple(tuple(_fit_head(item, prepared.regression) if isinstance(item, PreparedHead) else item
-                                 for item in fold) for fold in group) for group in prepared.folds)
+        def fit(item):
+            return _fit_head(item, prepared.regression, fit_profile) if isinstance(item, PreparedHead) else item
+
+        return tuple(tuple(tuple(map(fit, fold)) for fold in group) for group in prepared.folds)
 
     if prepared.device == 'cpu':
         if deterministic_cuda:
@@ -252,7 +259,8 @@ def execute_pilot_stages(plan, payloads, *, session, accelerator, on_attempt=Non
         else:
             reserve = 0 if job.device == 'cpu' else accelerator.stage_mib
             cleanup = partial(_release_cuda_cache, job.device) if reserve else None
-            fit = partial(fit_heads, reservation_mib=reserve, deterministic_cuda=deterministic_cuda)
+            fit = partial(fit_heads, reservation_mib=reserve, deterministic_cuda=deterministic_cuda,
+                          fit_profile=accelerator.fit_profile)
             chains.append((EvaluationStage('prepare', prepare_candidate),
                            EvaluationStage('neural', fit, reserve, cleanup)))
     return execute_dask_plan(plan, payloads, _evaluate, session=session, on_attempt=on_attempt,

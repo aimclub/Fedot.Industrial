@@ -6,6 +6,7 @@ import time
 
 from benchmark.industrial.experiments.supervised_pilot.execution import read_record, write_record
 from benchmark.industrial.protocols.paper import identity
+from benchmark.industrial.protocols.paper_forecast_recipes import ORDERED_WINDOWS
 
 from .resources import GIB
 
@@ -15,7 +16,7 @@ def _tsc(root, output, name):
 
     dest = output / 'tsc'
     if not gate.run_case(root / 'inputs', dest, gate.sources()[name], 'graphs', None,
-                         gate._environment(), worker_memory=8 * GIB):
+                         gate._environment(), worker_memory=8 * GIB, fit_profile=ORDERED_WINDOWS):
         raise RuntimeError(f'{name}: incomplete graph admission')
     evidence = read_record(dest / 'evidence.json')
     receipts = read_record(dest / 'receipts.json')
@@ -34,7 +35,7 @@ def _tser(root, output, name):
     source = root / 'inputs/tser'
     seal = read_record(source / 'seal.json')
     case, = (c for c in seal['datasets'] if c['dataset'] == name)
-    accelerator = PilotAccelerator(AcceleratorBudget(1, 8192), 8192)
+    accelerator = PilotAccelerator(AcceleratorBudget(1, 8192), 8192, fit_profile=ORDERED_WINDOWS)
     profile = tsc_protocol()
     with DaskEvaluationSession(3, DaskExecutionConfig(memory_limit=8 * GIB)) as session:
         success = cuda_admission(session, source / name / 'development', output,
@@ -73,6 +74,7 @@ def main(root, pin, lane, name, output):
 
     plan = read_record(root / 'packets.json')
     if (identity(plan) != pin or plan['runtime'] != runtime_revision() or name not in plan['cases'][lane]
+            or plan.get('supervised_fit_profile') != ORDERED_WINDOWS
             or identity(read_record(root / 'screen/selection.json')) != plan['selection']
             or identity(read_record(root / 'inputs/tser/seal.json')) != plan['tser_seal']):
         raise ValueError('Unverified workload, input or runtime')

@@ -28,6 +28,8 @@ def check_rows(reference, observed):
 
 
 def summarize(block, expected):
+    if block.get('telemetry_timeouts', 0):
+        raise ValueError('Interrupted telemetry: cannot compare this timing block')
     completed = block['completed']
     if (block['failure'] or len(completed) != len(expected) or any(row['exit_code'] for row in completed)
             or {row['job']: row['lane'] for row in completed} != expected):

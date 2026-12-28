@@ -62,6 +62,10 @@ def _smi(query):
 def observe(root):
     gpu, = _smi('gpu=memory.free,utilization.gpu')
     free, utilization = map(int, gpu.split(','))
+    return host_capacity(root, free, utilization)
+
+
+def host_capacity(root, free, utilization):
     ram = next(int(line.split()[1]) for line in Path('/proc/meminfo').read_text().splitlines()
                if line.startswith('MemAvailable:'))
     return Capacity(free, ram / 2**20, shutil.disk_usage(root).free / GIB, utilization)

@@ -1,4 +1,4 @@
-"""Execution profile for the three pinned forecast anchors, without changing Torch settings."""
+"""Ordered cross-correlations for pinned benchmark models, without changing Torch settings."""
 
 import torch
 from torch import nn
@@ -26,13 +26,41 @@ class WindowProjection(nn.Module):
         return F.linear(rows, self.weight.flatten(1), self.bias).transpose(1, 2).contiguous()
 
 
-def replace_convolutions(model):
-    """Convert only the freshly initialized forecast anchor, preserving its state keys."""
-    for name, child in model.named_children():
-        if isinstance(child, nn.Conv1d):
-            setattr(model, name, WindowProjection(child))
-        else:
-            replace_convolutions(child)
+class ImageWindowProjection(nn.Module):
+    """Use one row per image patch, in the same channel and kernel order as Conv2d."""
+
+    def __init__(self, layer: nn.Conv2d):
+        super().__init__()
+        if (type(layer) is not nn.Conv2d or layer.groups != 1 or layer.stride != (1, 1)
+                or layer.dilation != (1, 1) or layer.padding_mode != 'zeros'
+                or not isinstance(layer.padding, tuple) or not isinstance(layer.weight, nn.Parameter)):
+            raise ValueError('Expected a plain, ungrouped, unit-stride Conv2d with integer zero padding')
+        self.padding = layer.padding
+        self.kernel_size = layer.kernel_size
+        self.weight = layer.weight
+        self.bias = layer.bias
+
+    def forward(self, inputs):
+        if inputs.ndim != 4:
+            raise ValueError('Expected a batch of images in NCHW order')
+        height, width = (size + 2 * pad - kernel + 1 for size, pad, kernel in
+                         zip(inputs.shape[2:], self.padding, self.kernel_size, strict=True))
+        rows = F.unfold(inputs, self.kernel_size, padding=self.padding).transpose(1, 2).contiguous()
+        values = F.linear(rows, self.weight.flatten(1), self.bias)
+        return values.transpose(1, 2).reshape(len(inputs), len(self.weight), height, width).contiguous()
+
+
+def replace_convolutions(model, *, include_images=False):
+    """Validate all layers before replacing any, retaining parameters and state keys."""
+    updates = []
+    for parent in model.modules():
+        for name, child in parent.named_children():
+            if isinstance(child, nn.Conv1d):
+                updates.append((parent, name, WindowProjection(child)))
+            elif include_images and isinstance(child, nn.Conv2d):
+                updates.append((parent, name, ImageWindowProjection(child)))
+    for parent, name, projection in updates:
+        setattr(parent, name, projection)
 
 
 def ordered_batches(inputs, targets, batch_size):
