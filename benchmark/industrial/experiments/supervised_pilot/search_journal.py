@@ -85,14 +85,17 @@ class SearchJournal:
     revision: str
 
     @contextmanager
-    def session(self, binding):
+    def session(self, binding, *, fresh=False):
         from filelock import FileLock
 
         self.directory.mkdir(parents=True, exist_ok=True)
         if not _is_digest(self.revision):
             raise ValueError('A checkpoint requires a frozen runtime digest')
         with FileLock(str(self.directory / 'coordinator.lock'), timeout=0):
-            _require_record(self.directory / 'search-binding.json', dict(schema=1, revision=self.revision, **binding))
+            path = self.directory / 'search-binding.json'
+            if fresh and (path.exists() or any(self.directory.glob('generation-*'))):
+                raise ValueError('Scalar wall-clock capture requires a fresh, uninterrupted attempt')
+            _require_record(path, dict(schema=1, revision=self.revision, **binding))
             yield
 
     def generation(self, index, graphs):
