@@ -168,8 +168,26 @@ def run_search(space, output, journal, *, seed, binding, batch, budget=EVOLUTION
         return read_record(terminal)
 
 
+ADAPTIVE_BATCH_POLICY = 'smallest-epoch-fit-32-batches@1'
+
+
+def tsc_recipes(inner, adaptive_batches=False):
+    if not isinstance(adaptive_batches, bool):
+        raise ValueError('Expected a boolean batch policy')
+    policy = training_policy()
+    batch = policy.batches[1]
+    if adaptive_batches:
+        smallest = min(len(fold['epoch_fit']) if fold.get('epoch_fit')
+                       else len(fold['fit']) - len(fold['epoch_validation']) for fold in inner)
+        if smallest < 1:
+            raise ValueError('No epoch-fit examples')
+        batch = max((b for b in (32, 64, 128, 256) if b * 32 <= smallest), default=batch)
+    recipe = TrainingHyperparameters(policy.learning_rates[0], batch)
+    return {name: recipe for name in ('cnn2d_classifier', 'tsc_inception', 'tsc_resnet')}
+
+
 def run_on_development(development, receipt, output, config, seed, generations, *, dask_mode=TscDaskMode.CANDIDATE,
-                       capture_scalar_clock=False, worker_memory=None, fit_profile='native'):
+                       capture_scalar_clock=False, worker_memory=None, fit_profile='native', adaptive_batches=False):
     if not isinstance(dask_mode, TscDaskMode):
         raise ValueError('Expected an explicit TSC Dask mode')
     shared = dask_mode is TscDaskMode.SHARED_CUDA_DETERMINISTIC
@@ -185,12 +203,12 @@ def run_on_development(development, receipt, output, config, seed, generations, 
         return len(counts) == len(classes) and int(counts.min()) >= 4
 
     space = TscSpace(*panel.features.shape[1:], learned_fusion=all(map(trainable_fusion, folds)))
-    training = training_policy()
-    recipe = TrainingHyperparameters(training.learning_rates[0], training.batches[1])
-    recipes = {name: recipe for name in ('cnn2d_classifier', 'tsc_inception', 'tsc_resnet')}
+    recipes = tsc_recipes(metadata['inner'] if adaptive_batches else (), adaptive_batches)
     binding = dict(dataset=panel.dataset, development_sha256=receipt, train_sha256=metadata['train_sha256'],
                    classes=classes, recipes={name: asdict(item) for name, item in recipes.items()},
                    accelerator=asdict(config))
+    if adaptive_batches:
+        binding['batch_policy'] = ADAPTIVE_BATCH_POLICY
     if shared:
         binding['dask_mode'] = dask_mode.value
         binding['cpu_plan'] = 'shared-prefix-and-short-batches@1'

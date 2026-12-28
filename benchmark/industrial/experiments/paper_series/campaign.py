@@ -23,7 +23,8 @@ def checked_plan(config):
     from ...protocols.paper_m4_series import series_plan, local_coverage
     from ...protocols.paper_m4 import frozen_panel
     from ...protocols.paper_forecast_recipes import ORDERED_REPLAY, ORDERED_WINDOWS
-    from .supervised import ADMISSION, WORKER_MEMORY
+    from .supervised import WORKER_MEMORY
+    from .gpu_profile import TscExecution
     from .tser_scaling import TserExecution
 
     ucr = read(config['ucr'] + '/seal.json', config['ucr_sha256'])
@@ -37,13 +38,14 @@ def checked_plan(config):
             or sum(r.hybrid_exclusion is not None for r in coverage) != 26
             or sum(r.ridge_window < 12 for r in coverage) != 14):
         raise ValueError('Different coverage or release')
+    tsc = TscExecution(**config.get('tsc_execution', {}))
     return dict(version='industrial-paper-three-queues@1', mode='static', runtime=runtime_revision(),
                 environment={key: os.environ.get(key) for key in ('NUMPY_MADVISE_HUGEPAGE', 'OMP_NUM_THREADS',
                              'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS', 'NUMBA_NUM_THREADS', 'NUMEXPR_NUM_THREADS')},
                 inputs=config, ucr=ucr, tsc=ucr_campaign, tser=pins, chronology=temporal, m4=rows,
                 groups=frozen_panel(), seal=seal, official_test_used=False, seed=42,
                 profile=dict(supervised=ORDERED_WINDOWS, forecast=ORDERED_REPLAY,
-                             tsc=asdict(ADMISSION), worker_memory=WORKER_MEMORY,
+                             tsc=asdict(tsc.admission()), tsc_execution=asdict(tsc), worker_memory=WORKER_MEMORY,
                              tser_execution=asdict(TserExecution(**config.get('tser_execution', {}))),
                              tser_calibration=asdict(tser_budget(calibration=True)), m4_grid_seconds=None,
                              tser_search=asdict(tser_budget()), m4=asdict(series_budget())))
@@ -146,6 +148,14 @@ def tser_search(directory, pin, name, output, plan):
     return freeze_tser(name, output, roles)
 
 
+def tsc_profile(plan):
+    from .gpu_profile import TscExecution
+    profile = TscExecution(**plan['profile'].get('tsc_execution', {}))
+    if asdict(profile.admission()) != plan['profile']['tsc']:
+        raise ValueError('TSC reservation differs from campaign')
+    return profile
+
+
 def item(directory, pin, plan, lane, name):
     from ..supervised_pilot.search_journal import runtime_revision
     if runtime_revision() != plan['runtime']:
@@ -154,12 +164,14 @@ def item(directory, pin, plan, lane, name):
     output.mkdir()
     if lane == 'tsc':
         from .supervised import freeze_tsc, tsc_search
+        profile = tsc_profile(plan)
+        ucr = Path(plan['inputs']['ucr'])
         entry, = [r for r in plan['ucr']['datasets'] if r['dataset'] == name]
         for task in plan['tsc']['jobs']:
             if task['dataset'] == name:
                 print('UCR', name, task['seed'], flush=True)
-                tsc_search(Path(plan['inputs']['ucr']), entry, output, task['seed'])
-        choice = freeze_tsc(plan['ucr'], name, output, plan['runtime'])
+                tsc_search(ucr, entry, output, task['seed'], profile=profile)
+        choice = freeze_tsc(plan['ucr'], name, output, plan['runtime'], profile=profile, directory=ucr)
     elif lane == 'tser':
         try:
             choice = tser_search(directory, pin, name, output, plan)
@@ -213,7 +225,8 @@ def score(directory, pin, plan, lane, name, token):
         raise ValueError('No confirmed graph under this runtime')
     cfg = plan['inputs']
     if lane == 'tsc':
-        check = freeze_tsc(plan['ucr'], name, output, plan['runtime'])
+        check = freeze_tsc(plan['ucr'], name, output, plan['runtime'],
+                           profile=tsc_profile(plan), directory=Path(cfg['ucr']))
     elif lane == 'tser':
         check = freeze_tser(name, output, choice['role'])
     else:
