@@ -81,7 +81,7 @@ def test_legacy_records_only_preset_budget_replacements_inside_extension_scope(m
     else:
         assert events == ['register', 'fit', 'predict', 'unregister']
         assert trace['budget_fallbacks'] == (dict(tabular=dict(replacement='light', reasons=['max_samples']))
-                                              if reason else {})
+                                             if reason else {})
 
 
 def test_retry_scope_does_not_recompute_successful_methods():

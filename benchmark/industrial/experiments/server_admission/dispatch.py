@@ -1,0 +1,169 @@
+"""Run one predeclared cold block. Only this process may issue reservations."""
+
+from dataclasses import asdict, dataclass
+import json
+import os
+from pathlib import Path
+import subprocess
+from time import monotonic, sleep, time
+
+from filelock import FileLock
+import psutil
+
+from ...protocols.json_io import read_protocol_json
+from .resources import GIB, LANES, RAM_GIB, cpu_masks, next_lane, observe
+
+
+@dataclass(frozen=True)
+class Job:
+    name: str
+    command: tuple[str, ...]
+
+    def __post_init__(self):
+        if (not self.name or self.name in ('.', '..') or Path(self.name).name != self.name
+                or not self.command or any(not isinstance(arg, str) for arg in self.command)):
+            raise ValueError('Expected a task name and a command without a shell')
+
+
+def dump(path, result):
+    with path.open('x', encoding='utf-8') as stream:
+        json.dump(result, stream, sort_keys=True, allow_nan=False)
+
+
+def _read_leases(journal):
+    previous = read_protocol_json(journal) if journal.exists() else {}
+    if not isinstance(previous, dict):
+        raise ValueError('Expected a process group journal')
+    for pid, name in previous.items():
+        if (not pid.isascii() or not pid.isdecimal() or pid.startswith('0')
+                or len(pid) > 10 or int(pid) > 2**31 - 1 or not isinstance(name, str) or not name):
+            raise ValueError('Invalid process group reservation')
+    return previous
+
+
+def _members(group):
+    # Nannies and their children may outlive their coordinator. Do not rely on a TTL.
+    for proc in psutil.process_iter(['pid', 'status', 'memory_info']):
+        try:
+            if proc.info['status'] != psutil.STATUS_ZOMBIE and os.getpgid(proc.pid) == group:
+                yield proc.info
+        except ProcessLookupError:
+            continue
+
+
+def _launch(job, mask, path):
+    path.mkdir()
+    temp = path / 'scratch'
+    temp.mkdir()
+    env = dict(os.environ, DASK_TEMPORARY_DIRECTORY=str(temp), TMPDIR=str(temp))
+    args = ('taskset', '-c', ','.join(map(str, sorted(mask))), *job.command)
+    with (path / 'run.log').open('xb') as log:
+        return subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                start_new_session=True)
+
+
+def run_block(directory, mode, jobs, *, clock=monotonic):
+    """Stop admitting work after failure. Drain live processes without killing other clients."""
+    directory = Path(directory).resolve()
+    directory.mkdir()
+    if not jobs or not set(jobs) <= set(LANES) or not any(jobs.values()):
+        raise ValueError('Expected at least one named queue')
+    lock = Path.home() / '.industrial-server-admission.lock'
+    with FileLock(str(lock), timeout=0):
+        journal = lock.with_suffix('.leases')
+        previous = _read_leases(journal)
+        if any(any(_members(int(pid))) for pid in previous):
+            raise RuntimeError('A previous coordinator still owns live processes')
+        queues = {k: list(jobs.get(k, ())) for k in LANES}
+        if len({job.name for queue in queues.values() for job in queue}) != sum(map(len, queues.values())):
+            raise ValueError('Duplicate task')
+        masks = cpu_masks()
+        free = list(masks)
+        active, completed, failure = {}, [], None
+        started = clock()
+        last_sample, healthy_since, paused = None, None, False
+        with (directory / 'events.jsonl').open('x') as stream:
+            def event(kind, **fields):
+                data = dict(kind=kind, wall=time(), elapsed=clock() - started, **fields)
+                print(json.dumps(data, sort_keys=True, allow_nan=False), file=stream, flush=True)
+
+            def persist():
+                temp = journal.with_suffix('.pending')
+                temp.write_text(json.dumps({proc.pid: job.name for proc, (_, job, _, _) in active.items()}))
+                temp.replace(journal)
+
+            while active or any(queues.values()):
+                now = clock()
+                for proc, (lane, job, mask, since) in list(active.items()):
+                    code = proc.poll()
+                    if code is None or any(_members(proc.pid)):
+                        continue
+                    elapsed = now - since
+                    row = dict(lane=lane, job=job.name, started=since - started, seconds=elapsed,
+                               finished=now - started, exit_code=code)
+                    completed.append(row)
+                    event('release', **row)
+                    del active[proc]
+                    persist()
+                    free.append(mask)
+                    if code:
+                        failure = failure or f'{job.name} exited with {code}'
+                if failure:
+                    if not active:
+                        break
+                    sleep(.5)
+                    continue
+                try:
+                    snapshot = observe(directory)
+                    # In a container NVML may only expose host PIDs. Never credit unverified GPU memory.
+                    running = [(0, sum(m['memory_info'].rss for m in _members(p.pid)) / GIB) for p in active]
+                except (OSError, ValueError, StopIteration, subprocess.SubprocessError) as error:
+                    failure = f'Cannot verify capacity: {error}'
+                    continue
+                if any(rss > RAM_GIB for _, rss in running):
+                    failure = 'Worker group exceeded its RAM allocation'
+                    continue
+                if last_sample is None or now - last_sample >= 5:
+                    event('sample', **asdict(snapshot), rss_gib=[round(r, 3) for _, r in running])
+                    last_sample = now
+                if snapshot.ram_gib < 32 or snapshot.free_mib < 8192 or snapshot.disk_gib < 40:
+                    if not paused:
+                        event('pause')
+                    paused, healthy_since = True, None
+                if paused:
+                    if snapshot.ram_gib >= 40 and snapshot.free_mib >= 10240 and snapshot.disk_gib >= 45:
+                        healthy_since = healthy_since or now
+                        paused = now - healthy_since < 300
+                    else:
+                        healthy_since = None
+                capacity = 0 if paused else snapshot.available(running)
+                for _ in range(capacity):
+                    charged = {k: sum(row['seconds'] for row in completed if row['lane'] == k) for k in LANES}
+                    for lane, _, _, since in active.values():
+                        charged[lane] += max(0., now - since)
+                    lane = next_lane(mode, queues, [item[0] for item in active.values()], charged)
+                    if lane is None:
+                        break
+                    job = queues[lane].pop(0)
+                    preferred = masks[LANES.index(lane)]
+                    mask = preferred if preferred in free else free[0]
+                    free.remove(mask)
+                    since = clock()
+                    try:
+                        proc = _launch(job, mask, directory / job.name)
+                    except OSError as error:
+                        failure = f'{job.name}: {error}'
+                        break
+                    active[proc] = lane, job, mask, since
+                    persist()
+                    event('grant', job=job.name, lane=lane, pid=proc.pid, cpu=sorted(mask))
+                if not active:
+                    if any(queues.values()):
+                        failure = 'Insufficient idle capacity before dispatch'
+                    break
+                sleep(1)
+        result = dict(mode=mode, seconds=clock() - started, completed=completed, failure=failure)
+        dump(directory / 'block.json', result)
+        if failure:
+            raise RuntimeError(failure)
+        return result

@@ -196,6 +196,7 @@ def _fit_state(history, plan, family, recipe, device, *, initialize=None):
 def fit_full_prefix(history, plan, family, recipe):
     """Return one point forecast and a scalar trace, never a trained state."""
     state, trace = _fit_state(history, plan, family, recipe, _device(plan))
+    trace['device'] = str(next(state.model.parameters()).device)
     return state.predict(history[None, -plan.context:])[0], trace
 
 

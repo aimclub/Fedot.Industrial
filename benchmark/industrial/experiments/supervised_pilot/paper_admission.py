@@ -132,7 +132,7 @@ def _methods(batch, control):
     return (control,)
 
 
-def run_case(root, directory, case, batch, weights, environment, *, control=None):
+def run_case(root, directory, case, batch, weights, environment, *, control=None, worker_memory="auto"):
     methods = _methods(batch, control)
     directory.mkdir()
     item = prepare_tsc(root, case, tsc_protocol().profile)
@@ -145,7 +145,8 @@ def run_case(root, directory, case, batch, weights, environment, *, control=None
     start = perf_counter()
     results, traces, receipts, vectors = {}, {}, [], {}
     if graphs:
-        packet, stages, recipe = execute_admission(tuple(graphs.values()), fold, item.classes, SEED, GPU)
+        packet, stages, recipe = execute_admission(tuple(graphs.values()), fold, item.classes, SEED, GPU,
+                                                   worker_memory=worker_memory)
         write_record(directory / 'dask.json', dict(stages=list(map(asdict, stages)), recipe=asdict(recipe)))
         results = dict(zip(methods, packet, strict=True))
     for trial in plan['trials']:
