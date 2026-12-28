@@ -5,7 +5,6 @@ import json
 
 from ..evaluation.forecast_transfer import TrainingSources
 from .paper import identity
-from .paper_m4 import REVISION
 from .schema import ProtocolError
 
 
