@@ -1,4 +1,5 @@
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -43,12 +44,35 @@ def test_output_name_does_not_escape_run_root(bad):
         dispatch.Job(bad, ('python',))
 
 
-def test_dead_coordinator_cannot_free_a_live_group(tmp_path, monkeypatch):
+@pytest.mark.parametrize('pgid, status, still_owned', [
+    (123, 'running', True), (456, 'running', False), (123, 'zombie', False),
+])
+def test_restart_checks_numeric_group_members_before_admission(tmp_path, monkeypatch, pgid, status, still_owned):
     monkeypatch.setattr(dispatch.Path, 'home', lambda: tmp_path)
-    (tmp_path / '.industrial-server-admission.leases').write_text('{"123": "previous"}')
-    monkeypatch.setattr(dispatch, '_members', lambda pid: iter([{'pid': pid}]))
-    with pytest.raises(RuntimeError, match='still owns'):
-        dispatch.run_block(tmp_path / 'work', 'serial', {'tser': [dispatch.Job('one', ('python',))]})
+    (tmp_path / '.industrial-server-admission.leases').write_text(json.dumps({123: 'previous'}))
+    child = SimpleNamespace(pid=456, info={'pid': 456, 'status': status})
+    monkeypatch.setattr(dispatch.psutil, 'process_iter', lambda fields: [child])
+    monkeypatch.setattr(dispatch.os, 'getpgid', lambda pid: pgid, raising=False)
+
+    def allocation():
+        raise RuntimeError('Reached allocation')
+
+    monkeypatch.setattr(dispatch, 'cpu_masks', allocation)
+    with pytest.raises(RuntimeError, match='still owns' if still_owned else 'Reached allocation'):
+        dispatch.run_block(tmp_path / 'work', 'serial', {'tser': [dispatch.Job('one', ('unused',))]})
+
+
+@pytest.mark.parametrize('record', [
+    '[]', '{"0":"x"}', '{"-1":"x"}', '{"01":"x"}', '{"1.2":"x"}', '{" 2":"x"}',
+    '{"123":"x","bad":"y"}', '{"123":"x","123":"y"}', '{"1":null}', '{"2147483648":"x"}',
+])
+def test_bad_lease_blocks_admission_before_process_scan(tmp_path, monkeypatch, record):
+    monkeypatch.setattr(dispatch.Path, 'home', lambda: tmp_path)
+    (tmp_path / '.industrial-server-admission.leases').write_text(record)
+    monkeypatch.setattr(dispatch.psutil, 'process_iter', lambda fields: pytest.fail('Scanned an invalid journal'))
+    monkeypatch.setattr(dispatch, 'cpu_masks', lambda: pytest.fail('Unexpected allocation'))
+    with pytest.raises(ValueError):
+        dispatch.run_block(tmp_path / 'work', 'serial', {'tsc': [dispatch.Job('one', ('unused',))]})
 
 
 def test_failed_job_blocks_further_dispatch(tmp_path, monkeypatch):
