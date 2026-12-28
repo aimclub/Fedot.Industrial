@@ -137,15 +137,43 @@ def bind(directory, pin, lane, name, decision):
 
 def tser_search(directory, pin, name, output, plan):
     from .supervised import prepare_tser, freeze_tser
-    roles = prepare_tser(Path.cwd(), name, plan['tser'][name], plan['chronology'], output)
+    from ..supervised_pilot.execution import read_record, write_record
+    identity = output / 'roles-pin.json'
+    if identity.exists():
+        stamp = read_record(identity)
+        if stamp['plan'] != pin or stamp['dataset'] != name:
+            raise ValueError('Different TSER role binding')
+        role_pin = stamp['sha256']
+        roles = read(output / 'roles.json', role_pin)
+    else:
+        roles = prepare_tser(Path.cwd(), name, plan['tser'][name], plan['chronology'], output)
+        role_pin = save(output / 'roles.json', roles)
+        write_record(identity, dict(plan=pin, dataset=name, sha256=role_pin))
     if roles['split'] != plan['splits'][name]:
         raise ValueError('Changed TSER development split')
-    role_pin = save(output / 'roles.json', roles)
     for action in ('calibrate', 'search'):
+        if action == 'calibrate':
+            if (output / 'calibration-seal.json').exists():
+                check_calibration(output, pin, role_pin)
+                continue
+            from .calibration_log import check_reentry
+            check_reentry(output)
         cmd = task_command(directory, pin, action, 'tser', name, role_pin)
         profile = 'tser_calibration' if action == 'calibrate' else 'tser_search'
         subprocess.run(cmd, check=True, timeout=plan['profile'][profile]['process_seconds'])
     return freeze_tser(name, output, roles)
+
+
+def calibration_seal(output, pin, role_pin):
+    return dict(plan=pin, roles=role_pin, **{
+        stem: sha256((output / (stem + '.json')).read_bytes()).hexdigest() for stem in ('calibration', 'recipes')
+    })
+
+
+def check_calibration(output, pin, role_pin):
+    from ..supervised_pilot.execution import read_record
+    if read_record(output / 'calibration-seal.json') != calibration_seal(output, pin, role_pin):
+        raise ValueError('Changed TSER calibration or recipes')
 
 
 def tsc_profile(plan):
@@ -156,34 +184,72 @@ def tsc_profile(plan):
     return profile
 
 
-def item(directory, pin, plan, lane, name):
+def item(directory, pin, plan, lane, name, *, resume=False):
+    from filelock import FileLock
     from ..supervised_pilot.search_journal import runtime_revision
     if runtime_revision() != plan['runtime']:
         raise ValueError('Search runtime differs from frozen plan')
+    if lane == 'm4' and not resume:
+        output = directory / lane / name
+        output.mkdir()
+        return forecast_item(directory, pin, plan, name, output)
+    if lane not in ('tsc', 'tser') or name not in (
+            plan['tser'] if lane == 'tser' else {r['dataset'] for r in plan['ucr']['datasets']}):
+        raise ValueError('Expected a sealed supervised task')
     output = directory / lane / name
-    output.mkdir()
+    if not resume:
+        output.mkdir()
+    if not output.is_dir() or any(os.environ.get(k) != v for k, v in plan['environment'].items()):
+        raise ValueError('Missing TRAIN output or changed environment')
+    with FileLock(str(output / 'train.lock'), timeout=0):
+        return supervised_item(directory, pin, plan, lane, name, output, resume)
+
+
+def supervised_item(directory, pin, plan, lane, name, output, resume):
+    from ..supervised_pilot.execution import read_record, write_record
+    from .operator_stop import operator_source
+    source = operator_source(plan, lane, name)
+    if source and not resume:
+        raise ValueError('Use resume-train for an operator snapshot')
+    if any((output / f'{stem}.json').exists()
+           for stem in ('freeze', 'terminal', 'score-start', 'score', 'timeout')):
+        raise ValueError('Cannot resume a terminal or scoring attempt')
+    binding = output / 'train-request.json'
+    expected = dict(plan=pin, dataset=name, lane=lane, runtime=plan['runtime'])
+    if binding.exists():
+        if read_record(binding) != expected:
+            raise ValueError('Changed TRAIN campaign')
+    elif resume and (not source or not (output / 'prior' / 'stop.json').is_file()
+                     or any(p.name not in ('prior', 'train.lock') for p in output.iterdir())):
+        raise ValueError('No verified TRAIN request or isolated operator import')
+    else:
+        write_record(binding, expected)
     if lane == 'tsc':
         from .supervised import freeze_tsc, tsc_search
+        if source:
+            from .operator_stop import read_stop
+            read_stop(output / 'prior', source, name, source['seed'])
         profile = tsc_profile(plan)
         ucr = Path(plan['inputs']['ucr'])
         entry, = [r for r in plan['ucr']['datasets'] if r['dataset'] == name]
         for task in plan['tsc']['jobs']:
             if task['dataset'] == name:
                 print('UCR', name, task['seed'], flush=True)
-                tsc_search(ucr, entry, output, task['seed'], profile=profile)
-        choice = freeze_tsc(plan['ucr'], name, output, plan['runtime'], profile=profile, directory=ucr)
+                prior = source if source and source['seed'] == task['seed'] else None
+                tsc_search(ucr, entry, output, task['seed'], profile=profile, source=prior)
+        choice = freeze_tsc(plan['ucr'], name, output, plan['runtime'], profile=profile, directory=ucr, source=source)
     elif lane == 'tser':
         try:
             choice = tser_search(directory, pin, name, output, plan)
         except subprocess.TimeoutExpired as error:
             save(output / 'timeout.json', dict(stage=error.cmd[-4], seconds=error.timeout))
             choice = None
-    elif lane == 'm4':
-        return forecast_item(directory, pin, plan, name, output)
     else:
         raise ValueError(lane)
     token = bind(directory, pin, lane, name, choice)
-    if choice is not None:
+    if resume:
+        print('TRAIN freeze', name, token, flush=True)
+    elif choice is not None:
         subprocess.run(task_command(directory, pin, 'score', lane, name, token), check=True)
 
 
@@ -217,6 +283,7 @@ def forecast_item(directory, pin, plan, name, output):
 
 
 def score(directory, pin, plan, lane, name, token):
+    from .operator_stop import operator_source
     from ..supervised_pilot.search_journal import runtime_revision
     from .supervised import score_tsc, score_tser, freeze_tsc, freeze_tser
     output = directory / lane / name
@@ -226,7 +293,8 @@ def score(directory, pin, plan, lane, name, token):
     cfg = plan['inputs']
     if lane == 'tsc':
         check = freeze_tsc(plan['ucr'], name, output, plan['runtime'],
-                           profile=tsc_profile(plan), directory=Path(cfg['ucr']))
+                           profile=tsc_profile(plan), directory=Path(cfg['ucr']),
+                           source=operator_source(plan, lane, name))
     elif lane == 'tser':
         check = freeze_tser(name, output, choice['role'])
     else:
@@ -257,11 +325,14 @@ def main(args):
         receipts = {key: json.loads((directory / 'm4' / key / 'terminal.json').read_bytes())['pin']
                     for key in plan['groups'][name]}
         return score_group(Path(plan['inputs']['panel']), directory / 'm4', name, plan['m4'], pin, receipts)
-    if operation == 'item':
-        return item(directory, pin, plan, lane, name)
+    if operation in ('item', 'resume-train'):
+        return item(directory, pin, plan, lane, name, resume=operation == 'resume-train')
     if operation == 'score':
         return score(directory, pin, plan, lane, name, *tokens)
     if operation in ('calibrate', 'search'):
+        from .operator_stop import operator_source
+        if lane != 'tser' or name not in plan['tser']:
+            raise ValueError('Expected a sealed TSER task')
         from .supervised import tser_stage
         from .tser_scaling import TserExecution
         output = directory / 'tser' / name
@@ -276,7 +347,17 @@ def main(args):
         key = 'calibration_resume' if operation == 'calibrate' else 'search_resume'
         prior = plan.get(key, {}).get(name)
         profile = TserExecution(**plan['profile'].get('tser_execution', {}))
-        return tser_stage(output, read(output / 'roles.json', tokens[0]), operation, prior=prior, profile=profile)
+        from ..supervised_pilot.execution import write_record
+        if operation == 'search':
+            check_calibration(output, pin, tokens[0])
+        elif (output / 'calibration-seal.json').exists():
+            raise ValueError('TSER recipes already fixed')
+        result = tser_stage(output, read(output / 'roles.json', tokens[0]), operation, prior=prior,
+                            profile=profile, runtime=plan['runtime'], role_pin=tokens[0],
+                            source=operator_source(plan, lane, name))
+        if operation == 'calibrate':
+            write_record(output / 'calibration-seal.json', calibration_seal(output, pin, tokens[0]))
+        return result
     raise ValueError(operation)
 
 

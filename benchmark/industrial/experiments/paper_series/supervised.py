@@ -45,16 +45,18 @@ def predict(task, job):
     return staged.finish_candidate(job, receipt, seed=task.seed)
 
 
-def tsc_search(directory, entry, output, seed, *, profile=TscExecution()):
+def tsc_search(directory, entry, output, seed, *, profile=TscExecution(), source=None):
+    from .tsc_recovery import TscPrefix
     if entry['method'] != 'evolution' or seed not in official.SEEDS:
         raise ValueError('Not an admitted TSC search')
     return run_on_development(directory / entry['dataset'] / 'development', entry['development'],
                               output / str(seed), profile.admission(), seed, EVOLUTION_GENERATIONS,
                               worker_memory=WORKER_MEMORY, fit_profile=ORDERED_WINDOWS,
-                              adaptive_batches=profile.adaptive_batches)
+                              adaptive_batches=profile.adaptive_batches,
+                              prefix=TscPrefix(output / 'prior', source) if source else None)
 
 
-def freeze_tsc(seal, name, output, runtime, *, profile=TscExecution(), directory=None):
+def freeze_tsc(seal, name, output, runtime, *, profile=TscExecution(), directory=None, source=None):
     subset = dict(seal, datasets=[row for row in seal['datasets'] if row['dataset'] == name])
     entry, = subset['datasets']
     inner = ()
@@ -65,9 +67,11 @@ def freeze_tsc(seal, name, output, runtime, *, profile=TscExecution(), directory
 
     def search(_, seed):
         result = execution.read_record(output / str(seed) / 'search.json')
+        expected_source = source if source and source['seed'] == seed else None
         if (result['accelerator'] != asdict(profile.admission()) or result['fit_profile'] != ORDERED_WINDOWS
                 or result.get('batch_policy') != (ADAPTIVE_BATCH_POLICY if profile.adaptive_batches else None)
                 or result['recipes'] != expected
+                or result.get('operator_source') != expected_source
                 or result['worker_memory'] != WORKER_MEMORY or result['generations'] != EVOLUTION_GENERATIONS):
             raise ValueError('TSC execution profile changed')
         return result
@@ -136,7 +140,8 @@ def prepare_tser(root, name, pin, temporal_seal, output):
                 epoch_validation=list(validation), epoch_fit=list(fields['development']))
 
 
-def tser_stage(output, role, action, *, prior=None, profile=TserExecution()):
+def tser_stage(output, role, action, *, prior=None, profile=TserExecution(), runtime=None, role_pin=None,
+               source=None):
     from .worker_cache import verify_indexes, worker_caches
 
     budget = tser_budget(calibration=action == 'calibrate')
@@ -151,7 +156,8 @@ def tser_stage(output, role, action, *, prior=None, profile=TserExecution()):
         args = session, output / 'development', output, budget, 42, role['development']
         if action == 'calibrate':
             from .calibration import calibrate_tser
-            return calibrate_tser(*args, accelerator=accel, prior=prior, profile=profile)
+            return calibrate_tser(*args, accelerator=accel, prior=prior, profile=profile,
+                                  runtime=runtime, role_pin=role_pin, source=source)
         if action != 'search':
             raise ValueError(action)
         from .search_recovery import tser_journal
