@@ -7,6 +7,10 @@ import subprocess
 import sys
 
 from .locks import freeze, locked, read, reserve, save
+from .worker_cache import isolate_child
+
+if __name__ == '__mp_main__':
+    isolate_child()
 
 MODULE = 'benchmark.industrial.experiments.paper_series.campaign'
 
@@ -14,7 +18,7 @@ MODULE = 'benchmark.industrial.experiments.paper_series.campaign'
 def checked_plan(config):
     from ..supervised_pilot.search_journal import runtime_revision
     from ..supervised_pilot.tsc_v3_campaign import campaign_plan
-    from .budget import series_budget
+    from .budget import series_budget, tser_budget
     from ...protocols.paper_tser_catalog import DATASETS
     from ...protocols.paper_m4_series import series_plan, local_coverage
     from ...protocols.paper_m4 import frozen_panel
@@ -39,7 +43,8 @@ def checked_plan(config):
                 groups=frozen_panel(), seal=seal, official_test_used=False, seed=42,
                 profile=dict(supervised=ORDERED_WINDOWS, forecast=ORDERED_REPLAY,
                              tsc=asdict(ADMISSION), worker_memory=WORKER_MEMORY,
-                             tser_and_m4=asdict(series_budget())))
+                             tser_calibration=asdict(tser_budget(calibration=True)), m4_grid_seconds=None,
+                             tser_search=asdict(tser_budget()), m4=asdict(series_budget())))
 
 
 def prepare(directory, config_path):
@@ -116,7 +121,7 @@ def launch(directory, pin, plan):
     queues = jobs(directory, pin, plan)
     print('Queues', {key: len(rows) for key, rows in queues.items()}, pin, flush=True)
     with monitor_context():
-        run_block(directory / 'dispatch', 'static', queues, isolate_failures=True)
+        run_block(directory / 'dispatch', 'static', queues, isolate_failures=True, continue_on_job_failure=True)
 
 
 def bind(directory, pin, lane, name, decision):
@@ -134,7 +139,8 @@ def tser_search(directory, pin, name, output, plan):
     role_pin = save(output / 'roles.json', roles)
     for action in ('calibrate', 'search'):
         cmd = task_command(directory, pin, action, 'tser', name, role_pin)
-        subprocess.run(cmd, check=True, timeout=plan['profile']['tser_and_m4']['process_seconds'])
+        profile = 'tser_calibration' if action == 'calibrate' else 'tser_search'
+        subprocess.run(cmd, check=True, timeout=plan['profile'][profile]['process_seconds'])
     return freeze_tser(name, output, roles)
 
 
@@ -176,11 +182,17 @@ def forecast_item(directory, pin, plan, name, output):
         raise TimeoutError('M4 process deadline')
 
     config = plan['inputs']
+    if plan['profile']['m4_grid_seconds'] is not None:
+        raise ValueError('M4 training grid must have no aggregate deadline')
+
+    def start_deadline():
+        signal.alarm(plan['profile']['m4']['process_seconds'])
+
     previous = signal.signal(signal.SIGALRM, expired)
-    signal.alarm(plan['profile']['tser_and_m4']['process_seconds'])
     try:
         choice = run_series(Path(config['panel']), plan['seal'], config['m4_sha256'], name,
-                            plan['m4'][name], plan['runtime'], output)
+                            plan['m4'][name], plan['runtime'], output,
+                            resume=plan.get('m4_resume', {}).get(name), start_deadline=start_deadline)
     except TimeoutError as error:
         save(output / 'timeout.json', dict(stage='forecast', reason=str(error)))
         choice = None
@@ -237,7 +249,17 @@ def main(args):
     if operation in ('calibrate', 'search'):
         from .supervised import tser_stage
         output = directory / 'tser' / name
-        return tser_stage(output, read(output / 'roles.json', tokens[0]), operation)
+        from .budget import tser_budget
+        from ..supervised_pilot.data import canonical_bytes
+        from ..supervised_pilot.search_journal import runtime_revision
+        if (runtime_revision() != plan['runtime']
+                or canonical_bytes(plan['profile']['tser_calibration']) != canonical_bytes(
+                    asdict(tser_budget(calibration=True)))
+                or canonical_bytes(plan['profile']['tser_search']) != canonical_bytes(asdict(tser_budget()))):
+            raise ValueError('Unexpected TSER runtime or search budget')
+        key = 'calibration_resume' if operation == 'calibrate' else 'search_resume'
+        prior = plan.get(key, {}).get(name)
+        return tser_stage(output, read(output / 'roles.json', tokens[0]), operation, prior=prior)
     raise ValueError(operation)
 
 

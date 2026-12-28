@@ -37,22 +37,28 @@ def _batch_options(accelerator, stages):
 
 
 def _batch(session, jobs, budget, seed, deadline, evaluator, attempts, *, accelerator=None, stage_attempts=None,
-           on_success=None):
+           on_success=None, on_stage=None):
     from fedot_ind.core.optimizer.evaluation.contracts import EvaluationTask
     from fedot_ind.core.optimizer.evaluation.dask_config import DaskEvaluationPlan
     from fedot_ind.core.optimizer.evaluation.dask_executor import execute_dask_plan
 
     tasks = tuple(EvaluationTask(key, seed) for key, _ in jobs)
     plan = DaskEvaluationPlan(tasks, max_workers=session.max_workers, candidate_timeout_seconds=budget.candidate_seconds,
-                              total_timeout_seconds=max(.001, deadline - time()),
+                              total_timeout_seconds=None if deadline is None else max(.001, deadline - time()),
                               exclude_accelerator_queue=getattr(budget, 'exclude_accelerator_queue', False))
     payloads = tuple((task, job) for task, (_, job) in zip(tasks, jobs, strict=True))
     if accelerator is not None:
         from .staged import execute_pilot_stages
         if evaluator is not evaluate:
             raise ValueError('The split executor requires the admitted graph evaluator')
+
+        def record_stage(item):
+            stage_attempts.append(item)
+            if on_stage is not None:
+                on_stage(item)
+
         return execute_pilot_stages(plan, payloads, session=session, accelerator=accelerator,
-                                    on_attempt=attempts.append, on_stage=stage_attempts.append, on_success=on_success)
+                                    on_attempt=attempts.append, on_stage=record_stage, on_success=on_success)
     return execute_dask_plan(plan, payloads, partial(_evaluate_payload, evaluator),
                              session=session, on_attempt=attempts.append, on_success=on_success)
 
@@ -95,14 +101,13 @@ def cuda_admission(session, data, output, budget, seed, receipt_sha256, *, regre
                for result in results)
 
 
-def calibrate(session, data, output, budget, seed, receipt_sha256, *, device='cuda:0', evaluator=evaluate,
-              regression=False, accelerator=None):
+def calibration_jobs(data, receipt_sha256, *, device, regression):
     panel, description = read_development(data, receipt_sha256)
     folds = _folds(panel, description)
     training_sizes = [count for fold in folds for count in (len(fold.fit.rows),
                                                             len(fold.fit.rows) - len(fold.epoch_validation))]
     policy = training_policy()
-    jobs, aliases, attempts, stages = {}, [], [], []
+    jobs, aliases = {}, []
     for graph in initial(regression=regression):
         if not graph.requires_cuda:
             continue
@@ -111,31 +116,52 @@ def calibrate(session, data, output, budget, seed, receipt_sha256, *, device='cu
             key = f'{family}-{actual.learning_rate}-{actual.batch_size}'
             aliases.append(dict(family=family, nominal=asdict(nominal), candidate=key))
             jobs.setdefault(key, Job(graph, folds, tuple(description['classes']), {family: actual}, device))
-    deadline = float(os.environ.get('INDUSTRIAL_SEARCH_DEADLINE_UNIX', time() + budget.search_seconds))
-    results = _batch(session, tuple(jobs.items()), budget, seed, deadline, evaluator, attempts,
-                     **_batch_options(accelerator, stages))
-    write_record(output / 'calibration.json', dict(development_sha256=receipt_sha256, aliases=aliases,
-                                                   results=[asdict(result) for result in results],
-                                                   stages=[asdict(item) for item in stages],
-                                                   attempts=[asdict(item) for item in attempts]))
+    return jobs, aliases
+
+
+def calibration_batch(session, jobs, budget, seed, deadline, evaluator, accelerator, *, on_stage=None):
+    attempts, stages = [], []
+    options = _batch_options(accelerator, stages)
+    if on_stage is not None:
+        options['on_stage'] = on_stage
+    results = _batch(session, tuple(jobs.items()), budget, seed, deadline, evaluator, attempts, **options)
+    if [r.candidate_id for r in results] != list(jobs):
+        raise ProtocolError('Calibration tasks differ from the requested grid')
+    return dict(results=[asdict(result) for result in results], stages=[asdict(item) for item in stages],
+                attempts=[asdict(item) for item in attempts])
+
+
+def finish_calibration(output, jobs, receipt):
+    write_record(output / 'calibration.json', receipt)
     successful = {}
-    for job, result in zip(jobs.values(), results, strict=True):
-        if result.status.value == 'succeeded':
+    for key, result in zip(jobs, receipt['results'], strict=True):
+        if result['candidate_id'] != key:
+            raise ProtocolError('Out-of-order calibration result')
+        if result['status'] == 'succeeded':
+            job = jobs[key]
             (family, recipe), = job.recipes.items()
-            successful.setdefault(family, []).append((result.value['loss'], recipe.learning_rate, recipe.batch_size))
+            successful.setdefault(family, []).append((result['value']['loss'], recipe.learning_rate, recipe.batch_size))
     families = {family for job in jobs.values() for family in job.recipes}
     if successful.keys() != families:
         raise RuntimeError('At least one architecture has no successful recipe')
-    decision = dict(development_sha256=receipt_sha256,
+    decision = dict(development_sha256=receipt['development_sha256'],
                     recipes={family: asdict(TrainingHyperparameters(*min(rows)[1:]))
                              for family, rows in successful.items()})
     write_record(output / 'recipes.json', decision)
     return decision
 
 
+def calibrate(session, data, output, budget, seed, receipt_sha256, *, device='cuda:0', evaluator=evaluate,
+              regression=False, accelerator=None):
+    jobs, aliases = calibration_jobs(data, receipt_sha256, device=device, regression=regression)
+    deadline = float(os.environ.get('INDUSTRIAL_SEARCH_DEADLINE_UNIX', time() + budget.search_seconds))
+    batch = calibration_batch(session, jobs, budget, seed, deadline, evaluator, accelerator)
+    return finish_calibration(output, jobs, dict(development_sha256=receipt_sha256, aliases=aliases, **batch))
+
+
 def search(session, data, output, budget, seed, receipt_sha256, recipe_decision, *,
            device='cuda:0', evaluator=evaluate, regression=False, accelerator=None, journal=None, branch_cache=None,
-           expanded=False):
+           expanded=False, on_stage=None):
     from contextlib import nullcontext
 
     scheduler = asdict(session.config) if journal is not None else None
@@ -146,11 +172,11 @@ def search(session, data, output, budget, seed, receipt_sha256, recipe_decision,
     with nullcontext() if journal is None else journal.session(binding):
         return _search(session, data, output, budget, seed, receipt_sha256, recipe_decision,
                        device=device, evaluator=evaluator, regression=regression, accelerator=accelerator,
-                       journal=journal, branch_cache=branch_cache, expanded=expanded)
+                       journal=journal, branch_cache=branch_cache, expanded=expanded, on_stage=on_stage)
 
 
 def _search(session, data, output, budget, seed, receipt_sha256, recipe_decision, *,
-            device, evaluator, regression, accelerator, journal, branch_cache, expanded):
+            device, evaluator, regression, accelerator, journal, branch_cache, expanded, on_stage=None):
     from golem.core.optimisers.fitness.fitness import SingleObjFitness
     from golem.core.optimisers.objective.objective import ObjectiveInfo
     from golem.core.optimisers.opt_history_objects.individual import Individual
@@ -163,13 +189,14 @@ def _search(session, data, output, budget, seed, receipt_sha256, recipe_decision
     folds = _folds(panel, description)
     objective = 'rmse' if regression else 'balanced_accuracy_loss'
     history = OptHistory(ObjectiveInfo(metric_names=(objective,)), default_save_dir=output)
-    deadline = float(os.environ.get('INDUSTRIAL_SEARCH_DEADLINE_UNIX', time() + budget.search_seconds))
+    deadline = None if budget.search_seconds is None else float(
+        os.environ.get('INDUSTRIAL_SEARCH_DEADLINE_UNIX', time() + budget.search_seconds))
     rng, seen, attempts, evaluated, generation_records = Random(seed), set(), [], {}, []
     stages = []
     native = {}
     population = ()
     for generation in range(budget.generations + 1):
-        if time() >= deadline:
+        if deadline is not None and time() >= deadline:
             break
         tuning = generation in budget.tuning_generations
         kept = population[:budget.elites]
@@ -185,6 +212,8 @@ def _search(session, data, output, budget, seed, receipt_sha256, recipe_decision
                                      branch_cache))
                      for graph in graphs)
         options = _batch_options(accelerator, stages)
+        if on_stage is not None:
+            options['on_stage'] = on_stage
         if journal is None:
             results = _batch(session, jobs, budget, seed, deadline, evaluator, attempts, **options)
         else:

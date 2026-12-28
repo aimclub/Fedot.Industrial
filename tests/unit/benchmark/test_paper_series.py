@@ -86,6 +86,31 @@ def test_group_waits_for_every_terminal_record_and_never_substitutes_a_failure(t
         run(pins)
     assert reads == ['Yearly']
 
+    more = tmp_path / 'remaining'
+    (more / 'Y100').mkdir(parents=True)
+    rows['Y100'] = rows['Y1']
+    (panel / 'Y100').mkdir()
+    np.save(panel / 'Y100' / 'forecast-train.npy', np.arange(20, dtype=float))
+    token = freeze(more / 'Y100', 'later', 'm4', 'Y100', dict(method=SHORT, graph=None, final=[2.] * 6))
+    coverage = sha256((out / 'Yearly' / 'coverage.json').read_bytes()).hexdigest()
+
+    def supplement(subset):
+        def read_only_missing(group, names):
+            assert set(names) == {'Y100'}
+            return targets(group, names)
+
+        score_group(panel, more, 'Yearly', rows, 'later', subset, read_only_missing,
+                    prior_directory=out, coverage_pin=coverage)
+
+    with pytest.raises(ValueError, match='unscored'):
+        supplement({'Y1': token})
+    assert reads == ['Yearly']
+    supplement({'Y100': token})
+    assert reads == ['Yearly', 'Yearly']
+    assert json.loads((more / 'Yearly/coverage.json').read_text())['scored'] == 100
+    with pytest.raises(FileExistsError):
+        supplement({'Y100': token})
+
 
 def test_tser_completion_requires_all_evaluations_and_correct_phase():
     from benchmark.industrial.experiments.paper_series.supervised import verify_history

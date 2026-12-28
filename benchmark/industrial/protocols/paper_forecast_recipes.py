@@ -66,7 +66,7 @@ class Plan:
     device: str
     screening: tuple[int, int]
     assessment: tuple[int, ...]
-    total_seconds: float
+    total_seconds: float | None
     fit_profile: str = 'native'
 
     def __post_init__(self):
@@ -80,9 +80,14 @@ class Plan:
                 or any(type(n) is not int or n <= 0 for n in (self.train_length, self.horizon, self.season))
                 or type(self.context) is not int or self.context < 2
                 or self.season >= self.train_length or type(self.seed) is not int or not 0 <= self.seed < 2**32
-                or self.device not in ('cpu', 'cuda:0') or type(self.total_seconds) not in (int, float)
-                or not isfinite(self.total_seconds) or self.total_seconds <= 0):
-            raise ValueError('Expected a frozen forecasting task, explicit device and finite positive budget')
+                or self.device not in ('cpu', 'cuda:0')):
+            raise ValueError('Expected a frozen forecasting task and explicit device')
+        if self.total_seconds is None:
+            if self.fit_profile != ORDERED_REPLAY:
+                raise ValueError('Only ordered CUDA replay supports an unbounded grid')
+        elif (type(self.total_seconds) not in (int, float) or not isfinite(self.total_seconds)
+              or self.total_seconds <= 0):
+            raise ValueError('Expected a finite positive budget')
         if (type(self.screening) is not tuple or len(self.screening) != 2 or type(self.assessment) is not tuple
                 or not self.assessment):
             raise ValueError('Expected two screening origins and at least one separate assessment origin')

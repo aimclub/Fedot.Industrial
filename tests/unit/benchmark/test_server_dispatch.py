@@ -52,6 +52,56 @@ def test_dead_coordinator_cannot_free_a_live_group(tmp_path, monkeypatch):
         dispatch.run_block(tmp_path / 'work', 'serial', {'tser': [dispatch.Job('one', ('python',))]})
 
 
+def test_handoff_preserves_occupancy_until_receipt(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    pid = 123
+    cmd = ('python', 'running')
+    masks = [frozenset([i]) for i in range(3)]
+    proc = SimpleNamespace(create_time=lambda: 1., cpu_affinity=lambda: [0], cmdline=lambda: list(cmd))
+    active = [True]
+    transferred = dispatch.InheritedJob('tsc', dispatch.Job('running', cmd), pid, 1., masks[0],
+                                        lambda: not active[0])
+    monkeypatch.setattr(dispatch.Path, 'home', lambda: tmp_path)
+    monkeypatch.setattr(dispatch, 'cpu_masks', lambda: masks)
+    monkeypatch.setattr(dispatch.psutil, 'Process', lambda i: proc)
+    monkeypatch.setattr(dispatch.os, 'getpgid', lambda i: pid, raising=False)
+    monkeypatch.setattr(dispatch, 'observe', lambda path: Capacity(40441, 142, 94, 0))
+    monkeypatch.setattr(dispatch, '_members', lambda i: [{'memory_info': SimpleNamespace(rss=1)}]
+                        if i == pid and active[0] else [])
+
+    def tick(seconds):
+        active[0] = False
+
+    monkeypatch.setattr(dispatch, 'sleep', tick)
+    launched = []
+
+    def start(job, mask, path):
+        if active[0]:
+            assert mask != masks[0] and job.name != 'next-tsc'
+        launched.append(job.name)
+        return SimpleProcess()
+
+    class SimpleProcess:
+        pid = 124
+
+        def poll(self):
+            return 0
+
+    monkeypatch.setattr(dispatch, '_launch', start)
+    journal = tmp_path / '.industrial-server-admission.leases'
+    journal.write_text(json.dumps({pid: 'running'}))
+    jobs = {'tsc': [dispatch.Job('next-tsc', cmd)], 'tser': [dispatch.Job('ts-retry', cmd)]}
+    result = dispatch.run_block(tmp_path / 'new', 'static', jobs, inherited=(transferred,))
+    assert launched == ['ts-retry', 'next-tsc']
+    assert [row['job'] for row in result['completed']] == ['running', 'ts-retry', 'next-tsc']
+    assert json.loads(journal.read_text()) == {}
+    with pytest.raises(ValueError, match='reservations'):
+        dispatch.verify_handoff({}, (transferred,), masks)
+    proc.create_time = lambda: 2.
+    with pytest.raises(ValueError, match='identity'):
+        dispatch.verify_handoff({str(pid): 'running'}, (transferred,), masks)
+
+
 def test_failed_job_blocks_further_dispatch(tmp_path, monkeypatch):
     monkeypatch.setattr(dispatch.Path, 'home', lambda: tmp_path)
     monkeypatch.setattr(dispatch, '_members', lambda pid: iter([]))
@@ -79,7 +129,8 @@ def test_failed_job_blocks_further_dispatch(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize('launch_error', [False, True])
-def test_lane_failure_does_not_discard_other_queues(tmp_path, monkeypatch, launch_error):
+@pytest.mark.parametrize('continue_jobs', [False, True])
+def test_lane_failure_does_not_discard_other_queues(tmp_path, monkeypatch, launch_error, continue_jobs):
     monkeypatch.setattr(dispatch.Path, 'home', lambda: tmp_path)
     monkeypatch.setattr(dispatch, '_members', lambda pid: iter([]))
     monkeypatch.setattr(dispatch, 'sleep', lambda seconds: None)
@@ -102,10 +153,13 @@ def test_lane_failure_does_not_discard_other_queues(tmp_path, monkeypatch, launc
     monkeypatch.setattr(dispatch, '_launch', start)
     jobs = {k: [dispatch.Job(f'{k}-{i}', ('python',)) for i in range(2)] for k in LANES}
     with pytest.raises(RuntimeError, match='tser-0'):
-        dispatch.run_block(tmp_path / 'result', 'static', jobs, isolate_failures=True)
+        dispatch.run_block(tmp_path / 'result', 'static', jobs, isolate_failures=True,
+                           continue_on_job_failure=continue_jobs)
     report = json.loads((tmp_path / 'result/block.json').read_text())
-    assert sorted(started) == ['m4-0', 'm4-1', 'tsc-0', 'tsc-1', 'tser-0']
-    assert report['lane_failures']['tser'][0]['skipped'] == ['tser-1']
+    continued = continue_jobs and not launch_error
+    expected = ['m4-0', 'm4-1', 'tsc-0', 'tsc-1', 'tser-0']
+    assert sorted(started) == expected + (['tser-1'] if continued else [])
+    assert report['lane_failures']['tser'][0]['skipped'] == ([] if continued else ['tser-1'])
 
 
 @pytest.mark.parametrize('error', [dict(keys=[2, 1]), dict(values=[1.0, 2.1]), dict(id='wrong'),

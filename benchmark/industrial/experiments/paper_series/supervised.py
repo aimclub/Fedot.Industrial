@@ -19,7 +19,7 @@ from ..server_admission.resources import GIB
 from ..supervised_pilot import execution, staged, tsc_v3_official as official
 from ..supervised_pilot.data import Panel, _write_role, canonical_bytes, digest, read_assessment, read_development
 from ..supervised_pilot.protocol import search_space_version
-from .budget import series_budget
+from .budget import tser_budget
 from ..supervised_pilot.regression import exact_series_evidence, regression_splits
 from ..supervised_pilot.runtime import Job, ValidationFold
 from ..supervised_pilot.space import parse_graph
@@ -126,17 +126,25 @@ def prepare_tser(root, name, pin, temporal_seal, output):
                 epoch_validation=list(validation), epoch_fit=list(fields['development']))
 
 
-def tser_stage(output, role, action):
-    budget = series_budget()
+def tser_stage(output, role, action, *, prior=None):
+    from .worker_cache import verify_indexes, worker_caches
+
+    budget = tser_budget(calibration=action == 'calibrate')
     accel = staged.PilotAccelerator(AcceleratorBudget(1, 8192), 8192, fit_profile=ORDERED_WINDOWS)
-    with DaskEvaluationSession(3, DaskExecutionConfig(memory_limit=WORKER_MEMORY)) as session:
+    config = DaskExecutionConfig(memory_limit=WORKER_MEMORY)
+    with worker_caches() as cache_root, DaskEvaluationSession(3, config) as session:
+        verify_indexes(session, cache_root)
         args = session, output / 'development', output, budget, 42, role['development']
         if action == 'calibrate':
-            return execution.calibrate(*args, regression=True, accelerator=accel)
+            from .calibration import calibrate_tser
+            return calibrate_tser(*args, accelerator=accel, prior=prior)
         if action != 'search':
             raise ValueError(action)
         recipes = execution.read_record(output / 'recipes.json')
-        return execution.search(*args, recipes, regression=True, accelerator=accel, expanded=True)
+        from .search_recovery import tser_journal
+        journal = tser_journal(output, role, recipes, prior)
+        return execution.search(*args, recipes, regression=True, accelerator=accel, expanded=True,
+                                journal=journal, on_stage=journal.log_stage)
 
 
 def freeze_tser(name, output, role):
@@ -158,7 +166,7 @@ def freeze_tser(name, output, role):
 
 
 def verify_history(result):
-    budget = series_budget()
+    budget = tser_budget()
     if (result['status'] != 'complete' or result['objective'] != 'rmse'
             or result['search_space'] != search_space_version(regression=True, expanded=True)
             or len(result['generations']) != budget.generations + 1):
