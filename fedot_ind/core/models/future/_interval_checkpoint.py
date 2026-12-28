@@ -116,7 +116,7 @@ def load_checkpoint(path):
         raise ValueError("Inconsistent checkpoint horizon")
     config = IntervalModelConfig.from_dict(state["config"])
     tokenizer = LocalTokenizer(config.tokenizer)
-    tokenizer.load_state_dict(state["tokenizer"])
+    tokenizer.load_state_dict(state["tokenizer"], assign=True)
     if not tokenizer.is_fitted:
         raise ValueError("Expected a fitted tokenizer")
     dtype = state["fusion"]["projections.0.weight"].dtype
