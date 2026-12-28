@@ -60,13 +60,13 @@ def _events(response, supported, bins, dilation):
     return [v.transpose(1, 2) for v in (frequency, strength, duration)]
 
 
-def responses(signal, visible, slots, filters, kind):
+def responses(signal, visible, slots, filters, *, unit_step=False, include_events=False):
     """Accumulate weighted maxima and minimum counts for each interval and kernel."""
     length = signal.shape[1]
     axes = ((signal, visible), (signal.diff(), visible[:, 1:] & visible[:, :-1]))
     counts, events = [], []
     for level, scale in enumerate(SCALES):
-        dilation = 1 if level == 0 and kind == "unit" else max(1, round(scale * length / GRID_LENGTH))
+        dilation = 1 if level == 0 and unit_step else max(1, round(scale * length / GRID_LENGTH))
         for axis, (values, supported) in enumerate(axes):
             response = F.conv1d(values[:, None], filters[level, axis], padding=4 * dilation, dilation=dilation)
             response = response.unflatten(1, (GROUPS, KERNELS))
@@ -78,7 +78,7 @@ def responses(signal, visible, slots, filters, kind):
                 accum = weights.new_zeros((len(signal), GROUPS, INTERVAL_COUNT * KERNELS))
                 accum.scatter_add_(-1, flat, weights.masked_fill(~supported[:, None], 0))
                 counts.append(accum.unflatten(-1, (INTERVAL_COUNT, KERNELS)).transpose(1, 2).flatten(2))
-            if kind == "filter_events":
+            if include_events:
                 events.extend(_events(response, supported, bins, dilation))
     result = torch.cat(counts, -1).clamp_min(0).sqrt()
     return torch.cat([result, *events], -1) if events else result
