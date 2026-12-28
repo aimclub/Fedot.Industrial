@@ -18,7 +18,7 @@ def archive(tmp_path_factory):
     inner = [dict(fit=[0, 1, 2, 3], score=[4, 5], epoch_validation=[3]),
              dict(fit=[2, 3, 4, 5], score=[0, 1], epoch_validation=[2])]
     meta = _write_role(path / 'development', panel, dict(role='development', classes=[], inner=inner,
-                                                          development=list(range(6)), split_sha256='s'))
+                                                         development=list(range(6)), split_sha256='s'))
     role = dict(development=digest(canonical_bytes(meta)), split='s')
     recipes = dict(development_sha256=role['development'], recipes={})
     execution.write_record(path / 'recipes.json', recipes)
