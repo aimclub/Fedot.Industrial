@@ -1,4 +1,4 @@
-"""Opt-in short-history proposal, deliberately not wired into the main series."""
+"""Fixed M4 procedure only for IDs assigned to the short route before training."""
 
 import numpy as np
 

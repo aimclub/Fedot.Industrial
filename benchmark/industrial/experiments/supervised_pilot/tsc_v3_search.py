@@ -169,11 +169,12 @@ def run_search(space, output, journal, *, seed, binding, batch, budget=EVOLUTION
 
 
 def run_on_development(development, receipt, output, config, seed, generations, *, dask_mode=TscDaskMode.CANDIDATE,
-                       capture_scalar_clock=False):
+                       capture_scalar_clock=False, worker_memory=None, fit_profile='native'):
     if not isinstance(dask_mode, TscDaskMode):
         raise ValueError('Expected an explicit TSC Dask mode')
     shared = dask_mode is TscDaskMode.SHARED_CUDA_DETERMINISTIC
-    accelerator = PilotAccelerator(AcceleratorBudget(config.slots, config.memory_mib), config.stage_mib)
+    accelerator = PilotAccelerator(AcceleratorBudget(config.slots, config.memory_mib), config.stage_mib,
+                                   fit_profile=fit_profile)
     if shared:
         validate_shared_cuda(workers=config.workers, accelerator=accelerator)
     panel, metadata = read_development(development, receipt)
@@ -193,6 +194,8 @@ def run_on_development(development, receipt, output, config, seed, generations, 
     if shared:
         binding['dask_mode'] = dask_mode.value
         binding['cpu_plan'] = 'shared-prefix-and-short-batches@1'
+    if worker_memory is not None or fit_profile != 'native':
+        binding.update(worker_memory=worker_memory, fit_profile=fit_profile)
     revision = runtime_revision()
     deadline = None if config.total_seconds is None else monotonic() + config.total_seconds
     cache, timings = (TscWorkCache(), TscWorkTimings()) if shared else (None, None)
@@ -211,7 +214,8 @@ def run_on_development(development, receipt, output, config, seed, generations, 
             if remaining is not None and remaining <= 0:
                 return expired(tasks)
             if session is None:
-                settings = DaskExecutionConfig()
+                settings = (DaskExecutionConfig() if worker_memory is None
+                            else DaskExecutionConfig(memory_limit=worker_memory))
                 startup = settings.startup_timeout_seconds
                 if remaining is not None:
                     startup = min(remaining, startup)
