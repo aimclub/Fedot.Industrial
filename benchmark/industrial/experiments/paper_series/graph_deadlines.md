@@ -10,7 +10,12 @@ when a previous measurement was unusually long. Set the policy before
 preparing a new plan. Existing fixed plans and the generic Dask default
 are unchanged.
 
-1. For each of the three selected recipes use the successful prepare and
+1. Before submitting missing calibration jobs, validate every retained
+   success (imported or local): each must have one successful `prepare`
+   and one successful `neural` stage with finite positive execution time.
+   Apply the same check to new results before releasing recipes. Fixed
+   plans do not require stage times. Only selected recipes set limits.
+   For each of the three selected recipes use the successful prepare and
    neural stage execution seconds over the whole calibration job (already
    includes all folds and refitting). Ignore queue time, failed attempts,
    unselected grid points and the outer wall clock. Reject incomplete,

@@ -24,11 +24,16 @@ def _cost(receipt, candidate):
     rows = [r for r in receipt['results'] if r['candidate_id'] == candidate]
     if len(rows) != 1 or rows[0]['status'] != 'succeeded' or rows[0]['error'] is not None:
         raise ValueError('Missing successful calibration for ' + candidate)
+    return stage_seconds(receipt['stages'], candidate)
+
+
+def stage_seconds(events, candidate):
+    """Validate a potentially selectable recipe before resuming the rest of the grid."""
     stages = {}
-    for row in receipt['stages']:
+    for row in events:
         if row['candidate_id'] != candidate or row['status'] != 'succeeded':
             continue
-        name, seconds = row['stage'], row['execution_seconds']
+        name, seconds = row.get('stage'), row.get('execution_seconds')
         if (name in stages or type(seconds) not in (int, float) or not isfinite(seconds) or seconds <= 0):
             raise ValueError('Invalid or ambiguous calibration timing for ' + candidate)
         stages[name] = seconds

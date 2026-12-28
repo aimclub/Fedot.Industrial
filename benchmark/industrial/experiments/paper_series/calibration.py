@@ -11,6 +11,7 @@ from ..supervised_pilot.regression import score_regression
 from ..supervised_pilot.runtime import evaluate
 from ..supervised_pilot.search_journal import SearchJournal
 from .calibration_log import check_attempt, check_reentry, include_sessions, record_session, sessions_for
+from .graph_deadlines import stage_seconds
 from .locks import read
 from .operator_stop import read_stop
 from .tser_scaling import TserExecution
@@ -82,7 +83,7 @@ def operator_successes(output, source, jobs, aliases, development, seed, profile
 
 
 def calibrate_tser(session, data, output, budget, seed, receipt_sha256, *, accelerator, prior=None,
-                   profile=TserExecution(), runtime=None, role_pin=None, source=None):
+                   profile=TserExecution(), runtime=None, role_pin=None, source=None, require_stage_times=False):
     jobs, aliases = execution.calibration_jobs(data, receipt_sha256, device='cuda:0', regression=True,
                                                policy_for_sizes=profile.training_policy)
     kept, previous = {}, {}
@@ -101,16 +102,18 @@ def calibrate_tser(session, data, output, budget, seed, receipt_sha256, *, accel
         binding = dict(roles_sha256=role_pin, development_sha256=receipt_sha256, aliases=aliases, seed=seed,
                        order=list(jobs), accelerator=asdict(accelerator), execution=asdict(profile),
                        budget=asdict(budget), prior=prior, source=source)
+        if require_stage_times:
+            binding['require_stage_times'] = True
         journal = SearchJournal(output / 'calibration-checkpoint', runtime)
         guard = journal.session(binding)
     with guard:
         check_reentry(output)
         return _complete_grid(session, output, budget, seed, receipt_sha256, accelerator, profile,
-                              jobs, aliases, kept, previous, prior, source, journal)
+                              jobs, aliases, kept, previous, prior, source, journal, require_stage_times)
 
 
 def _complete_grid(session, output, budget, seed, receipt_sha256, accelerator, profile,
-                   jobs, aliases, kept, previous, prior, source, journal):
+                   jobs, aliases, kept, previous, prior, source, journal, require_stage_times):
     def path(key):
         return journal.directory / (digest(key.encode()) + '.json')
 
@@ -127,6 +130,9 @@ def _complete_grid(session, output, budget, seed, receipt_sha256, accelerator, p
             check_attempt(history, saved.get('session'), key)
             kept[key] = saved['result']
             stages.extend(saved['stages'])
+    if require_stage_times:
+        for key in kept:
+            stage_seconds(stages, key)
     pending = {key: job for key, job in jobs.items() if key not in kept}
     fresh_stages = []
 
@@ -170,4 +176,7 @@ def _complete_grid(session, output, budget, seed, receipt_sha256, accelerator, p
     if any(row['status'] != 'succeeded' for row in receipt['results']):
         execution.write_record(output / 'calibration.json', receipt)
         raise RuntimeError('Incomplete TSER calibration: no recipes released')
+    if require_stage_times:
+        for key in pending:
+            stage_seconds(fresh['stages'], key)
     return execution.finish_calibration(output, jobs, receipt)

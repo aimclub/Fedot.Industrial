@@ -162,7 +162,8 @@ def tser_stage(output, role, action, *, prior=None, profile=TserExecution(), run
         if action == 'calibrate':
             from .calibration import calibrate_tser
             return calibrate_tser(*args, accelerator=accel, prior=prior, profile=profile,
-                                  runtime=runtime, role_pin=role_pin, source=source)
+                                  runtime=runtime, role_pin=role_pin, source=source,
+                                  require_stage_times=limit_policy is not None)
         if action != 'search':
             raise ValueError(action)
         from .search_recovery import tser_journal
