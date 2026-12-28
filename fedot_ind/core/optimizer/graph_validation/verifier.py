@@ -26,6 +26,21 @@ EXPECTED_GRAPH_ADAPTATION_ERRORS = (
 )
 
 
+def _prepare_capability_index(
+        index: Mapping[str, OperationCapabilities] | None,
+) -> dict[str, OperationCapabilities] | None:
+    if index is None:
+        return None
+    if not isinstance(index, Mapping):
+        raise TypeError("Expected a mapping of operation names to capabilities")
+    for name, capability in index.items():
+        if not isinstance(capability, OperationCapabilities):
+            raise TypeError("Expected OperationCapabilities in capability_index")
+        if name != capability.name:
+            raise ValueError("Capability index key must match the operation name")
+    return dict(index)
+
+
 class IndustrialGraphVerifier:
     """Validate graphs and retain the latest report.
 
@@ -48,15 +63,7 @@ class IndustrialGraphVerifier:
             model_feature_flow: ModelFeatureFlow = ModelFeatureFlow.DECLARED_OUTPUT,
             capability_index: Mapping[str, OperationCapabilities] | None = None,
     ) -> None:
-        if capability_index is not None:
-            if not isinstance(capability_index, Mapping):
-                raise TypeError("Expected a mapping of operation names to capabilities")
-            for name, capability in capability_index.items():
-                if not isinstance(capability, OperationCapabilities):
-                    raise TypeError("Expected OperationCapabilities in capability_index")
-                if name != capability.name:
-                    raise ValueError("Capability index key must match the operation name")
-            self._capability_index = dict(capability_index)
+        self._capability_index = _prepare_capability_index(capability_index)
         self.adapter = adapter
         self.task_type = task_type
         self.forecast_horizon = forecast_horizon
