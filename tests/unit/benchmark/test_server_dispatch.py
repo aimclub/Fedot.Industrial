@@ -1,4 +1,5 @@
 import json
+import subprocess
 
 import pytest
 
@@ -84,6 +85,50 @@ def test_valid_time_does_not_excuse_changed_predictions(error):
     assert check_rows(rows, rows) == 0
     with pytest.raises(ValueError):
         check_rows(rows, [dict(rows[0], **error), *rows[1:]])
+
+
+@pytest.mark.parametrize('repeat', [False, True])
+def test_missing_gpu_probe_pauses_grants_without_retrying_fits(tmp_path, monkeypatch, repeat):
+    monkeypatch.setattr(dispatch.Path, 'home', lambda: tmp_path)
+    monkeypatch.setattr(dispatch, '_members', lambda pid: iter([]))
+    monkeypatch.setattr(dispatch, 'cpu_masks', lambda: [{1}, {2}, {3}])
+    now, issued = 0, []
+
+    def wait(seconds):
+        nonlocal now
+        now += seconds
+        assert now <= 305
+
+    def probe(_):
+        if now == 1 or (repeat and now == 5):
+            raise subprocess.TimeoutExpired('nvidia-smi', 5)
+        return Capacity(40441, 142, 94, 0)
+
+    class Process:
+        pid = 123
+
+        def poll(self):
+            return 0
+
+    def start(job, mask, path):
+        issued.append((job.name, now))
+        return Process()
+
+    monkeypatch.setattr(dispatch, 'sleep', wait)
+    monkeypatch.setattr(dispatch, 'observe', probe)
+    monkeypatch.setattr(dispatch, '_launch', start)
+    jobs = {'tsc': [dispatch.Job(name, ('python',)) for name in ('one', 'two')]}
+    target = tmp_path / 'result'
+    if repeat:
+        with pytest.raises(RuntimeError, match='repeated telemetry timeout'):
+            dispatch.run_block(target, 'serial', jobs, clock=lambda: now)
+        assert issued == [('one', 0)]
+        return
+    result = dispatch.run_block(target, 'serial', jobs, clock=lambda: now)
+    assert issued == [('one', 0), ('two', 302)]
+    assert result['telemetry_timeouts'] == 1
+    with pytest.raises(ValueError, match='Interrupted telemetry'):
+        summarize(result, {'one': 'tsc', 'two': 'tsc'})
 
 
 def test_solo_rate_excludes_wait_for_other_queues_and_balance_matters():

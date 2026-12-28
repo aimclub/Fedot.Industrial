@@ -13,9 +13,11 @@ from fedot.extensions import ExternalModelSpec, ModelCapabilities, ModelHyperpar
 from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 
+from benchmark.industrial.experiments.paper_ordered_windows import replace_convolutions
 from benchmark.industrial.experiments.supervised_pilot.data import canonical_bytes, digest
 from benchmark.industrial.experiments.supervised_pilot.recurrence import RecurrenceImageLayout
 from benchmark.industrial.protocols.json_io import parse_protocol_json
+from benchmark.industrial.protocols.paper_forecast_recipes import ORDERED_WINDOWS
 from fedot_ind.core.models.nn.network_modules.layers.special import InceptionBlock
 from fedot_ind.neural.encoders.config import ConvBlockConfig, EncoderConfig
 from fedot_ind.neural.encoders.encoders import CNNEncoder
@@ -141,6 +143,8 @@ class NeuralClassifier:
     def __init__(self, family, params, policy=None):
         self.family = family
         self.params = dict(params)
+        if self.params.get('fit_profile', 'native') not in ('native', ORDERED_WINDOWS):
+            raise ValueError('Unknown supervised fit profile')
         self.policy = policy or training_policy()
         self.hyperparameters = TrainingHyperparameters(params['learning_rate'], params['batch_size'])
         self.device = torch.device(params['device'])
@@ -160,7 +164,10 @@ class NeuralClassifier:
         return np.ascontiguousarray(array)
 
     def _init(self, input_shape):
-        return _network(self.family, input_shape, self.params['class_count'], self.policy).to(self.device)
+        model = _network(self.family, input_shape, self.params['class_count'], self.policy)
+        if self.params.get('fit_profile') == ORDERED_WINDOWS:
+            replace_convolutions(model, include_images=True)
+        return model.to(self.device)
 
     def _batch_adapter(self, batch):
         return SupervisedBatch(*(value.to(self.device) for value in batch))
@@ -241,6 +248,8 @@ class NeuralClassifier:
                               stop_reason=stop_reason,
                               fit_rows=rows, epoch_validation=selected,
                               optimizer_steps=len(schedule) * len(self._loader(x, y, training=True)))
+            if 'fit_profile' in self.params:
+                self.trace['fit_profile'] = self.params['fit_profile']
             _TRAINED[identity] = ({k: v.detach().cpu().clone() for k, v in self.model.state_dict().items()}, self.trace)
             if len(_TRAINED) > 12:
                 _TRAINED.popitem(last=False)

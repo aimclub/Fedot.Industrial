@@ -69,6 +69,27 @@ selected configurations on the assessment prefix, never repeats LR selection
 and never carries weights between modes. The timing worker verifies the
 frozen choice against the full grid.
 
+## Numerical and monitoring profiles
+
+The supervised admission packets pin `ordered-windows@1`. The neural heads
+use explicit temporal windows or image patches for ordinary ungrouped
+unit-stride convolutions, without changing Torch settings. This profile
+is part of the fit-cache key. It changes floating-point reduction order:
+compare independent runs within the profile, not against native weights
+or predictions. The general supervised pilot keeps its native default.
+
+On the single-device Linux host, optionally append `--resident-monitor`
+to **freeze** to retain one CUDA context in the coordinator for each
+block. This is off by default and part of the packet pin. No worker
+inherits that context. Initialization is outside the block timer;
+`monitor.json` records startup seconds and initial free and total bytes.
+Do not add this memory back to available capacity. Keep the same policy
+for all modes. A separate `nvidia-smi` stream supplies fresh readings
+under both policies. The first missing reading after 5 s pauses grants;
+recovery requires 300 healthy seconds, and a second failure during
+recovery stops dispatch. A block with a telemetry timeout is **never**
+eligible for the comparison, even if all predictions are correct.
+
 ## Limits and interpretation
 
 The dispatch lock coordinates processes of this user using this launcher,

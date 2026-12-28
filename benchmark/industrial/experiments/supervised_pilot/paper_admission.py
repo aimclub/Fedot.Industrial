@@ -58,7 +58,7 @@ def _environment():
                 cuda=torch.version.cuda, gpu=torch.cuda.get_device_name(0))
 
 
-def _freeze(directory, item, fold, methods, graphs, environment):
+def _freeze(directory, item, fold, methods, graphs, environment, *, fit_profile='native'):
     controls = local_controls()
     source = dict(classes=list(item.classes), keys=fold.score.rows.tolist(), values=fold.score.target.tolist())
     trials, decisions, configs = [], {}, {}
@@ -66,6 +66,8 @@ def _freeze(directory, item, fold, methods, graphs, environment):
         graph = graphs.get(name)
         config = (dict(graph=graph.record(), execution=asdict(GPU), training=asdict(training_policy()))
                   if graph else controls[name]['config'])
+        if graph and fit_profile != 'native':
+            config['fit_profile'] = fit_profile
         configs[name] = config
         trial = dict(id=name, method=name, task='tsc', dataset=item.source.name, source='local_train_tsv',
                      release='four_case_admission_v1', train_sha256=item.source.asset.sha256,
@@ -132,7 +134,8 @@ def _methods(batch, control):
     return (control,)
 
 
-def run_case(root, directory, case, batch, weights, environment, *, control=None, worker_memory="auto"):
+def run_case(root, directory, case, batch, weights, environment, *, control=None, worker_memory="auto",
+             fit_profile='native'):
     methods = _methods(batch, control)
     directory.mkdir()
     item = prepare_tsc(root, case, tsc_protocol().profile)
@@ -140,13 +143,13 @@ def run_case(root, directory, case, batch, weights, environment, *, control=None
     graphs = {}
     if batch == 'graphs':
         graphs = dict(zip(methods, admission_graphs(admission_space(fold, item.classes), SEED), strict=True))
-    plan, locks, source = _freeze(directory, item, fold, methods, graphs, environment)
+    plan, locks, source = _freeze(directory, item, fold, methods, graphs, environment, fit_profile=fit_profile)
     pins = dict(plan=identity(plan), locks=identity(locks))
     start = perf_counter()
     results, traces, receipts, vectors = {}, {}, [], {}
     if graphs:
         packet, stages, recipe = execute_admission(tuple(graphs.values()), fold, item.classes, SEED, GPU,
-                                                   worker_memory=worker_memory)
+                                                   worker_memory=worker_memory, fit_profile=fit_profile)
         write_record(directory / 'dask.json', dict(stages=list(map(asdict, stages)), recipe=asdict(recipe)))
         results = dict(zip(methods, packet, strict=True))
     for trial in plan['trials']:

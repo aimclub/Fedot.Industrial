@@ -36,6 +36,24 @@ the 600 series, official horizons, neural hyperparameters or Torch flags.
   Select the profile explicitly via `prepare(source, output, fit_profile=...)`
   and invoke the existing screen command. The new profiles run one
   series at a time, M36763 first. The default profile is unchanged.
+
+## Loss of capacity observations
+
+Do not treat a timeout of the GPU telemetry command as a training timeout.
+Issue no grants without a fresh reading. Record the interruption and let
+active clients finish. After one missed reading require five consecutive
+minutes above the recovery reserves (40 GiB RAM, 45 GiB disk, 10 GiB
+device) and recheck the full next reservation. A low reading restarts
+the stable interval. Abort on another missing reading before recovery or
+if the queue drains with insufficient resources. Never retry a model fit
+or relax its deadline here. An interrupted timed comparison is not
+evidence of a scheduler advantage, even if its jobs eventually succeed.
+
+The cold comparison owns one nvidia-smi stream per block. Require one
+GPU UUID and a new reading no older than a second; discard old or repeated
+samples. Wait at most five seconds for fresh telemetry, exactly as with
+the single-shot probe. A device change or malformed record is fatal.
+Never use a previous free-memory measurement as a new launch permit.
 * Inventory short histories separately before interpreting panel coverage.
   An alternate method is not a successful full-grid fit. No new TEST
   access, inference about Dask speed or full campaign on failed gates.

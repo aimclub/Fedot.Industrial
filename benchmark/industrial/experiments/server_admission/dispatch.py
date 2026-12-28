@@ -50,9 +50,10 @@ def _launch(job, mask, path):
                                 start_new_session=True)
 
 
-def run_block(directory, mode, jobs, *, clock=monotonic):
+def run_block(directory, mode, jobs, *, clock=monotonic, observer=None):
     """Stop admitting work after failure. Drain live processes without killing other clients."""
     directory = Path(directory).resolve()
+    measure = observe if observer is None else observer
     directory.mkdir()
     if not jobs or not set(jobs) <= set(LANES) or not any(jobs.values()):
         raise ValueError('Expected at least one named queue')
@@ -71,6 +72,7 @@ def run_block(directory, mode, jobs, *, clock=monotonic):
         active, completed, failure = {}, [], None
         started = clock()
         last_sample, healthy_since, paused = None, None, False
+        missed_probe, telemetry_timeouts = False, 0
         with (directory / 'events.jsonl').open('x') as stream:
             def event(kind, **fields):
                 data = dict(kind=kind, wall=time(), elapsed=clock() - started, **fields)
@@ -102,13 +104,26 @@ def run_block(directory, mode, jobs, *, clock=monotonic):
                         break
                     sleep(.5)
                     continue
+                if not active and not any(queues.values()):
+                    break
                 try:
-                    snapshot = observe(directory)
+                    snapshot = measure(directory)
                     # In a container NVML may only expose host PIDs. Never credit unverified GPU memory.
                     running = [(0, sum(m['memory_info'].rss for m in _members(p.pid)) / GIB) for p in active]
+                except subprocess.TimeoutExpired as error:
+                    telemetry_timeouts += 1
+                    event('telemetry_timeout', seconds=error.timeout)
+                    if missed_probe:
+                        failure = 'Cannot verify capacity: repeated telemetry timeout during recovery'
+                    else:
+                        event('pause', reason='missing telemetry')
+                        paused, missed_probe, healthy_since = True, True, None
+                        sleep(1)
+                    continue
                 except (OSError, ValueError, StopIteration, subprocess.SubprocessError) as error:
                     failure = f'Cannot verify capacity: {error}'
                     continue
+                now = clock()
                 if any(rss > RAM_GIB for _, rss in running):
                     failure = 'Worker group exceeded its RAM allocation'
                     continue
@@ -121,10 +136,16 @@ def run_block(directory, mode, jobs, *, clock=monotonic):
                     paused, healthy_since = True, None
                 if paused:
                     if snapshot.ram_gib >= 40 and snapshot.free_mib >= 10240 and snapshot.disk_gib >= 45:
-                        healthy_since = healthy_since or now
-                        paused = now - healthy_since < 300
+                        if healthy_since is None:
+                            healthy_since = now
+                        if now - healthy_since >= 300:
+                            event('resume', healthy_seconds=now - healthy_since)
+                            paused, missed_probe = False, False
                     else:
                         healthy_since = None
+                if paused and (active or healthy_since is not None):
+                    sleep(1)
+                    continue
                 capacity = 0 if paused else snapshot.available(running)
                 for _ in range(capacity):
                     charged = {k: sum(row['seconds'] for row in completed if row['lane'] == k) for k in LANES}
@@ -147,11 +168,12 @@ def run_block(directory, mode, jobs, *, clock=monotonic):
                     persist()
                     event('grant', job=job.name, lane=lane, pid=proc.pid, cpu=sorted(mask))
                 if not active:
-                    if any(queues.values()):
+                    if any(queues.values()) and not failure:
                         failure = 'Insufficient idle capacity before dispatch'
                     break
                 sleep(1)
-        result = dict(mode=mode, seconds=clock() - started, completed=completed, failure=failure)
+        result = dict(mode=mode, seconds=clock() - started, completed=completed, failure=failure,
+                      telemetry_timeouts=telemetry_timeouts)
         dump(directory / 'block.json', result)
         if failure:
             raise RuntimeError(failure)

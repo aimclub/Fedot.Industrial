@@ -105,7 +105,7 @@ def admission_graphs(space, seed):
             cases['shared'])
 
 
-def execute_admission(graphs, fold, classes, seed, config, *, worker_memory="auto"):
+def execute_admission(graphs, fold, classes, seed, config, *, worker_memory="auto", fit_profile='native'):
     policy = training_policy()
     recipe = TrainingHyperparameters(policy.learning_rates[0], policy.batches[1])
     tasks = tuple(EvaluationTask(graph.key, seed) for graph in graphs)
@@ -113,7 +113,7 @@ def execute_admission(graphs, fold, classes, seed, config, *, worker_memory="aut
                      for task, graph in zip(tasks, graphs, strict=True))
     plan = DaskEvaluationPlan(tasks, max_workers=config.workers, candidate_timeout_seconds=config.candidate_seconds,
                               total_timeout_seconds=config.total_seconds)
-    allocator = PilotAccelerator(AcceleratorBudget(config.slots, config.memory_mib), config.stage_mib)
+    allocator = PilotAccelerator(AcceleratorBudget(config.slots, config.memory_mib), config.stage_mib, fit_profile)
     stages = []
     with DaskEvaluationSession(config.workers, DaskExecutionConfig(memory_limit=worker_memory)) as session:
         results = execute_pilot_stages(plan, payloads, session=session, accelerator=allocator, on_stage=stages.append)
