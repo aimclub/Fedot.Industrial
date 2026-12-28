@@ -15,6 +15,17 @@ class FusionMethod(str, Enum):
     context_only_residual_bottleneck = "context_only_residual_bottleneck"
 
 
+class IntervalTokenizerKind(str, Enum):
+    """Local tokenizers in order of first appearance in the v2 catalog."""
+
+    hydra = "hydra"
+    filter_events = "filter_events"
+    rotate = "rotate"
+    unit = "unit"
+    hydra_lags = "hydra_lags"
+    lags = "lags"
+
+
 class IntervalFusionMethod(str, Enum):
     """Fusion choices for the aligned FUTURE token streams."""
 

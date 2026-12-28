@@ -14,7 +14,7 @@ from fedot_ind.core.multimodal.data_bundle import MultimodalDataBundle
 from fedot_ind.core.multimodal.enums import MultimodalModality
 
 from ._interval_masks import SSL_SEED_OFFSET, make_masks
-from .enums import IntervalFusionMethod, IntervalTrainingMode
+from .enums import IntervalFusionMethod, IntervalTokenizerKind, IntervalTrainingMode
 from .interval_fusion import IntervalContextFusion
 from .interval_ssl_config import IntervalSSLConfig
 from .intervals import IntervalInputs, prepare_intervals, validate_interval_inputs
@@ -231,7 +231,7 @@ def fit_interval_fusion(
     fit,
     checkpoint=None,
     *,
-    tokenizer: str = "rotate",
+    tokenizer: IntervalTokenizerKind | str = IntervalTokenizerKind.rotate,
     family: IntervalFusionMethod | str = IntervalFusionMethod.bottleneck,
     fusion_options: dict | None = None,
     max_lags: int | None = None,

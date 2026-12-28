@@ -1,5 +1,7 @@
 """Frozen local FUTURE tokens from a fold's visible observations."""
 
+from dataclasses import dataclass
+
 import numpy as np
 import torch
 from scipy.linalg import svd
@@ -7,10 +9,32 @@ from torch import nn
 from torch.nn import functional as F
 
 from ._hydra import COUNT_WIDTH, EVENT_GROUPS, FILTERS, SCALES, make_filters, responses
+from .enums import IntervalTokenizerKind as Kind
 from .intervals import INTERVAL_COUNT, IntervalInputs
 
 _WIDTH = 128
 _BATCH = 8
+
+
+@dataclass(frozen=True)
+class _TokenizerSpec:
+    """Compose the existing Hydra and lag operations without changing the token layout."""
+
+    hydra: bool = True
+    rotated_svd: bool = False
+    unit_step: bool = False
+    events: bool = False
+    lags: bool = False
+
+
+_TOKENIZERS = {
+    Kind.hydra: _TokenizerSpec(),
+    Kind.filter_events: _TokenizerSpec(events=True),
+    Kind.rotate: _TokenizerSpec(rotated_svd=True),
+    Kind.unit: _TokenizerSpec(rotated_svd=True, unit_step=True),
+    Kind.hydra_lags: _TokenizerSpec(lags=True),
+    Kind.lags: _TokenizerSpec(hydra=False, lags=True),
+}
 
 
 def _positions(width: int) -> torch.Tensor:
@@ -66,22 +90,28 @@ def local_lags(inputs: IntervalInputs, max_lags: int | None = None) -> tuple[tor
 class LocalTokenizer(nn.Module):
     """One v2 local representation. Fit once on the training subset, then reuse."""
 
-    def __init__(self, kind: str = "rotate"):
+    def __init__(self, kind: Kind | str = Kind.rotate):
         super().__init__()
-        if kind not in ("hydra", "hydra_lags", "lags", "rotate", "unit", "filter_events"):
-            raise ValueError(f"Unknown local representation: {kind}")
-        self.kind = kind
-        self.is_fitted = kind == "lags"
+        try:
+            # Keep the public key and checkpoint metadata plain strings for weights_only loading.
+            self.kind = Kind(kind).value
+        except ValueError as exc:
+            raise ValueError(f"Unknown local representation: {kind!r}") from exc
+        self.is_fitted = not self._spec.hydra
         self.register_load_state_dict_pre_hook(self._check_kind)
-        events = kind == "filter_events"
+        events = self._spec.events
         width = 2 * _WIDTH if events else _WIDTH
         self.register_buffer("positions", _positions(width))
-        if kind != "lags":
+        if self._spec.hydra:
             features = COUNT_WIDTH + (EVENT_GROUPS * FILTERS if events else 0)
             self.register_buffer("filters", torch.zeros(len(SCALES), 2, FILTERS, 1, 9))
             self.register_buffer("mean", torch.zeros(features))
             self.register_buffer("scale", torch.ones(features))
             self.register_buffer("projection", torch.zeros(features, width))
+
+    @property
+    def _spec(self) -> _TokenizerSpec:
+        return _TOKENIZERS[Kind(self.kind)]
 
     def get_extra_state(self):
         return self.kind, self.is_fitted
@@ -104,12 +134,15 @@ class LocalTokenizer(nn.Module):
         lengths = (inputs.indices >= 0).sum(1)
         slots = torch.arange(INTERVAL_COUNT).repeat_interleave(lengths)
         for ix in rows.split(_BATCH):
-            yield responses(inputs.signal[ix], inputs.visible[ix], slots, filters, self.kind)
+            yield responses(
+                inputs.signal[ix], inputs.visible[ix], slots, filters,
+                unit_step=self._spec.unit_step, include_events=self._spec.events,
+            )
 
     @torch.no_grad()
     def fit(self, inputs: IntervalInputs, seed: int = 42) -> "LocalTokenizer":
         """Pass only fit rows. Use at most 4096 intervals in seeded row order."""
-        if self.kind == "lags":
+        if not self._spec.hydra:
             return self
         filters = make_filters(seed)
         rows = np.random.default_rng(seed).permutation(len(inputs.signal))[:4096 // INTERVAL_COUNT]
@@ -117,14 +150,14 @@ class LocalTokenizer(nn.Module):
         mean = features.mean(0)
         zeros = (features == 0).float().mean(0).pow(4)
         # Preserve v2's different float32 addition order for event descriptors.
-        if self.kind == "filter_events":
+        if self._spec.events:
             scale = features.std(0).add(zeros).add(1e-8)
         else:
             scale = features.std(0).add(zeros.add(1e-8))
-        if self.kind in ("rotate", "unit"):
+        if self._spec.rotated_svd:
             projection = _rotated_svd((features - mean) / scale)
         else:
-            projection = _random_projection(seed, self.kind == "filter_events")
+            projection = _random_projection(seed, self._spec.events)
         self.filters, self.mean, self.scale, self.projection = filters, mean, scale, projection
         self.is_fitted = True
         return self
@@ -133,7 +166,7 @@ class LocalTokenizer(nn.Module):
     def project(self, inputs: IntervalInputs) -> torch.Tensor:
         if not self.is_fitted:
             raise RuntimeError("Fit the tokenizer before computing local tokens")
-        if self.kind == "lags":
+        if not self._spec.hydra:
             return self.positions.expand(len(inputs.signal), -1, -1)
         parts = []
         for counts in self._batches(inputs, self.filters, torch.arange(len(inputs.signal))):
@@ -145,7 +178,7 @@ class LocalTokenizer(nn.Module):
     def forward(self, inputs: IntervalInputs, max_lags: int | None = None) -> torch.Tensor:
         shape = self.project(inputs)
         lags, visible = local_lags(inputs, max_lags)
-        if self.kind not in ("lags", "hydra_lags"):
+        if not self._spec.lags:
             lags = torch.zeros_like(lags)
         tokens = torch.cat((shape, lags, visible.to(shape.dtype)), dim=-1)
         return F.pad(tokens, (0, -tokens.shape[-1] % 4))
