@@ -141,15 +141,20 @@ def prepare_tser(root, name, pin, temporal_seal, output):
 
 
 def tser_stage(output, role, action, *, prior=None, profile=TserExecution(), runtime=None, role_pin=None,
-               source=None):
+               source=None, limit_policy=None):
     from .worker_cache import verify_indexes, worker_caches
 
     budget = tser_budget(calibration=action == 'calibrate')
     accel = profile.accelerator()
+    clock = None
     if action == 'search':
         recipes = execution.read_record(output / 'recipes.json')
         if TserExecution(**recipes.get('tser_execution', {})) != profile:
             raise ValueError('Different TSER execution profile in recipes')
+        if limit_policy is not None:
+            from .graph_deadlines import GraphClock
+            calibration = execution.read_record(output / 'calibration.json')
+            clock = GraphClock.from_train(limit_policy, recipes, calibration)
     config = DaskExecutionConfig(memory_limit=WORKER_MEMORY)
     with worker_caches() as cache_root, DaskEvaluationSession(WORKERS, config) as session:
         verify_indexes(session, cache_root)
@@ -163,7 +168,7 @@ def tser_stage(output, role, action, *, prior=None, profile=TserExecution(), run
         from .search_recovery import tser_journal
         journal = tser_journal(output, role, recipes, prior)
         return execution.search(*args, recipes, regression=True, accelerator=accel, expanded=True,
-                                journal=journal, on_stage=journal.log_stage)
+                                journal=journal, on_stage=journal.log_stage, graph_clock=clock)
 
 
 def freeze_tser(name, output, role):

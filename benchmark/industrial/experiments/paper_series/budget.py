@@ -3,6 +3,8 @@ from dataclasses import asdict, dataclass, field
 
 from ..supervised_pilot.protocol import SearchBudget, tsc_protocol
 
+BASE_CANDIDATE_SECONDS = 720
+
 
 @dataclass(frozen=True)
 class SeriesBudget(SearchBudget):
@@ -11,7 +13,7 @@ class SeriesBudget(SearchBudget):
 
 def series_budget() -> SeriesBudget:
     values = asdict(tsc_protocol().search)
-    values.update(seeds=(42,), candidate_seconds=720)
+    values.update(seeds=(42,), candidate_seconds=BASE_CANDIDATE_SECONDS)
     return SeriesBudget(**values)
 
 

@@ -112,12 +112,16 @@ def test_stopped_continuation_records_candidate_attempt_but_not_unsubmitted_stag
     assert [(s.stage, s.status) for s in stages] == [('prepare', ExecutionStatus.SUCCEEDED)]
 
 
-@pytest.mark.parametrize('exclude, total, status', [
-    (True, 900, ExecutionStatus.SUCCEEDED),
-    (False, 900, ExecutionStatus.TIMED_OUT),
-    (True, 750, ExecutionStatus.TIMED_OUT),
+@pytest.mark.parametrize('exclude, total, clocks, status', [
+    (True, 900, (), ExecutionStatus.SUCCEEDED),
+    (False, 900, (), ExecutionStatus.TIMED_OUT),
+    (True, 750, (), ExecutionStatus.TIMED_OUT),
+    (False, 900, (800,), ExecutionStatus.SUCCEEDED),
+    (False, 900, (752,), ExecutionStatus.TIMED_OUT),
+    (True, 900, (3,), ExecutionStatus.SUCCEEDED),
+    (True, 750, (800,), ExecutionStatus.TIMED_OUT),
 ])
-def test_gpu_wait_only_pauses_opted_in_candidate_clock(worker, monkeypatch, exclude, total, status):
+def test_gpu_wait_only_pauses_opted_in_candidate_clock(worker, monkeypatch, exclude, total, clocks, status):
     clock = SimpleNamespace(now=0.)
     monkeypatch.setattr(dask_executor, 'monotonic', lambda: clock.now)
     monkeypatch.setattr(dask_executor, 'sleep', lambda _: None)
@@ -138,13 +142,18 @@ def test_gpu_wait_only_pauses_opted_in_candidate_clock(worker, monkeypatch, excl
 
     monkeypatch.setattr(dask_executor, 'next_ready', queue)
     plan = DaskEvaluationPlan((EvaluationTask('candidate'),), candidate_timeout_seconds=720.,
-                              total_timeout_seconds=total, exclude_accelerator_queue=exclude)
+                              total_timeout_seconds=total, exclude_accelerator_queue=exclude,
+                              task_timeout_seconds=clocks)
+    session = _session(monkeypatch, submit)
+    monkeypatch.setattr(session, 'interrupt_worker', lambda address, future: None)
     result, = dask_executor.execute_dask_plan(plan, (3,), abs, stages=_chain(),
-                                              session=_session(monkeypatch, submit), on_stage=stages.append)
+                                              session=session, on_stage=stages.append)
     assert result.status is status
     if status is ExecutionStatus.SUCCEEDED:
         assert result.value == 8 and result.duration_seconds == 752.
         assert stages[-1].queue_seconds == 750.
+    elif clocks == (752,):
+        assert stages[-1].status is ExecutionStatus.TIMED_OUT
     else:
         assert len(stages) == 1
 

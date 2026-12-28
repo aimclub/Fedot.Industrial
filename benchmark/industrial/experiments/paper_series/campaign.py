@@ -25,6 +25,7 @@ def checked_plan(config):
     from ...protocols.paper_forecast_recipes import ORDERED_REPLAY, ORDERED_WINDOWS
     from .supervised import WORKER_MEMORY
     from .gpu_profile import TscExecution
+    from .graph_deadlines import GraphLimitPolicy
     from .tser_scaling import TserExecution
 
     ucr = read(config['ucr'] + '/seal.json', config['ucr_sha256'])
@@ -47,6 +48,7 @@ def checked_plan(config):
                 profile=dict(supervised=ORDERED_WINDOWS, forecast=ORDERED_REPLAY,
                              tsc=asdict(tsc.admission()), tsc_execution=asdict(tsc), worker_memory=WORKER_MEMORY,
                              tser_execution=asdict(TserExecution(**config.get('tser_execution', {}))),
+                             tser_graph_limits=asdict(GraphLimitPolicy(**config.get('tser_graph_limits', {}))),
                              tser_calibration=asdict(tser_budget(calibration=True)), m4_grid_seconds=None,
                              tser_search=asdict(tser_budget()), m4=asdict(series_budget())))
 
@@ -325,6 +327,7 @@ def main(args):
         return score(directory, pin, plan, lane, name, *tokens)
     if operation in ('calibrate', 'search'):
         from .operator_stop import operator_source
+        from .graph_deadlines import GraphLimitPolicy
         if lane != 'tser' or name not in plan['tser']:
             raise ValueError('Expected a sealed TSER task')
         from .supervised import tser_stage
@@ -341,6 +344,8 @@ def main(args):
         key = 'calibration_resume' if operation == 'calibrate' else 'search_resume'
         prior = plan.get(key, {}).get(name)
         profile = TserExecution(**plan['profile'].get('tser_execution', {}))
+        policy = (GraphLimitPolicy(**plan['profile']['tser_graph_limits'])
+                  if 'tser_graph_limits' in plan['profile'] else None)
         from ..supervised_pilot.execution import write_record
         if operation == 'search':
             check_calibration(output, pin, tokens[0])
@@ -348,7 +353,7 @@ def main(args):
             raise ValueError('TSER recipes already fixed')
         result = tser_stage(output, read(output / 'roles.json', tokens[0]), operation, prior=prior,
                             profile=profile, runtime=plan['runtime'], role_pin=tokens[0],
-                            source=operator_source(plan, lane, name))
+                            source=operator_source(plan, lane, name), limit_policy=policy)
         if operation == 'calibrate':
             write_record(output / 'calibration-seal.json', calibration_seal(output, pin, tokens[0]))
         return result
