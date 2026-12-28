@@ -148,7 +148,7 @@ def history_graph(row):
     return OptGraph(build(row))
 
 
-def evolve(x, plan, report, output):
+def evolve(x, plan, report, output, *, archive=None):
     from golem.core.optimisers.fitness.fitness import SingleObjFitness
     from golem.core.optimisers.objective.objective import ObjectiveInfo
     from golem.core.optimisers.opt_history_objects.individual import Individual
@@ -197,6 +197,8 @@ def evolve(x, plan, report, output):
             native[key] = Individual(history_graph(spec), uid=key, parent_operator=parent,
                                      fitness=SingleObjFitness(loss))
             seen.add(branches)
+            if archive is not None:
+                archive[key] = branches
             rows.append(dict(graph=spec, uid=key, parents=roots, operator=operator,
                         rmse=loss, folds=folds, seconds=elapsed))
             ranked.append((loss, key, branches))
