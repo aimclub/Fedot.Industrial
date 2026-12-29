@@ -26,11 +26,17 @@ def backend():
     return None
 
 
+def _unpack(raw, rows, columns):
+    if type(raw) is not bytearray or len(raw) != rows * columns * 4:
+        raise ValueError('Incompatible CPU backend result')
+    return torch.frombuffer(raw, dtype=torch.float32).reshape(rows, columns)
+
+
 def _rolling(native, row):
     # Keep mean and interpolation in PyTorch, including column strides.
     means = row.unfold(0, WIDTH, 1).mean(-1).contiguous()
     raw = native.rolling(row.numpy(), means.numpy())
-    columns = torch.frombuffer(raw, dtype=torch.float32).reshape(12, COUNT)
+    columns = _unpack(raw, 12, COUNT)
     result = row.new_empty((COUNT, 9))
     result[:, 0] = means
     result[:, 1] = columns[1]
@@ -55,7 +61,7 @@ def _hurst(native, batch):
     rows = []
     for vectors in zip(batch, cumulative, slopes, centres):
         raw = native.prefixes(*(value.numpy() for value in vectors))
-        rows.append(torch.frombuffer(raw, dtype=torch.float32).reshape(2, LENGTH))
+        rows.append(_unpack(raw, 2, LENGTH))
     deviations, ranges = torch.stack(rows).unbind(1)
     signal = (ranges[:, 1:] / (deviations[:, 1:] + 1e-12)).log()
     if not torch.isfinite(signal).all():
@@ -69,18 +75,27 @@ def cascade_statistics(native, batch):
     Called after admission on private batch views. Do not retain native buffers
     or publish a partial result when a prefix or an order statistic is invalid.
     """
-    if (native is None or type(batch) is not torch.Tensor or batch.ndim != 2
+    if (native is None or type(batch) is not torch.Tensor or batch.is_nested or batch.ndim != 2
             or batch.shape[1] != LENGTH or not 5 <= len(batch) <= 9
             or batch.layout != torch.strided or batch.device.type != 'cpu'
-            or batch.dtype != torch.float32 or batch.requires_grad or batch.is_neg()
+            or batch.dtype != torch.float32 or batch.requires_grad or batch.is_neg() or batch.is_inference()
+            or any(name is not None for name in batch.names)
             or not batch.is_contiguous() or not torch.isfinite(batch).all()
             or batch.abs().max().item() > 1e24 or ((batch == 0) & batch.signbit()).any()):
         return None
     try:
-        hurst = _hurst(native, batch)
+        # Export slices of a temporary storage owner. Calling numpy() on a
+        # slice of the caller's tensor would clear its resizable flag.
+        if torch.autograd.forward_ad.unpack_dual(batch).tangent is not None:
+            return None
+        owned_view = torch.from_dlpack(batch)
+    except (RuntimeError, ValueError, BufferError, TypeError):
+        return None
+    try:
+        hurst = _hurst(native, owned_view)
         if hurst is None or not torch.isfinite(hurst).all():
             return None
-        windows, medians = zip(*(_rolling(native, row) for row in batch))
+        windows, medians = zip(*(_rolling(native, row) for row in owned_view))
     except (ValueError, BufferError):
         return None
     return torch.stack(windows), torch.stack(medians), hurst

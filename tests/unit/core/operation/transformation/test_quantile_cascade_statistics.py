@@ -46,6 +46,18 @@ def test_declines_all_features_after_a_late_failure(monkeypatch):
     assert cpu.cascade_statistics(object(), batch) is None
 
 
+def test_malformed_result_does_not_change_storage(monkeypatch):
+    class Incompatible:
+        def rolling(self, row, means):
+            return bytearray(8)
+
+    batch = torch.ones(5, cpu.LENGTH)
+    state = batch._version, batch.untyped_storage().resizable()
+    monkeypatch.setattr(cpu, '_hurst', lambda native, x: torch.zeros(5))
+    assert cpu.cascade_statistics(Incompatible(), batch) is None
+    assert state == (batch._version, batch.untyped_storage().resizable())
+
+
 @pytest.fixture
 def native():
     result = cpu.backend()
@@ -71,6 +83,7 @@ def test_native_statistics_preserve_reference_bytes(native):
     batch = torch.randn(5, cpu.LENGTH, generator=torch.Generator().manual_seed(307))
     batch[:, 21:40] = 0.
     before = batch.clone()
+    state = batch._version, batch.untyped_storage().resizable()
     windows, medians, hurst = cpu.cascade_statistics(native, batch)
     plan = statistical_window_plan(cpu.LENGTH, 10, 1, True)
     reference = window_batch.window_statistics(batch[:1], plan, 262144)
@@ -79,3 +92,4 @@ def test_native_statistics_preserve_reference_bytes(native):
     assert medians[0].item() == expected
     assert torch.equal(hurst.view(torch.int32), stat_features.hurst_exponent_torch(batch).view(torch.int32))
     assert torch.equal(before.view(torch.int32), batch.view(torch.int32))
+    assert state == (batch._version, batch.untyped_storage().resizable())
