@@ -6,6 +6,10 @@ class SearchBudgetExhausted(RuntimeError):
     """A search with completed evaluations has no time for another batch."""
 
 
+class CandidateBudgetExhausted(RuntimeError):
+    """Raised by the coordinator after the last admitted evaluations have been recorded."""
+
+
 class ConservativeFrontierExhausted(RuntimeError):
     """No locked family has an unsubmitted neighbour in the final phase."""
 
@@ -13,6 +17,7 @@ class ConservativeFrontierExhausted(RuntimeError):
 class SearchStopReason(str, Enum):
     STOP_CRITERIA = 'stop_criteria'
     DEADLINE = 'deadline'
+    CANDIDATE_BUDGET = 'candidate_budget'
     FRONTIER_EXHAUSTED = 'frontier_exhausted'
 
 

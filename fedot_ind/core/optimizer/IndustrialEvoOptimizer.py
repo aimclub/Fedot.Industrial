@@ -21,7 +21,9 @@ from pymonad.either import Either
 
 from fedot_ind.core.repository.IndustrialDispatcher import IndustrialDispatcher
 from fedot_ind.core.optimizer.evaluation.configuration import EvaluationBackend
-from fedot_ind.core.optimizer.evaluation.budget import ConservativeFrontierExhausted, SearchBudgetExhausted, SearchStopReason
+from fedot_ind.core.optimizer.evaluation.budget import (
+    CandidateBudgetExhausted, ConservativeFrontierExhausted, SearchBudgetExhausted, SearchStopReason,
+)
 from fedot_ind.core.optimizer.evaluation.dispatcher import LocalEvaluationDispatcher
 from fedot_ind.core.optimizer.evaluation.preparation import GraphPreparation
 from fedot_ind.core.optimizer.evaluation.archive import CompletedEvaluationArchive, record_final_history
@@ -688,6 +690,13 @@ class IndustrialEvoOptimizer(EvoGraphOptimizer):
                     pbar.update()
                 if stop_reason is SearchStopReason.STOP_CRITERIA and self.timer.is_time_limit_reached():
                     stop_reason = SearchStopReason.DEADLINE
+            except CandidateBudgetExhausted:
+                # The last admitted evaluation can belong to the initial batch or to offspring.
+                choices = self.completed_evaluations.best_individuals
+                if not choices:
+                    raise
+                stop_reason = SearchStopReason.CANDIDATE_BUDGET
+                self.log.info('Search stopped (%s); selecting from completed evaluations', stop_reason.value)
             finally:
                 pbar.close()
         archive = getattr(self, 'completed_evaluations', None)
