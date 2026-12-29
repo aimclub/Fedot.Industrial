@@ -8,7 +8,14 @@
 
 ## Пример
 
+Добавьте все варианты замены в каталог до создания `GraphGenerationParams`
+и `IndustrialGraphVerifier`. Фабрика узлов получает список доступных имён,
+а валидатор сохраняет копию каталога. В примере `encoder_alt` может заменить
+`encoder`, поскольку их входы и выходы совместимы.
+
 ```python
+from dataclasses import replace
+
 from golem.core.adapter import IdentityAdapter
 from golem.core.optimisers.advisor import DefaultChangeAdvisor
 from golem.core.optimisers.graph import OptGraph, OptNode
@@ -26,7 +33,8 @@ head = OperationCapabilities(
     'predictor', OperationKind.MODEL, ('features',), ('predictions',), ('classification',),
     allowed_positions=(NodePosition.ROOT,), min_parents=1, max_parents=1,
 )
-index = {op.name: op for op in (encoder, head)}
+alternative = replace(encoder, name='encoder_alt')
+index = {op.name: op for op in (encoder, alternative, head)}
 params = GraphGenerationParams(
     adapter=IdentityAdapter(), advisor=DefaultChangeAdvisor('classification'),
     available_node_types=tuple(index),
@@ -39,9 +47,8 @@ graph = OptGraph(OptNode('predictor', nodes_from=[OptNode('encoder')]))
 assert params.verifier(graph)
 ```
 
-Передайте `params` оптимизатору как `graph_generation_params`. Для замены
-кодировщика добавьте альтернативу с совместимыми типами в каталог и в список
-доступных операций до создания оптимизатора.
+Передайте `params` оптимизатору как `graph_generation_params`. Если состав
+каталога изменился, пересоздайте параметры генерации графа и валидатор.
 
 ## Правила разрешения операций
 
