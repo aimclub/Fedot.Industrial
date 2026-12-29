@@ -221,6 +221,14 @@ class TorchQuantileExtractor(BaseExtractor):
         values = input_data.features
         if not self._can_batch_numpy(values):
             return super()._transform(input_data)
+        from .cascade_admission import checked_request
+        request = checked_request(self, values)
+        if request is not None:
+            result = self._cascade_result(values, request.native)
+            if result is not None:
+                self.predict = self._clean_predict(result)
+                request.completed = True
+                return self.predict
         rows = values.reshape(-1, values.shape[-1])
         channels = values.shape[1] if values.ndim == 3 else 1
         batch_size = max(1, min(_BATCH_LIMITS['max_rows'], _BATCH_LIMITS['max_elements'] // rows.shape[-1]))
@@ -234,6 +242,25 @@ class TorchQuantileExtractor(BaseExtractor):
         self.predict = self._clean_predict(features.reshape(len(values), channels, -1))
         return self.predict
 
+    def _cascade_result(self, values, native):
+        from .cascade_statistics import cascade_statistics
+
+        blocks = []
+        for start in range(0, len(values), 9):
+            batch = torch.as_tensor(values[start:start + 9], dtype=torch.float32)
+            calculated = cascade_statistics(native, batch)
+            if calculated is None:
+                return None
+            windows, medians, hurst = calculated
+            global_features = self._numpy_batch_statistics(batch, True, combined=(medians, hurst))
+            features = torch.cat((global_features, windows), dim=-1)
+            if features.shape != (len(batch), 232921) or features.dtype != torch.float32:
+                return None
+            if not torch.isfinite(features).all():
+                return None
+            blocks.append(features.numpy())
+        return np.concatenate(blocks, axis=0).reshape(len(values), 1, -1)
+
     def _generate_numpy_batch(self, batch: torch.Tensor, channels: int = 1) -> torch.Tensor:
         global_features = self._numpy_batch_statistics(batch, self.add_global_features, channels)
         if self.window_size:
@@ -244,10 +271,15 @@ class TorchQuantileExtractor(BaseExtractor):
         features = torch.cat((global_features, local_features), dim=-1) if self.add_global_features else local_features
         return torch.nan_to_num(features, nan=0.0, posinf=0.0, neginf=0.0)
 
-    def _numpy_batch_statistics(self, batch: torch.Tensor, global_features: bool, channels: int = 1) -> torch.Tensor:
+    def _numpy_batch_statistics(self, batch: torch.Tensor, global_features: bool, channels: int = 1,
+                                *, combined=None) -> torch.Tensor:
         features = []
         for method, kwargs in self._select_methods(global_features):
-            if method is _AUDITED_HURST:
+            if combined is not None and method is _AUDITED_MOVING_MEDIAN:
+                feature = combined[0]
+            elif combined is not None and method is _AUDITED_HURST:
+                feature = combined[1]
+            elif method is _AUDITED_HURST:
                 feature = self._apply_feature_method(method, batch, -1, kwargs)
             else:
                 # Even short reductions can round differently across batch widths.
@@ -369,9 +401,10 @@ _AUDITED_GLOBAL_METHODS = tuple(method_registry(STAT_METHODS_GLOBAL_TORCH).items
 _AUDITED_METHODS = tuple(method for _, method in (*_AUDITED_LOCAL_METHODS, *_AUDITED_GLOBAL_METHODS))
 _AUDITED_SUPPORTED_KWARGS = TorchQuantileExtractor._supported_kwargs
 _AUDITED_HURST = STAT_METHODS_GLOBAL_TORCH['hurst_exponent_']
+_AUDITED_MOVING_MEDIAN = STAT_METHODS_GLOBAL_TORCH['mean_moving_median_']
 _AUDITED_IMPLEMENTATION = tuple((name, getattr(TorchQuantileExtractor, name)) for name in (
     'generate_features_from_ts', 'extract_stats_features_torch', 'get_statistical_features_torch',
     '_select_methods', '_apply_feature_method', '_supported_kwargs', '_as_feature_matrix', '_clean_predict',
-    '_generate_numpy_batch', '_numpy_batch_statistics',
+    '_generate_numpy_batch', '_numpy_batch_statistics', '_cascade_result',
     'apply_window_for_stat_feature_torch', '_can_batch_windows',
 ))

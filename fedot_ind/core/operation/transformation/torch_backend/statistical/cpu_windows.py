@@ -1,7 +1,8 @@
 """Explicit, synchronous CPU execution for the audited torch quantile extractor."""
+from collections import Counter
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 
@@ -10,6 +11,10 @@ import torch
 class QuantileCounts:
     window_requests: int = 0
     fast_windows: int = 0
+    quantile_calls: int = 0
+    cascade_calls: int = 0
+    fast_cascades: int = 0
+    declined: Counter = field(default_factory=Counter)
 
 
 _active = ContextVar('industrial_quantile_cpu', default=None)
