@@ -84,12 +84,12 @@ def _decode(operations, parameters):
     return _config(tokenizer, _FUSIONS[operations["fusion"]], parameters["source"]["mode"], **parameters["context"])
 
 
-def _grids(operation):
-    return {grid.parameter: grid.values for grid in GRIDS if grid.operation == operation}
+def _grids(operation, grids):
+    return {grid.parameter: grid.values for grid in grids if grid.operation == operation}
 
 
 def _options(operation):
-    grids = _grids(operation)
+    grids = _grids(operation, GRIDS)
     for values in product(*grids.values()):
         yield dict(zip(grids, values, strict=True))
 
@@ -116,17 +116,21 @@ def starting_graphs() -> tuple[OptGraph, ...]:
     ))
 
 
+def _operations(config):
+    selected = {"tokens": _TOKEN_NODES[config.tokenizer][0], "fusion": _FUSION_NODES[config.family]}
+    return {key: role.operations[0] if len(role.operations) == 1 else selected[key] for key, role in _ROLES.items()}
+
+
 def _build_graph(config):
-    token, layout = _TOKEN_NODES[config.tokenizer]
-    selected = {"tokens": token, "fusion": _FUSION_NODES[config.family]}
+    _, layout = _TOKEN_NODES[config.tokenizer]
     settings = {
         "source": {"mode": config.mode.value},
         "tokens": {"layout": layout} if layout is not None else {},
         "context": _context_flags(config),
     }
     nodes = {}
-    for key, role in _ROLES.items():
-        name = role.operations[0] if len(role.operations) == 1 else selected[key]
+    for key, name in _operations(config).items():
+        role = _ROLES[key]
         content = {"name": name, "params": settings.get(key, {})}
         nodes[key] = OptNode(content, nodes_from=[nodes[parent] for parent in role.parents])
     return OptGraph(nodes["head"])
@@ -153,9 +157,9 @@ def to_graph(config: IntervalModelConfig) -> OptGraph:
     return graph
 
 
-def _parameters(node):
+def _parameters(node, grids):
     params = node.parameters
-    grids = _grids(node.name)
+    grids = _grids(node.name, grids)
     if not isinstance(params, dict):
         raise ValueError(f"Unsupported parameters for {node.name}")
     if unknown := params.keys() - grids.keys():
@@ -191,24 +195,27 @@ def from_graph(graph: OptGraph) -> IntervalModelConfig:
     nodes = _nodes_by_role(graph)
     return _decode(
         {key: node.name for key, node in nodes.items()},
-        {key: _parameters(node) for key, node in nodes.items()},
+        {key: _parameters(node, GRIDS) for key, node in nodes.items()},
+    )
+
+
+def _record(config):
+    token, _ = _TOKEN_NODES[config.tokenizer]
+    name = token.removeprefix("future_tokens_")
+    variants = [] if name == config.tokenizer.value else [config.tokenizer.value]
+    context = "stats" + "".join(f"_{flag}" for flag, enabled in _context_flags(config).items() if enabled)
+    return dict(
+        recipe=[config.family.value, context, name, variants],
+        epochs=0 if config.mode is IntervalTrainingMode.initial else config.ssl_config.epochs,
+        mode=config.mode.value, reader=config.classification_readout.value,
+        classifier=config.classifier_head.value, forecast_head=config.forecast_head.value,
     )
 
 
 def prepare(graph: OptGraph) -> PreparedEvaluationGraph:
     """Snapshot the v2 evaluation record and rebuild the graph with explicit defaults."""
     config = from_graph(graph)
-    token, _ = _TOKEN_NODES[config.tokenizer]
-    name = token.removeprefix("future_tokens_")
-    variants = [] if name == config.tokenizer.value else [config.tokenizer.value]
-    context = "stats" + "".join(f"_{flag}" for flag, enabled in _context_flags(config).items() if enabled)
-    record = dict(
-        recipe=[config.family.value, context, name, variants],
-        epochs=0 if config.mode is IntervalTrainingMode.initial else config.ssl_config.epochs,
-        mode=config.mode.value, reader=config.classification_readout.value,
-        classifier=config.classifier_head.value, forecast_head=config.forecast_head.value,
-    )
-    return PreparedEvaluationGraph(_build_graph(config), canonical_json(record))
+    return PreparedEvaluationGraph(_build_graph(config), canonical_json(_record(config)))
 
 
 def _operation(name, role):
@@ -228,12 +235,12 @@ def _valid_candidate(graph):
     return True
 
 
-def graph_verifier() -> IndustrialGraphVerifier:
+def graph_verifier(*, candidate_check=_valid_candidate) -> IndustrialGraphVerifier:
     """Build a search-local verifier with the original v2 operation order."""
     index = {name: _operation(name, role) for role in _ROLES.values() for name in role.operations}
     # v2 offered the optional context last when enumerating mutation candidates.
     index[_CONTEXT] = index.pop(_CONTEXT)
     return IndustrialGraphVerifier(
         adapter=IdentityAdapter(), task_type="classification", input_data_type="ts",
-        capability_index=index, legacy_verifier=_valid_candidate,
+        capability_index=index, legacy_verifier=candidate_check,
     )

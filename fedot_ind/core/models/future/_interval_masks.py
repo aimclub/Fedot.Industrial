@@ -39,14 +39,18 @@ def _edge_pattern(spans, left, right, length, goal, min_visible_run, rng):
     return hidden
 
 
-def _edge_masks(spans, length, config, seed):
+def _edge_patterns(spans, length, config, seed):
     left, right = (x.numpy() for x in _grid_endpoints(length))
     rng = np.random.default_rng(seed)
     goal = min(length - 1, round(length * config.mask_fraction))
-    patterns = np.stack([
+    return np.stack([
         _edge_pattern(spans, left, right, length, goal, config.min_visible_run, rng)
         for _ in range(_EDGE_PATTERNS)
     ])
+
+
+def _edge_masks(spans, length, config, seed):
+    patterns = _edge_patterns(spans, length, config, seed)
     # v2 also sampled a whole-interval control after each draw. Preserve the RNG
     # sequence for later views using only the number of choices per volume.
     lengths = list(map(len, spans))
