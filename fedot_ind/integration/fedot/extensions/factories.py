@@ -153,6 +153,15 @@ class DeferredTransform(_DeferredRuntime):
     def transform(self, features: Any) -> Any:
         from fedot_ind.integration.fedot.forecast_merge_context import require_forecast_merge_context
         require_forecast_merge_context(self.declaration)
+        if self.declaration.name == 'quantile_extractor_torch':
+            from fedot_ind.core.operation.transformation.torch_backend.statistical.cascade_admission import (
+                quantile_invocation,
+            )
+            with quantile_invocation(self, features):
+                return self._transform_features(features)
+        return self._transform_features(features)
+
+    def _transform_features(self, features: Any) -> Any:
         method_name = self.declaration.transform_policy.value
         method = self._method(method_name)
         runtime_features = self._runtime_input(features)
