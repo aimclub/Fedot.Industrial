@@ -20,18 +20,19 @@ _request = ContextVar('industrial_quantile_request', default=None)
 @contextmanager
 def node_scope(node):
     """Mask a downstream edge while its parents are computing their own results."""
-    token = _edge.set((node, False))
+    token = _edge.set((node, None))
     try:
         yield
     finally:
         _edge.reset(token)
 
 
-def parents_ready(node):
+def parents_ready(node, features):
     current = _edge.get()
     if current is not None and current[0] is node:
         names = tuple(parent.name for parent in node.nodes_from or ())
-        _edge.set((node, node.name == QUANTILE and names == (QUANTILE,)))
+        if node.name == QUANTILE and names == (QUANTILE,):
+            _edge.set((node, features))
 
 
 def _same_params(actual, expected):
@@ -82,11 +83,18 @@ class _Request:
     completed: bool = False
 
 
-def _admit(runtime, x):
+def _admit(runtime, x, node, parent):
     from fedot_ind.integration.fedot.extensions.factories import DeferredTransform
     from .quantile_extractor import TorchQuantileExtractor, _BATCH_LIMITS, statistical_window_plan
     if type(runtime) is not DeferredTransform or not _same_params(runtime.params, _PARAMS):
         return None, 'params'
+    # During the first fit, FEDOT sets operation.fitted_operation before
+    # predict_for_fit and publishes node.fitted_operation only on return.
+    receiver = node.fitted_operation
+    if receiver is None:
+        receiver = getattr(node.operation, 'fitted_operation', None)
+    if receiver is not runtime:
+        return None, 'receiver'
     impl = runtime.implementation
     if type(impl) is not TorchQuantileExtractor:
         return None, 'implementation'
@@ -98,6 +106,13 @@ def _admit(runtime, x):
     values = shared_matrix(x)
     if values is None:
         return None, 'tensor'
+    # FEDOT supplies a private clone. Match bytes, including the sign of zero.
+    if (type(parent) is not torch.Tensor or parent.is_nested or parent.layout != torch.strided
+            or parent.device != x.device or parent.dtype != x.dtype or parent.shape != x.shape
+            or not parent.is_contiguous() or parent.is_neg() or parent.is_conj()
+            or parent.requires_grad or any(n is not None for n in parent.names)
+            or not torch.equal(parent.view(torch.int32), x.view(torch.int32))):
+        return None, 'parent_input'
     native = kernels.backend()
     if native is None:
         return None, 'backend'
@@ -116,11 +131,14 @@ def quantile_invocation(runtime, x):
     request = None
     if counts is not None:
         counts.quantile_calls += 1
-        if edge is None or not edge[1]:
+        if edge is None or edge[1] is None:
             reason = 'parent'
         else:
+            # Consume the edge before inspecting the argument. Re-entry and
+            # retries must produce a new parent result to become eligible.
+            _edge.set((edge[0], None))
             counts.cascade_calls += 1
-            request, reason = _admit(runtime, x)
+            request, reason = _admit(runtime, x, *edge)
         if reason is not None:
             counts.declined[reason] += 1
     token = _request.set(request)

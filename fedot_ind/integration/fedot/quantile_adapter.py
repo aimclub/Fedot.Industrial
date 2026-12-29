@@ -20,7 +20,7 @@ class _QuantileNode(PipelineNode):
 
     def _tensordata_from_parents(self, *args, **kwargs):
         data = super()._tensordata_from_parents(*args, **kwargs)
-        parents_ready(self)
+        parents_ready(self, data.features)
         return data
 
 

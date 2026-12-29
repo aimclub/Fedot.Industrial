@@ -78,8 +78,9 @@ def test_normalized_shape_and_repeat_call_do_not_reuse_admission(monkeypatch, so
 
     monkeypatch.setattr(kernels, 'cascade_statistics', statistics)
     node = edge()
+    node.fitted_operation = operation
     with quantile_cpu() as counts, gate.node_scope(node):
-        gate.parents_ready(node)
+        gate.parents_ready(node, source.clone())
         matrix = operation.transform(source)
         assert counts.fast_cascades == counts.cascade_calls == 1
         assert matrix.shape == (5, 232921) and matrix.dtype == np.float32
@@ -87,17 +88,18 @@ def test_normalized_shape_and_repeat_call_do_not_reuse_admission(monkeypatch, so
         assert np.array_equal(matrix, operation.implementation.predict[:, 0])
         assert gate.checked_request(operation.implementation, source.numpy()) is None
         operation.transform(source[:, :20])
-        assert counts.fast_cascades == 1 and counts.declined['tensor'] == 1
+        assert counts.fast_cascades == 1 and counts.declined['parent'] == 1
     assert torch.equal(original, source)
 
 
 def test_late_failure_discards_partial_output(monkeypatch, source):
     operation = runtime()
     node = edge()
+    node.fitted_operation = operation
     monkeypatch.setattr(kernels, 'backend', lambda: object())
     monkeypatch.setattr(kernels, 'cascade_statistics', lambda native, batch: None)
     with quantile_cpu() as counts, gate.node_scope(node):
-        gate.parents_ready(node)
+        gate.parents_ready(node, source.clone())
         with gate.quantile_invocation(operation, source):
             impl = operation.implementation
             view = source.numpy()
@@ -112,7 +114,7 @@ def test_parent_and_settings_are_required_even_for_correct_shape(source):
     with quantile_cpu() as counts:
         for node in [edge('fourier_basis'), edge()]:
             with gate.node_scope(node):
-                gate.parents_ready(node)
+                gate.parents_ready(node, source.clone())
                 op = runtime(use_cache=True)
                 with gate.quantile_invocation(op, source):
                     assert gate.checked_request(op.implementation, source.numpy()) is None
@@ -124,7 +126,7 @@ def test_adapter_restores_graph_and_clears_nested_edges_on_failure(monkeypatch, 
     adapter = QuantilePipelineAdapter()
 
     def fail(node, *args, **kwargs):
-        gate.parents_ready(node)
+        gate.parents_ready(node, source.clone())
         with gate.quantile_invocation(runtime(use_cache=True), source):
             if node.nodes_from:
                 getattr(node.nodes_from[0], method)()
@@ -141,3 +143,60 @@ def test_adapter_restores_graph_and_clears_nested_edges_on_failure(monkeypatch, 
         with gate.quantile_invocation(runtime(), source):
             assert counts.declined == {'params': 1, 'parent': 2}
         assert counts.cascade_calls == 1
+
+
+def test_edge_rejects_an_unrelated_input_with_the_same_shape(source, monkeypatch):
+    monkeypatch.setattr(kernels, 'backend', lambda: object())
+    node = edge()
+    node.fitted_operation = runtime()
+    parent = source.clone()
+    parent[-1, -1] += 1.
+    with quantile_cpu() as counts, gate.node_scope(node):
+        gate.parents_ready(node, parent)
+        with gate.quantile_invocation(node.fitted_operation, source):
+            assert counts.declined['parent_input'] == 1
+        with gate.quantile_invocation(runtime(), parent):
+            assert counts.declined['parent'] == 1
+        gate.parents_ready(node, source)
+        with gate.quantile_invocation(runtime(), source):
+            assert counts.declined['receiver'] == 1
+
+
+def test_restored_graph_delivers_parent_evidence_in_fit_and_predict(monkeypatch, source):
+    from dataclasses import replace
+    from fedot.core.data.tensor_data import TensorData
+    from fedot.core.repository.dataset_types import DataTypesEnum
+    from fedot.core.repository.tasks import Task, TaskTypesEnum
+    from fedot_ind.core.operation.transformation.torch_backend.statistical.quantile_extractor import (
+        TorchQuantileExtractor,
+    )
+
+    # Keep FEDOT's node recursion, conversion, clone, facade and real _transform
+    # boundary. Substitute just the expensive first row expansion and Q2 kernels.
+    transform = TorchQuantileExtractor._transform
+
+    def first_or_second(extractor, data):
+        if data.features.shape[-1] == 20:
+            extractor.predict = source.numpy()[:, None, :]
+            return extractor.predict
+        assert gate.checked_request(extractor, data.features) is not None
+        return transform(extractor, data)
+
+    def statistics(native, batch):
+        return torch.zeros(len(batch), 232902), torch.zeros(len(batch)), torch.ones(len(batch))
+
+    monkeypatch.setattr(TorchQuantileExtractor, '_transform', first_or_second)
+    monkeypatch.setattr(kernels, 'backend', lambda: object())
+    monkeypatch.setattr(kernels, 'cascade_statistics', statistics)
+    data = TensorData(features=torch.ones(5, 1, 20), target=torch.arange(5, dtype=torch.float32),
+                      idx=np.arange(5), task=Task(TaskTypesEnum.regression), data_type=DataTypesEnum.multi_ts)
+    with industrial_extension_scope(), quantile_cpu() as counts:
+        graph = PipelineBuilder().add_node(Q, params=PARAMS).add_node(Q, params=PARAMS).build()
+        adapter = QuantilePipelineAdapter()
+        root = adapter.restore(adapter.adapt(graph)).root_node
+        first = root.fit(data)
+        second = root.predict(replace(data, target=None, state='predict'))
+        assert first.features.shape == second.features.shape == (5, 232921)
+        assert torch.equal(first.features, second.features)
+        assert counts.fast_cascades == counts.cascade_calls == 2
+        assert counts.declined == {'parent': 2}
