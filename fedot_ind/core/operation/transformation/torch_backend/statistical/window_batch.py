@@ -7,6 +7,8 @@ from functools import lru_cache
 
 import torch
 
+from .cpu_windows import active_counts, try_windows
+
 
 def _statistics_kernel(x: torch.Tensor, width: int, step: int):
     windows = x.unfold(-1, width, step)
@@ -54,9 +56,16 @@ def window_statistics(values, plan, max_elements):
     channels = values.shape[0]
     if channels < 1 or channels * plan.width > max_elements:
         raise ValueError('One window exceeds the temporary element budget')
+    counts = active_counts()
+    if counts is not None:
+        counts.window_requests += 1
     # kthvalue and sort can choose different signs among equal +/-0 values.
     if bool(((values == 0) & torch.signbit(values)).any()):
         return _reference_windows(values, plan)
+    if counts is not None:
+        fast = try_windows(values, plan, max_elements, counts)
+        if fast is not None:
+            return fast
     step = plan.starts[1] - plan.starts[0] if len(plan.starts) > 1 else plan.width
     windows_per_block = max(1, max_elements // (channels * plan.width))
     parts = []
