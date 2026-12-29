@@ -117,7 +117,7 @@ def build_environment(settings, task, workers):
     return requirements, params
 
 
-def run_search(config, output_dir, *, study=None):
+def run_search(config, output_dir, *, study=None, before_refit=None):
     import torch
     from fedot.core.pipelines.pipeline_builder import PipelineBuilder
     from fedot.core.optimisers.objective.data_objective_eval import PipelineObjectiveEvaluateWithTensorData
@@ -317,6 +317,8 @@ def run_search(config, output_dir, *, study=None):
         selection = pipeline_configuration(winner, config.task)
         write_json(root / 'selected_graph.json', selection)
         evolved = len(optimizer.evaluated_population) - 1
+        if before_refit is not None:
+            before_refit(evolved, config.generations)
         from .final_evaluation import evaluate_selected
         if study is None:
             final, outer_loss = evaluate_selected(config, evolved, winner, data.source, root), None
