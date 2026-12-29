@@ -91,6 +91,22 @@ def test_local_index_rejects_invalid_entries(index):
         _params({'encoder_a': object()})
 
 
+@pytest.mark.parametrize('name', ['encoder/a', 'encoder_a/variant'])
+def test_local_index_rejects_names_truncated_by_graph_projection(index, name):
+    index[name] = replace(index['encoder_b'], name=name)
+    with pytest.raises(ValueError, match='Local operation name') as error:
+        _params(index, enabled=tuple(index))
+    assert name in str(error.value)
+
+
+def test_default_catalog_still_resolves_operation_suffixes():
+    name, capability = next(iter(industrial_capability_index().items()))
+    params = _params(None, enabled=(name,))
+    node, = project_for_mutation(OptGraph(OptNode(f'{name}/1')), params).nodes
+    assert node.operation_name == name
+    assert node.capabilities == capability
+
+
 def test_verifier_preserves_read_only_index_across_serialization(index):
     verifier = pickle.loads(pickle.dumps(_params(index).verifier))
     assert verifier(_graph())

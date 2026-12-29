@@ -38,6 +38,8 @@ def _prepare_capability_index(
             raise TypeError("Expected OperationCapabilities in capability_index")
         if name != capability.name:
             raise ValueError("Capability index key must match the operation name")
+        if "/" in name:
+            raise ValueError(f"Local operation name {name!r} must not contain '/'")
     return dict(index)
 
 
