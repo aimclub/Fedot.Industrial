@@ -344,6 +344,14 @@ def test_candidate_checks_both_source_revisions(project, policy, substituted):
         assert result["issues"][0]["code"] == "source-unverified"
 
 
+def test_current_reports_transitive_golem_without_pinning_it(project, policy):
+    snapshot = installed_snapshot(policy)
+    snapshot["thegolem"] = InstalledDistribution("0.5.0")
+    result = inspect_environment(project, policy, policy.current, "3.11.1", markers(), snapshot)
+    assert result["ok"] and result["golem_version"] == "0.5.0"
+    assert "thegolem" not in render_requirements(project, policy.current)
+
+
 def test_candidate_cannot_alias_current(policy_raw):
     policy_raw["profiles"]["candidate"]["sha"] = policy_raw["profiles"]["current"]["sha"]
     assert any(issue.code == "duplicate" for issue in parse_compatibility(policy_raw).issues)
