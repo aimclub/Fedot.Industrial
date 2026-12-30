@@ -216,7 +216,10 @@ def test_recurrence_runs_through_fedot_fit_and_predict(operation):
         pipeline = build_pilot_pipeline(builder)
         try:
             pipeline.fit(data)
-            result = pipeline.predict(replace(data, target=None, state='predict'))
+            # The image reader exposes a pixel, not a class label for decoding.
+            prediction_input = replace(data, target=None, state='predict')
+            result = (pipeline.predict(prediction_input, output_mode='raw')
+                      if image else pipeline.predict(prediction_input))
             assert len(result.predict) == len(panel)
             if image:
                 expected = _ImageReader(params).fit(RecurrenceTransform(True, 1, 16).transform(panel), y)
