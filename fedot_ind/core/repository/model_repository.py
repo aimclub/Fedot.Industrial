@@ -2,28 +2,28 @@ from enum import Enum
 from itertools import chain
 
 from dask_ml.decomposition import PCA as DaskKernelPCA
-from fedot.core.operations.evaluation.operation_implementations.data_operations.decompose import \
+from fedot_ind.integration.fedot.operations.catalog import \
     DecomposerClassImplementation
-from fedot.core.operations.evaluation.operation_implementations.data_operations.sklearn_filters import \
+from fedot_ind.integration.fedot.operations.catalog import \
     IsolationForestClassImplementation, IsolationForestRegImplementation
-from fedot.core.operations.evaluation.operation_implementations.data_operations.sklearn_imbalanced_class import \
+from fedot_ind.integration.fedot.operations.catalog import \
     ResampleImplementation
-from fedot.core.operations.evaluation.operation_implementations.data_operations.features_reducing import \
+from fedot_ind.integration.fedot.operations.catalog import \
     PCAImplementation
-from fedot.core.operations.evaluation.operation_implementations.data_operations.sklearn_transformations import (
+from fedot_ind.integration.fedot.operations.catalog import (
     ImputationImplementation,
     KernelPCAImplementation,
     NormalizationImplementation,
     ScalingImplementation,
 )
-from fedot.core.operations.evaluation.operation_implementations.data_operations.ts_transformations import \
+from fedot_ind.integration.fedot.operations.temporal import \
     ExogDataTransformationImplementation, GaussianFilterImplementation, LaggedTransformationImplementation, \
     TsSmoothingImplementation
-from fedot.core.operations.evaluation.operation_implementations.models.boostings_implementations import \
+from fedot_ind.integration.fedot.operations.catalog import \
     FedotCatBoostRegressionImplementation, FedotCatBoostClassificationImplementation
-from fedot.core.operations.evaluation.operation_implementations.models.ts_implementations.arima import \
+from fedot_ind.integration.fedot.operations.catalog import \
     STLForecastARIMAImplementation
-from fedot.core.operations.evaluation.operation_implementations.models.ts_implementations.statsmodels import \
+from fedot_ind.integration.fedot.operations.catalog import \
     AutoRegImplementation, ExpSmoothingImplementation
 from lightgbm.sklearn import LGBMClassifier, LGBMRegressor
 from sklearn.ensemble import ExtraTreesRegressor, GradientBoostingClassifier, \
@@ -339,7 +339,7 @@ def default_industrial_availiable_operation(problem: str = 'regression'):
 
     operations = [list(operation_list) for operation_list in chain(available_operations[problem])]
     operations = list(chain(*operations))
-    excluded_operations = list(chain(*[list(TEMPORARY_EXCLUDED[x]) for x in TEMPORARY_EXCLUDED.keys()]))
+    excluded_operations = list(chain.from_iterable(TEMPORARY_EXCLUDED.values()))
     operations = [x for x in operations if x not in EXCLUDED_OPERATION_MUTATION[problem]
                   and x not in excluded_operations]
     return operations

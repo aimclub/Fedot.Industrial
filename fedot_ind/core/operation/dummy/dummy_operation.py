@@ -5,7 +5,7 @@ import pandas as pd
 import torch
 from dask_ml.preprocessing import LabelEncoder
 from fedot_ind.integration.fedot.compatibility import InputData, OutputData
-from fedot.core.operations.evaluation.operation_implementations.implementation_interfaces import \
+from fedot_ind.integration.fedot.operations.interfaces import \
     DataOperationImplementation
 from fedot.core.operations.operation_parameters import OperationParameters
 from fedot.core.repository.dataset_types import DataTypesEnum

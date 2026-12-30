@@ -5,7 +5,7 @@ from typing import Optional
 import numpy as np
 
 try:  # pragma: no cover - benchmark/lightweight envs may not have fedot installed
-    from fedot.core.operations.evaluation.operation_implementations.implementation_interfaces import ModelImplementation
+    from fedot_ind.integration.fedot.operations.interfaces import ModelImplementation
     from fedot.core.operations.operation_parameters import OperationParameters
     from fedot.core.repository.dataset_types import DataTypesEnum
 except Exception:  # pragma: no cover

@@ -37,7 +37,10 @@ def test_pipeline_adapter_projects_fedot_metadata_without_runtime_objects():
 
     by_operation = {node.operation_name: node for node in spec.nodes}
     assert spec.task_type == "classification"
-    assert by_operation["scaling"].capabilities.output_data_types == ("tabular", "ts")
+    from fedot_ind.integration.fedot.operations import SPLIT_OPERATIONS
+
+    expected_outputs = ("tabular",) if SPLIT_OPERATIONS else ("tabular", "ts")
+    assert by_operation["scaling"].capabilities.output_data_types == expected_outputs
     assert by_operation["rf"].capabilities.kind is OperationKind.MODEL
     assert by_operation["rf"].parent_ids == (by_operation["scaling"].node_id,)
 

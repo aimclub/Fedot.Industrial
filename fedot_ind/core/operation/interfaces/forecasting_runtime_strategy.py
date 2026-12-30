@@ -3,8 +3,8 @@ from inspect import signature
 from typing import Optional
 
 import numpy as np
-from fedot.core.operations.evaluation.evaluation_interfaces import EvaluationStrategy
-from fedot.core.operations.evaluation.time_series import FedotTsForecastingStrategy
+from fedot_ind.integration.fedot.operations.base import EvaluationStrategy
+from fedot_ind.integration.fedot.operations.strategies import FedotTsForecastingStrategy
 from fedot.core.operations.operation_parameters import OperationParameters
 from fedot.core.repository.dataset_types import DataTypesEnum
 from fedot.utilities.random import ImplementationRandomStateHandler

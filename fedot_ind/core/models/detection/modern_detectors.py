@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 import numpy as np
-from fedot.core.operations.evaluation.operation_implementations.implementation_interfaces import ModelImplementation
+from fedot_ind.integration.fedot.operations.interfaces import ModelImplementation
 from fedot.core.operations.operation_parameters import OperationParameters
 from sklearn.ensemble import IsolationForest as SklearnIsolationForest
 from sklearn.svm import OneClassSVM

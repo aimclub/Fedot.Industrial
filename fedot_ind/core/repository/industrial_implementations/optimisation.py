@@ -76,9 +76,7 @@ class IndustrialMutations:
         self._define_basis_and_extractor_space()
 
     def _define_operation_space(self):
-        self.excluded = [list(TEMPORARY_EXCLUDED[x].keys())
-                         for x in TEMPORARY_EXCLUDED.keys()]
-        self.excluded = (list(itertools.chain(*self.excluded)))
+        self.excluded = list(itertools.chain.from_iterable(TEMPORARY_EXCLUDED.values()))
         self.excluded = self.excluded + self.excluded_mutation
         self.industrial_data_operations = [
             operation for operation in self.industrial_data_operations if operation not in self.excluded]

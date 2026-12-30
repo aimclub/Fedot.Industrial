@@ -1,8 +1,8 @@
 from typing import Optional
 
 from fedot_ind.integration.fedot.compatibility import InputData, OutputData
-from fedot.core.operations.evaluation.evaluation_interfaces import EvaluationStrategy
-from fedot.core.operations.evaluation.time_series import FedotTsForecastingStrategy
+from fedot_ind.integration.fedot.operations.base import EvaluationStrategy
+from fedot_ind.integration.fedot.operations.strategies import FedotTsForecastingStrategy
 from fedot.core.operations.operation_parameters import OperationParameters
 
 from fedot_ind.core.operation.interfaces.detection_runtime_strategy import IndustrialDetectionModelRuntimeStrategy
