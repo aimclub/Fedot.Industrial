@@ -9,6 +9,7 @@ from fedot_ind.core.optimizer.evaluation.dask_executor import DaskCleanupError
 from .dag import parse_dag
 from .data import canonical_bytes, digest, read_assessment, read_development
 from .execution import read_record, write_record
+from .receipt_binding import require_binding
 from .runtime import evaluate
 from .space import MINIROCKET_LOGREG, MINIROCKET_RIDGE, QUANTILE_LOGREG, QUANTILE_RIDGE, Branch, parse_graph
 from .suite_data import combine_official_train, open_official_test
@@ -130,11 +131,15 @@ def _read_model(specification):
 
 def check_score_receipt(row, spec, freeze_hash, test_hash):
     fields = ('model', 'kind', 'graph', 'sha256', 'seed')
-    if (spec is None or any(row.get(name) != spec.get(name) for name in fields)
-            or row.get('freeze_sha256') != freeze_hash or not test_hash
-            or row.get('test_sha256') != test_hash or row.get('official_test_used') is not True
-            or row.get('result', {}).get('status') not in {status.value for status in ExecutionStatus}):
-        raise ValueError('Official result does not match the frozen model or TEST source')
+    message = 'Official result does not match the frozen model or TEST source'
+    if not isinstance(spec, dict) or not all(key in spec for key in fields) or not test_hash:
+        raise ValueError(message)
+    expected = {key: spec[key] for key in fields}
+    expected.update(freeze_sha256=freeze_hash, test_sha256=test_hash, official_test_used=True)
+    require_binding(row, expected, message)
+    result = row.get('result')
+    if not isinstance(result, dict) or result.get('status') not in tuple(status.value for status in ExecutionStatus):
+        raise ValueError(message)
 
 
 def _score_models(case, row, test_root, root, freeze_hash, test_identity):

@@ -54,14 +54,14 @@ def _experiment(root):
             for arm in ARMS:
                 path = root / 'quality' / data / str(seed) / arm
                 run = _read(path / 'search.json')
-                assess = _read(path / 'assessment.json')
+                status = run.get('status', 'failed' if (path / 'failure.json').exists() else 'missing')
+                assess = _read(path / 'assessment.json') if status == 'complete' else {}
                 results = {r['candidate_id']: r['value']['folds'][0] for r in assess.get('results', ())
                            if r['status'] == 'succeeded'}
                 quantities = results.get('winner', {})
                 single = results.get('strongest_branch', {})
                 paired.append(dict(dataset=data, seed=seed, arm=arm,
-                                   status=run.get('status', 'failed' if (path / 'failure.json').exists()
-                                                  else 'missing'),
+                                   status=status,
                                    evaluated=sum(row.get('evaluated', 0) for row in run.get('generations', ())),
                                    internal_loss=(run.get('winner') or {}).get('loss'),
                                    heldout_metric=quantities.get(_primary(data)),

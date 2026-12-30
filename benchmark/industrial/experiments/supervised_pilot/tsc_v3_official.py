@@ -15,6 +15,7 @@ from fedot_ind.core.optimizer.evaluation.contracts import EvaluationTask
 
 from .data import canonical_bytes, digest, read_development
 from .execution import read_record, write_record
+from .receipt_binding import require_binding, search_receipt_status
 from .runtime import ValidationFold
 from .search_journal import runtime_revision
 from .training import TrainingHyperparameters
@@ -72,15 +73,14 @@ def _choice(entry, rows, runtime, *, seeds=SEEDS):
         raise ValueError(f'A dataset requires terminal receipts for the fixed seeds {seeds}')
     finals, states = [], []
     expected = {key: rows[0][key] for key in ('generations', 'recipes', 'classes', 'accelerator')}
+    expected.update(dataset=entry['dataset'], graph_version=VERSION, development_sha256=entry['development'],
+                    train_sha256=entry['train_sha256'], official_test_used=False, runtime_sha256=runtime)
+    message = 'Search receipt differs from the sealed TRAIN, graph profile or runtime'
     for row in rows:
-        if (row['dataset'] != entry['dataset'] or row['graph_version'] != VERSION
-                or row['development_sha256'] != entry['development'] or row['train_sha256'] != entry['train_sha256']
-                or row['official_test_used'] is not False or row['runtime_sha256'] != runtime
-                or row['status'] not in ('complete', 'incomplete')
-                or any(row[key] != value for key, value in expected.items())):
-            raise ValueError('Search receipt differs from the sealed TRAIN, graph profile or runtime')
-        states.append(dict(seed=row['seed'], status=row['status'], sha256=digest(canonical_bytes(row))))
-        if row['status'] == 'incomplete':
+        require_binding(row, expected, message)
+        status = search_receipt_status(row, message)
+        states.append(dict(seed=row['seed'], status=status, sha256=digest(canonical_bytes(row))))
+        if status == 'incomplete':
             continue
         winner = row['winner']
         graph = parse_tsc_graph(winner['graph'])
