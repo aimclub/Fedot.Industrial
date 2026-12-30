@@ -21,6 +21,7 @@ else:
         FedotTsForecastingStrategy,
     )
 
+
 def resolve_strategy(strategy):
     if SPLIT_OPERATIONS and isinstance(strategy, StrategyReference):
         return strategy.load()
