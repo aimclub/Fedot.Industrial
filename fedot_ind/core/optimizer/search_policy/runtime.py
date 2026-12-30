@@ -1,5 +1,6 @@
 """Coordinator-owned bounded family archive and stage application."""
 from copy import deepcopy
+from math import isfinite
 
 from golem.core.optimisers.opt_history_objects.individual import Individual
 
@@ -53,7 +54,13 @@ class StagedSearchController:
         spec = project_for_mutation(individual.graph, self.params)
         context = individual.metadata.get('evaluation_context') or {}
         key = context.get('configuration_id') or individual.graph.descriptive_id
-        return FamilyCandidate(key, candidate_signature(spec), float(individual.fitness.value), len(spec.nodes))
+        fitness = individual.fitness
+        supplementary = ()
+        if getattr(self.policy, 'lexicographic_fitness', False):
+            if not fitness.valid or not all(map(isfinite, fitness.values)):
+                return None
+            supplementary = tuple(map(float, fitness.values[1:]))
+        return FamilyCandidate(key, candidate_signature(spec), float(fitness.value), len(spec.nodes), supplementary)
 
     @staticmethod
     def _copy(individual):
@@ -62,12 +69,13 @@ class StagedSearchController:
 
     def remember(self, individual):
         description = self._description(individual)
+        if description is None:
+            return
         previous = self.families.get(description.family)
-        def rank(candidate): return (candidate.loss, candidate.nodes, candidate.key)
-        if previous is None or rank(description) < rank(previous[0]):
+        if previous is None or description.rank < previous[0].rank:
             self.families[description.family] = (description, self._copy(individual))
         if len(self.families) > self.policy.max_families:
-            worst = max(self.families, key=lambda family: rank(self.families[family][0]))
+            worst = max(self.families, key=lambda family: self.families[family][0].rank)
             del self.families[worst]
 
     def survivors(self, population, capacity):
@@ -76,8 +84,10 @@ class StagedSearchController:
             if not individual.fitness.valid:
                 continue
             description = self._description(individual)
+            if description is None:
+                continue
             old = descriptions.get(description.key)
-            if old is None or description.loss <= old.loss:
+            if old is None or description.score <= old.score:
                 descriptions[description.key], individuals[description.key] = description, individual
         keys = select_survivors(tuple(descriptions.values()), capacity, self.stage.family_fraction)
         return [individuals[key] for key in keys]
@@ -85,9 +95,14 @@ class StagedSearchController:
     def export(self, output_dir):
         import json
         from pathlib import Path
+        families = []
+        for d, _ in self.families.values():
+            item = dict(family=d.family, configuration=d.key, loss=d.loss, nodes=d.nodes)
+            if d.supplementary:
+                item['supplementary'] = list(d.supplementary)
+            families.append(item)
         record = dict(schema_version='industrial_staged_search_trace@1', policy=self.policy.to_record(),
-                      events=self.events, families=[dict(family=d.family, configuration=d.key,
-                                                         loss=d.loss, nodes=d.nodes) for d, _ in self.families.values()])
+                      events=self.events, families=families)
         target = Path(output_dir) / 'mutation_schedule.json'
         target.write_text(json.dumps(record, indent=2, allow_nan=False) + '\n', encoding='utf-8')
         return target

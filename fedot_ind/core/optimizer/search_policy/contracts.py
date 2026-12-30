@@ -87,6 +87,7 @@ class StagedSearchPolicy:
     stages: tuple[SearchStage, ...]
     parameters: tuple[ParameterGrid, ...]
     max_families: int = 16
+    lexicographic_fitness: bool = False
 
     def __post_init__(self):
         if not isinstance(self.stages, tuple) or not self.stages or any(
@@ -103,17 +104,25 @@ class StagedSearchPolicy:
             raise ValueError('Parameter grids must not overlap')
         if isinstance(self.max_families, bool) or not isinstance(self.max_families, int) or self.max_families < 1:
             raise ValueError('max_families must be a positive integer')
+        if not isinstance(self.lexicographic_fitness, bool):
+            raise ValueError('lexicographic_fitness must be a boolean')
 
     def to_record(self):
-        return dict(schema_version='industrial_staged_search@1', stages=[s.to_record() for s in self.stages],
-                    parameters=[p.to_record() for p in self.parameters], max_families=self.max_families)
+        record = dict(schema_version='industrial_staged_search@1', stages=[s.to_record() for s in self.stages],
+                      parameters=[p.to_record() for p in self.parameters], max_families=self.max_families)
+        if self.lexicographic_fitness:
+            record['lexicographic_fitness'] = True
+        return record
 
 
 def parse_staged_search(payload):
     def shape(value, keys):
         if type(value) is not dict or set(value) != set(keys):
             raise ValueError(f'Expected exactly these fields: {tuple(keys)}')
-    shape(payload, ('schema_version', 'stages', 'parameters', 'max_families'))
+    fields = ('schema_version', 'stages', 'parameters', 'max_families')
+    if type(payload) is dict and 'lexicographic_fitness' in payload:
+        fields += ('lexicographic_fitness',)
+    shape(payload, fields)
     if payload['schema_version'] != 'industrial_staged_search@1':
         raise ValueError('Unsupported staged search schema')
     if type(payload['stages']) is not list or type(payload['parameters']) is not list:
@@ -128,4 +137,5 @@ def parse_staged_search(payload):
         if type(item['values']) is not list:
             raise ValueError('Grid values must be an array')
         parameters.append(ParameterGrid(item['operation'], item['parameter'], tuple(item['values'])))
-    return StagedSearchPolicy(tuple(stages), tuple(parameters), payload['max_families'])
+    return StagedSearchPolicy(tuple(stages), tuple(parameters), payload['max_families'],
+                              lexicographic_fitness=payload.get('lexicographic_fitness', False))

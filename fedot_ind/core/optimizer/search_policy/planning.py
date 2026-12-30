@@ -36,6 +36,15 @@ class FamilyCandidate:
     family: str
     loss: float
     nodes: int
+    supplementary: tuple[float, ...] = ()
+
+    @property
+    def score(self):
+        return (self.loss, *self.supplementary)
+
+    @property
+    def rank(self):
+        return self.score, self.nodes, self.key
 
 
 def select_survivors(candidates, capacity, family_fraction):
@@ -43,9 +52,9 @@ def select_survivors(candidates, capacity, family_fraction):
     if isinstance(capacity, bool) or not isinstance(capacity, int) or capacity < 1:
         raise ValueError('Survivor capacity must be positive')
     number(family_fraction, 'family_fraction', maximum=1.)
-    ordered = sorted((c for c in candidates if isfinite(c.loss)), key=lambda c: (c.loss, c.nodes, c.key))
+    ordered = sorted((c for c in candidates if all(map(isfinite, c.score))), key=lambda c: c.rank)
     unique = list({c.key: c for c in reversed(ordered)}.values())
-    unique.sort(key=lambda c: (c.loss, c.nodes, c.key))
+    unique.sort(key=lambda c: c.rank)
     if not unique:
         return ()
     selected, families = [unique[0]], {unique[0].family}

@@ -22,6 +22,27 @@ def test_default_search_is_unchanged_and_new_transport_round_trips():
     assert normalize_evolution_config(json.loads(json.dumps(config.to_record()))) == config
 
 
+def test_lexicographic_fitness_is_opt_in_and_survives_transport():
+    default = policy().to_record()
+    assert 'lexicographic_fitness' not in default
+    assert parse_staged_search(dict(default, lexicographic_fitness=False)).to_record() == default
+    enabled = dict(default, lexicographic_fitness=True)
+    config = normalize_evolution_config({'mutation_schedule': enabled, 'mutation_planning': {'enabled': True}})
+    assert config.mutation_schedule.lexicographic_fitness is True
+    assert config.to_record()['mutation_schedule'] == enabled
+
+
+def test_full_score_precedes_size_and_key_when_reserving_families():
+    candidates = (
+        FamilyCandidate('a', 'first', .25, 1, (1., 9.)),
+        FamilyCandidate('z', 'first', .25, 4, (1., 2.)),
+        FamilyCandidate('b', 'second', .26, 1, (-100., 0.)),
+        FamilyCandidate('c', 'second', .25, 1, (float('nan'), 0.)),
+    )
+    assert select_survivors(candidates, 2, 1.) == ('z', 'b')
+    assert select_survivors(candidates, 2, 0.) == ('z', 'a')
+
+
 @pytest.mark.parametrize('elapsed,name', [(0, 'explore'), (29, 'explore'), (30, 'joint'),
                                           (70, 'refine'), (100, 'refine'), (200, 'refine')])
 def test_stages_follow_elapsed_budget_not_generation_count(elapsed, name):
@@ -43,6 +64,8 @@ def test_context_and_execution_parameters_cannot_be_searched(name):
 
 
 @pytest.mark.parametrize('modify', [lambda x: x.update(unknown=True),
+                                    lambda x: x.update(lexicographic_fitness=1),
+                                    lambda x: x.update(lexicographic_fitness='false'),
                                     lambda x: x['stages'][0].update(
                                         until=True), lambda x: x['stages'][-1].update(until=.9),
                                     lambda x: x['stages'][0]['weights'].update(rewrite=float('nan')),
