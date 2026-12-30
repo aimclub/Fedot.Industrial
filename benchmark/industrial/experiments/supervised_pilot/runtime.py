@@ -11,6 +11,7 @@ from sklearn.model_selection import StratifiedKFold
 
 from .branch_cache import BranchCache
 from .data import Panel, canonical_bytes, digest
+from .head_params import CLASSICAL_HEADS, head_params
 from .late_fusion import BranchView, combine_out_of_fold, combine_predictions, probability_log_loss
 from benchmark.industrial.experiments.supervised_pilot.recurrence import build_pilot_pipeline, recurrence_manifest
 from .space import CWT_CNN, LEARNED_FUSIONS, NEURAL, Branch, Graph
@@ -305,12 +306,9 @@ def _branch_pipeline(branch, fold, codec, recipes, seed, device, rocket_scope=No
                 params['development_sha256'] = rocket_scope
         elif operation == 'recurrence_image':
             params = dict(channels=channels, length=length)
-        elif operation == 'logreg':
-            params = {'C': (1., .1, 10., 100.)[branch.parameter], **overrides}
-        elif operation in ('pilot_rf', 'pilot_regression_forest'):
-            params = {'n_estimators': (100, 32, 64, 128)[branch.parameter], 'random_state': seed, **overrides}
-        elif operation == 'pilot_ridge':
-            params = {'alpha': (1., .1, 10., 100.)[branch.parameter]}
+        elif operation in CLASSICAL_HEADS:
+            # Only direct branch callers historically overrode the forest seed.
+            params = head_params(operation, branch.parameter, overrides.get('random_state', seed), overrides)
         elif operation in NEURAL:
             recipe = training_recipe(recipes[operation], overrides) if overrides else recipes[operation]
             params = _neural_params(branch, fold, codec, recipe, seed, device)
