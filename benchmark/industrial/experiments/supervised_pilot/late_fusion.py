@@ -9,6 +9,8 @@ from scipy.special import softmax
 from sklearn.linear_model import LogisticRegression, Ridge
 from sklearn.metrics import accuracy_score, balanced_accuracy_score, log_loss, mean_absolute_error
 
+from .split_keys import disjoint_keys
+
 
 @dataclass(frozen=True)
 class BranchView:
@@ -19,17 +21,18 @@ class BranchView:
     values: np.ndarray
 
     def __post_init__(self):
-        if (not self.branch or not self.fitted or not self.predicted or len(set(self.fitted)) != len(self.fitted)
-                or len(set(self.predicted)) != len(self.predicted) or not set(self.fitted).isdisjoint(self.predicted)
-                or len(set(self.classes)) != len(self.classes)):
+        if not self.branch or len(set(self.classes)) != len(self.classes):
             raise ValueError('Branch predictions require unique, disjoint fit and score object keys and classes')
-        expected = (len(self.predicted), len(self.classes)) if self.classes else (len(self.predicted),)
+        fitted, predicted = disjoint_keys(self.fitted, self.predicted)
+        expected = (len(predicted), len(self.classes)) if self.classes else (len(predicted),)
         values = np.array(self.values, dtype=float, copy=True)
         if values.shape != expected or not np.isfinite(values).all():
             raise ValueError('Invalid branch prediction shape or value')
         if self.classes and (np.any(values < 0) or not np.allclose(values.sum(axis=1), 1, atol=1e-6)):
             raise ValueError('Expected normalized class probabilities')
         values.setflags(write=False)
+        object.__setattr__(self, 'fitted', fitted)
+        object.__setattr__(self, 'predicted', predicted)
         object.__setattr__(self, 'values', values)
 
 
