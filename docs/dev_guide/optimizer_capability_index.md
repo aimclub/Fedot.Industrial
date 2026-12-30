@@ -15,7 +15,6 @@
 
 ```python
 from dataclasses import replace
-
 from golem.core.adapter import IdentityAdapter
 from golem.core.optimisers.advisor import DefaultChangeAdvisor
 from golem.core.optimisers.graph import OptGraph, OptNode
@@ -46,7 +45,6 @@ params.verifier = IndustrialGraphVerifier(
 graph = OptGraph(OptNode('predictor', nodes_from=[OptNode('encoder')]))
 assert params.verifier(graph)
 ```
-
 Передайте `params` оптимизатору как `graph_generation_params`. Если состав
 каталога изменился, пересоздайте параметры генерации графа и валидатор.
 
