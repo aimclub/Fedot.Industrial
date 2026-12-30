@@ -8,8 +8,9 @@ import torch
 
 from fedot_ind.core.models.future.intervals import prepare_intervals
 from fedot_ind.core.models.future.local_tokens import InsufficientSVDRank, LocalTokenizer
-from fedot_ind.core.models.future.search import graphs
+from fedot_ind.core.models.future.search import graphs, space as search_space
 from fedot_ind.core.models.future.search.admission import SearchAdmission
+from fedot_ind.core.models.future.search.parameters import SearchParameter, _ssl_enabled
 from fedot_ind.core.models.future.search.space import Candidate, SearchSpace
 from fedot_ind.core.optimizer.search_policy.parameters import BoundedParameterMutation
 
@@ -28,6 +29,41 @@ def space(monkeypatch):
 
 def _params(graph, op):
     return next(n for n in graph.nodes if n.name == "future_" + op).parameters
+
+
+def test_one_declaration_adds_an_optional_ssl_parameter(space, monkeypatch):
+    # Exercise an extension without adding it to the historical grids.
+    extra = SearchParameter(
+        graphs._SOURCE, "weight_decay", "ssl_config.weight_decay",
+        (("weak_decay", 1e-5), ("strong_decay", 1e-3)), active=_ssl_enabled,
+    )
+    original = search_space.search_parameters
+
+    def extended(folds, seed):
+        yield from original(folds, seed)
+        yield extra
+
+    monkeypatch.setattr(search_space, "search_parameters", extended)
+    tuned = SearchSpace([_fold()])
+    assert tuned.grids == (*space.grids, extra.grid())
+    initial, values, *_ = tuned.starting_graphs()
+    _params(initial, "observed_series")["hp_weight_decay"] = "strong_decay"
+    assert tuned.compile(initial) == Candidate(0)
+    for alias, value in extra.choices:
+        _params(values, "observed_series")["hp_weight_decay"] = alias
+        config = tuned.from_graph(values)
+        assert config.ssl_config.weight_decay == value
+        assert tuned.compile(tuned.to_graph(config)) == Candidate(162, (alias,))
+        assert not space.verifier()(values)
+
+
+def test_active_parameters_have_unambiguous_aliases_and_targets(space):
+    # Different operations can reuse aliases only if they cannot be active together.
+    for parameters in space._active.values():
+        aliases = [name for p in parameters for name, _ in p.choices]
+        targets = [path for p in parameters for path in ((p.target,) if isinstance(p.target, str) else p.target)]
+        assert len(aliases) == len(set(aliases))
+        assert len(targets) == len(set(targets))
 
 
 def test_joint_catalog_order_and_active_parameters(space):

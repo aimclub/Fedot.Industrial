@@ -13,7 +13,7 @@ from ..interval_config import IntervalModelConfig
 from ..interval_ssl import _validate_seed
 from ..intervals import IntervalInputs
 from . import graphs
-from .parameters import SearchProfile, active, apply_choices, excluded_layouts, matches, parameter_grids
+from .parameters import SearchProfile, base_grids, excluded_layouts, search_parameters
 
 
 class Candidate(NamedTuple):
@@ -50,7 +50,8 @@ class SearchSpace:
         self.seed = _validate_seed(seed)
         self.profile = SearchProfile(profile)
         self.excluded_layouts = excluded_layouts(folds, self.seed)
-        self.grids = tuple(parameter_grids(folds, self.seed, self.profile, self.excluded_layouts))
+        parameters = () if self.profile is SearchProfile.base else tuple(search_parameters(folds, self.seed))
+        self.grids = (*base_grids(self.profile, self.excluded_layouts), *(p.grid() for p in parameters))
         self._active = {}
         for ix, base in enumerate(_BASE):
             if base.tokenizer in self.excluded_layouts or (
@@ -58,16 +59,16 @@ class SearchSpace:
             ):
                 continue
             self._active[ix] = tuple(
-                grid for op in graphs._operations(base).values() for grid in self.grids
-                if grid.operation == op and grid.parameter.startswith("hp_") and active(grid, base)
+                p for op in graphs._operations(base).values() for p in parameters
+                if p.operation == op and p.active(base)
             )
 
     def catalog(self) -> Iterator[Candidate]:
         """Yield all eligible defaults first, then expand each base lazily."""
         for ix in self._active:
             yield Candidate(ix)
-        for ix, grids in self._active.items():
-            variants = product(*(grid.values for grid in grids))
+        for ix, parameters in self._active.items():
+            variants = product(*(p.aliases for p in parameters))
             for choices in islice(variants, 1, None):
                 yield Candidate(ix, tuple(filter(None, choices)))
 
@@ -81,33 +82,38 @@ class SearchSpace:
             for role, name in operations.items()
         })
         ix = _INDEX[_key(base)]
-        params = (values[g.operation][g.parameter] for g in self._active[ix])
+        params = (values[p.operation][p.parameter] for p in self._active[ix])
         return Candidate(ix, tuple(filter(None, params)))
 
     def _settings(self, candidate):
         ix = candidate.base_ix
         if type(ix) is not int or ix not in self._active:
             raise ValueError("Unavailable FUTURE base candidate")
-        settings = [
-            (grid, next((v for v in grid.values[1:] if v in candidate.params), ""))
-            for grid in self._active[ix]
-        ]
-        if tuple(v for _, v in settings if v) != candidate.params:
+        settings = []
+        for param in self._active[ix]:
+            selected = next(((k, v) for k, v in param.choices if k in candidate.params), ("", None))
+            settings.append((param, *selected))
+        if tuple(alias for _, alias, _ in settings if alias) != candidate.params:
             raise ValueError("Expected active FUTURE parameters in canonical order")
         return settings
 
     def config(self, candidate: Candidate) -> IntervalModelConfig:
         """Materialize the model recipe with the same seed as the rank check."""
-        self._settings(candidate)
-        base = replace(_BASE[candidate.base_ix], seed=self.seed)
-        return apply_choices(base, candidate.params)
+        settings = self._settings(candidate)
+        options = _BASE[candidate.base_ix].to_dict()
+        options["seed"] = self.seed
+        for param, alias, value in settings:
+            if alias:
+                for data, key in param.fields(options):
+                    data[key] = value
+        return IntervalModelConfig.from_dict(options)
 
     def graph(self, candidate: Candidate) -> OptGraph:
         settings = self._settings(candidate)
         graph = graphs._build_graph(_BASE[candidate.base_ix])
         nodes = {node.name: node for node in graph.nodes}
-        for grid, value in settings:
-            nodes[grid.operation].content["params"][grid.parameter] = value
+        for param, alias, _ in settings:
+            nodes[param.operation].content["params"][param.parameter] = alias
         return graph
 
     def from_graph(self, graph: OptGraph) -> IntervalModelConfig:
@@ -118,13 +124,12 @@ class SearchSpace:
         ix = _INDEX[_key(config)]
         if ix not in self._active:
             raise ValueError("Unavailable FUTURE tokenizer or training mode")
-        params = tuple(
-            name for grid in self._active[ix] for name in grid.values[1:] if matches(config, name)
-        )
+        options = config.to_dict()
+        params = tuple(filter(None, (p.selected(options) for p in self._active[ix])))
         graph = self.graph(Candidate(ix, params))
         restored = self.from_graph(graph)
         if config != restored:
-            lost = graphs._changed_fields(config.to_dict(), restored.to_dict())
+            lost = graphs._changed_fields(options, restored.to_dict())
             raise ValueError(f"Unsupported fields in FUTURE search configuration: {', '.join(lost)}")
         return graph
 

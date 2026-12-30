@@ -1,4 +1,4 @@
-# FUTURE C2. Условные параметры и допуск кандидатов
+# FUTURE C2 и C2.1. Условные параметры и допуск кандидатов
 
 [SearchSpace](../../fedot_ind/core/models/future/search/space.py) расширяет
 [графы C1](future_search_graphs.md) для конкретного набора TRAIN-фолдов.
@@ -92,10 +92,40 @@ Hybrid передавайте в [модель](future_interval_model.md) исх
 
 `compile()` проверяет структуру и значения, затем исключает неактивные
 параметры. Например, после отключения MTF допустимый остаточный `hp_mtf="mtf8"`
-не влияет на ID. Неизвестное значение отклоняется. Для нового параметра
-задайте сетку и преобразование в поля модели, при необходимости расширьте
-`active()`. Проверьте обратимость `from_graph(to_graph(config))` и смену ID.
-Неподдерживаемое поле конфигурации должно быть названо в ошибке.
+не влияет на ID. Неизвестное значение отклоняется.
+
+## C2.1. Как добавить параметр
+
+В `search_parameters()` объявите параметр один раз. Например, для скорости
+обучения используется следующая запись.
+
+```python
+from fedot_ind.core.models.future.search import graphs
+from fedot_ind.core.models.future.search.parameters import SearchParameter, _ssl_enabled
+
+lr = SearchParameter(
+    operation=graphs._SOURCE,
+    name="lr",
+    target="ssl_config.learning_rate",
+    choices=(("lower_lr", 0.0005),),
+    active=_ssl_enabled,
+)
+assert lr.grid().parameter == "hp_lr"
+assert lr.grid().values == ("", "lower_lr")
+```
+
+В графе пустая строка сохраняет базовое значение. Каждая пара в `choices`
+связывает историческое имя с числом или флагом модели. `target` указывает
+поле в `IntervalModelConfig.to_dict()`. Для связанной настройки задайте
+кортеж путей, например `("fusion_options.gamma_scale", "fusion_options.beta_scale")`.
+Оба поля получат одно значение. При обратном преобразовании должны совпасть оба.
+
+Доступность по размеру fit или длине ряда проверяйте перед `yield` в
+`search_parameters()`. Условие `active` зависит от базовой конфигурации.
+Сохраняйте порядок объявлений для воспроизведения мутаций v2. У одновременно
+активных параметров должны различаться имена вариантов и целевые поля.
+Проверьте `from_graph(to_graph(config)) == config`, смену ID и отключение
+параметра. Пример с `weight_decay` есть только в тестах. В сетку v2 он не входит.
 
 ## Допуск и бюджет
 

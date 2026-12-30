@@ -1,6 +1,7 @@
 """Conditional FUTURE v2 grids derived exclusively from TRAIN fit subsets."""
 
-from dataclasses import replace
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from enum import Enum
 
 import numpy as np
@@ -9,6 +10,7 @@ from fedot_ind.core.optimizer.search_policy import ParameterGrid
 
 from .._interval_masks import _edge_patterns
 from ..enums import IntervalFusionMethod as Fusion, IntervalTokenizerKind as Tokenizer, IntervalTrainingMode as Mode
+from ..interval_config import IntervalModelConfig
 from ..interval_ssl_config import IntervalSSLConfig
 from ..intervals import INTERVAL_COUNT
 from ..local_tokens import InsufficientSVDRank, LocalTokenizer, _TOKENIZERS
@@ -23,63 +25,59 @@ class SearchProfile(str, Enum):
     full_series = "full_series"
 
 
-# Names and order are part of the v2 evaluation records. One choice may change two coupled fields.
-_FUSION = {
-    Fusion.film: {
-        "film_scale": dict(gamma_scale=0.25, beta_scale=0.25),
-        "film_mlp": dict(context_hidden_dim=64, film_hidden_dim=64),
-    },
-    Fusion.residual: {
-        "res_scalar": dict(alpha_is_vector=False),
-        "res_mlp": dict(context_hidden_dim=64, delta_hidden_dim=64),
-    },
-    Fusion.bottleneck: {
-        "attention_heads": dict(num_heads=2),
-        "attention_ffn": dict(mlp_ratio=2.0),
-    },
-}
-_DROPOUT = {
-    Fusion.film: ("lower_dropout", 0.1),
-    Fusion.residual: ("lower_dropout", 0.1),
-    Fusion.bottleneck: ("attention_dropout", 0.2),
-}
-_SSL = {
-    "lower_lr": dict(learning_rate=0.0005),
-    "lighter_mask": dict(mask_fraction=0.20),
-    **{f"batch{n}": dict(batch_size=n) for n in (32, 16, 8)},
-}
-_CONTEXT = {
-    "compact_lags": dict(max_lags=2), "lags4": dict(max_lags=4),
-    "fine_mtf": dict(mtf_states=6), "mtf8": dict(mtf_states=8), "coarse_gaf": dict(gaf_bins=4),
-}
+def _always(base):
+    return True
 
 
-def _change(family, name):
-    if name in _SSL:
-        return "ssl_config", _SSL[name]
-    if name in _CONTEXT:
-        return "context_options", _CONTEXT[name]
-    dropout, rate = _DROPOUT[family]
-    options = dict(dropout=rate) if name == dropout else _FUSION[family][name]
-    return "fusion_options", options
+def _ssl_enabled(base):
+    return base.mode is not Mode.initial
 
 
-def apply_choices(base, choices):
-    """Resolve active v2 aliases into the model's typed options."""
-    options = dict(ssl_config={}, fusion_options={}, context_options={})
-    for name in choices:
-        group, fields = _change(base.family, name)
-        options[group].update(fields)
-    ssl = replace(base.ssl_config, **options["ssl_config"])
-    return replace(base, ssl_config=ssl, fusion_options=options["fusion_options"], **options["context_options"])
+def _mtf_enabled(base):
+    return base.mtf_states is not None
 
 
-def matches(config, name):
-    group, fields = _change(config.family, name)
-    options = getattr(config, group)
-    if group == "ssl_config":
-        options = vars(options)
-    return all(options.get(key) == value for key, value in fields.items())
+def _gaf_enabled(base):
+    return base.gaf_bins is not None
+
+
+@dataclass(frozen=True)
+class SearchParameter:
+    """One mutation in the v2 graph and its effect on the serialized model config.
+
+    A choice pairs a stable v2 alias with the scalar written to all target fields.
+    The empty alias always keeps the base settings.
+    """
+
+    operation: str
+    name: str
+    target: str | tuple[str, ...]
+    choices: tuple[tuple[str, float | int | bool], ...]
+    active: Callable[[IntervalModelConfig], bool] = _always
+
+    @property
+    def parameter(self):
+        return "hp_" + self.name
+
+    @property
+    def aliases(self):
+        return ("", *(alias for alias, _ in self.choices))
+
+    def grid(self):
+        return ParameterGrid(self.operation, self.parameter, self.aliases)
+
+    def fields(self, options):
+        """Resolve the same field paths when reading and writing IntervalModelConfig.to_dict()."""
+        paths = (self.target,) if isinstance(self.target, str) else self.target
+        for path in paths:
+            group, _, field = path.rpartition(".")
+            yield (options[group] if group else options), field
+
+    def selected(self, options):
+        for alias, value in self.choices:
+            if all(data.get(key) == value for data, key in self.fields(options)):
+                return alias
+        return ""
 
 
 def excluded_layouts(folds, seed):
@@ -97,52 +95,61 @@ def excluded_layouts(folds, seed):
     return excluded
 
 
-def _extra_grids(folds, seed):
-    def grid(operation, name, *choices):
-        return ParameterGrid(operation, "hp_" + name, ("", *choices))
+def search_parameters(folds, seed):
+    """Declare active options in the order used by v2 parameter mutations."""
+    source = graphs._SOURCE
+    yield SearchParameter(source, "lr", "ssl_config.learning_rate", (("lower_lr", 0.0005),), _ssl_enabled)
 
-    yield grid(graphs._SOURCE, "lr", "lower_lr")
     largest = max(len(f.signal) for f in folds)
     sizes = [n for n in (32, 16) if largest > n]
     if 8 < largest <= 16:
         sizes.append(8)
     if sizes:
-        yield grid(graphs._SOURCE, "batch", *(f"batch{n}" for n in sizes))
+        batches = tuple((f"batch{n}", n) for n in sizes)
+        yield SearchParameter(source, "batch", "ssl_config.batch_size", batches, _ssl_enabled)
 
     length = folds[0].signal.shape[1]
     spans = [row[row >= 0].numpy() for row in folds[0].indices]
+    fraction = 0.20
     default = _edge_patterns(spans, length, IntervalSSLConfig(), seed)
-    lighter = _edge_patterns(spans, length, IntervalSSLConfig(**_SSL["lighter_mask"]), seed)
+    lighter = _edge_patterns(spans, length, IntervalSSLConfig(mask_fraction=fraction), seed)
     if not np.array_equal(default, lighter):
-        yield grid(graphs._SOURCE, "mask", "lighter_mask")
+        yield SearchParameter(source, "mask", "ssl_config.mask_fraction", (("lighter_mask", fraction),), _ssl_enabled)
 
     if length > 2 * INTERVAL_COUNT:
-        caps = ("compact_lags", "lags4") if length > 4 * INTERVAL_COUNT else ("compact_lags",)
+        caps = (("compact_lags", 2),)
+        if length > 4 * INTERVAL_COUNT:
+            caps += (("lags4", 4),)
         for kind in (Tokenizer.lags, Tokenizer.hydra_lags):
-            yield grid(graphs._TOKEN_NODES[kind][0], "lags", *caps)
-    yield grid(graphs._CONTEXT, "mtf", "fine_mtf", "mtf8")
-    yield grid(graphs._CONTEXT, "gaf", "coarse_gaf")
-    for family, variants in _FUSION.items():
-        op = graphs._FUSION_NODES[family]
-        for name in variants:
-            yield grid(op, name, name)
-        yield grid(op, "dropout", _DROPOUT[family][0])
+            yield SearchParameter(graphs._TOKEN_NODES[kind][0], "lags", "max_lags", caps)
+
+    context = graphs._CONTEXT
+    yield SearchParameter(context, "mtf", "mtf_states", (("fine_mtf", 6), ("mtf8", 8)), _mtf_enabled)
+    yield SearchParameter(context, "gaf", "gaf_bins", (("coarse_gaf", 4),), _gaf_enabled)
+
+    film = graphs._FUSION_NODES[Fusion.film]
+    yield SearchParameter(film, "film_scale", ("fusion_options.gamma_scale", "fusion_options.beta_scale"),
+                          (("film_scale", 0.25),))
+    yield SearchParameter(film, "film_mlp", ("fusion_options.context_hidden_dim", "fusion_options.film_hidden_dim"),
+                          (("film_mlp", 64),))
+    yield SearchParameter(film, "dropout", "fusion_options.dropout", (("lower_dropout", 0.1),), _ssl_enabled)
+
+    residual = graphs._FUSION_NODES[Fusion.residual]
+    yield SearchParameter(residual, "res_scalar", "fusion_options.alpha_is_vector", (("res_scalar", False),))
+    yield SearchParameter(residual, "res_mlp", ("fusion_options.context_hidden_dim", "fusion_options.delta_hidden_dim"),
+                          (("res_mlp", 64),))
+    yield SearchParameter(residual, "dropout", "fusion_options.dropout", (("lower_dropout", 0.1),), _ssl_enabled)
+
+    bottleneck = graphs._FUSION_NODES[Fusion.bottleneck]
+    yield SearchParameter(bottleneck, "attention_heads", "fusion_options.num_heads", (("attention_heads", 2),))
+    yield SearchParameter(bottleneck, "attention_ffn", "fusion_options.mlp_ratio", (("attention_ffn", 2.0),))
+    yield SearchParameter(bottleneck, "dropout", "fusion_options.dropout", (("attention_dropout", 0.2),), _ssl_enabled)
 
 
-def parameter_grids(folds, seed, profile, excluded):
+def base_grids(profile, excluded):
     for grid in graphs.GRIDS:
         if grid.parameter == "mode" and profile is SearchProfile.full_series:
             grid = replace(grid, values=tuple(v for v in grid.values if v != Mode.hybrid))
         if grid.parameter == "layout":
             grid = replace(grid, values=tuple(v for v in grid.values if v not in excluded))
         yield grid
-    if profile is not SearchProfile.base:
-        yield from _extra_grids(folds, seed)
-
-
-def active(grid, base):
-    if grid.parameter in ("hp_lr", "hp_batch", "hp_mask", "hp_dropout"):
-        return base.mode is not Mode.initial
-    if grid.parameter in ("hp_mtf", "hp_gaf"):
-        return graphs._context_flags(base)[grid.parameter[3:]]
-    return True
