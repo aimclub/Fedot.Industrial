@@ -49,6 +49,7 @@ class FedotProfile:
     sha: str
     status: ProfileStatus
     requirements_file: str
+    golem_sha: str | None = None
 
     @property
     def requirement_url(self) -> str:
@@ -111,7 +112,7 @@ def _string(raw: dict, key: str, path: str, issues: list[Issue]) -> str:
 def _profile(name: str, raw: object, path: str, issues: list[Issue]) -> FedotProfile:
     obj = _object(
         raw,
-        {"repository", "reference", "sha", "status", "requirements_file"},
+        {"repository", "reference", "sha", "status", "requirements_file"} | ({"golem_sha"} if name == "candidate" else set()),
         path,
         issues,
     )
@@ -142,7 +143,15 @@ def _profile(name: str, raw: object, path: str, issues: list[Issue]) -> FedotPro
     requirements_file = values["requirements_file"]
     if not re.fullmatch(r"requirements(?:-[a-z0-9]+)*\.txt", requirements_file):
         issues.append(Issue(f"{path}.requirements_file", "path", "Expected a repository-root requirements file name."))
+    golem_sha = None
+    if name == "candidate":
+        golem_sha = _string(obj, "golem_sha", path, issues)
+        if not re.fullmatch(r"[0-9a-f]{40}", golem_sha):
+            issues.append(Issue(f"{path}.golem_sha", "sha", "Expected a full GOLEM commit SHA."))
+        if status is not ProfileStatus.EXPERIMENTAL:
+            issues.append(Issue(f"{path}.status", "status", "The candidate must remain experimental."))
     return FedotProfile(
+        golem_sha=golem_sha,
         name=name,
         repository=repository,
         reference=values["reference"],
@@ -171,14 +180,16 @@ def parse_compatibility(raw: object) -> ParseResult[Compatibility]:
     if not isinstance(raw_profiles, dict):
         issues.append(Issue("compatibility.profiles", "type", "Expected an object with the current FEDOT profile."))
     else:
-        expected_profiles = {"current"}
+        expected_profiles = {"current", "candidate"}
         for name in sorted(expected_profiles - raw_profiles.keys()):
             issues.append(Issue(f"compatibility.profiles.{name}", "missing", "Required profile is missing."))
         for name in sorted(raw_profiles.keys() - expected_profiles, key=str):
             issues.append(Issue(f"compatibility.profiles.{name}", "unknown", "Unknown FEDOT profile."))
-        for name in ("current",):
+        for name in ("current", "candidate"):
             if name in raw_profiles:
                 profiles.append(_profile(name, raw_profiles[name], f"compatibility.profiles.{name}", issues))
+    if len({profile.sha for profile in profiles}) != len(profiles):
+        issues.append(Issue("compatibility.profiles", "duplicate", "FEDOT revisions must be distinct."))
     profile_names = {profile.name for profile in profiles}
     if default_profile not in profile_names:
         issues.append(Issue(

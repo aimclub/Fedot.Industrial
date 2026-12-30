@@ -217,7 +217,7 @@ def test_preinstalled_cpu_versions_satisfy_the_project_requirements():
                     spec, = pin.specifier
                     assert spec.operator == "==" and spec.version in project[pin.name].specifier
                 checked += 1
-    assert checked == 5
+    assert checked == 6
 
 
 def test_neural_standalone_job_only_installs_its_wheel_in_a_fresh_venv():

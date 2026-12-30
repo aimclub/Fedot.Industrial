@@ -38,6 +38,8 @@ def main(argv: list[str] | None = None) -> int:
     for command in ("check", "export", "environment"):
         subparser = commands.add_parser(command)
         subparser.add_argument("--root", type=Path, default=default_root())
+        if command == "environment":
+            subparser.add_argument("--profile", choices=("current", "candidate"), default="current")
         if command == "export":
             subparser.add_argument("--check", action="store_true")
         else:
@@ -81,7 +83,7 @@ def main(argv: list[str] | None = None) -> int:
         return _emit(_report(issues), args.json)
     if issues:
         return _emit(_report(issues), args.json)
-    selected = compatibility.value.current
+    selected = compatibility.value.profile(args.profile)
     generated = {profile.name: render_requirements(project.value, profile)
                  for profile in compatibility.value.profiles}
     issues.extend(verify_project(project.value, compatibility.value, generated))

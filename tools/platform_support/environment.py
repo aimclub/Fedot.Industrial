@@ -107,6 +107,10 @@ def inspect_environment(project: Project, compatibility: Compatibility, profile:
             record["status"] = "installed"
         if requirement.url:
             verified = _source_matches(requirement, distribution.direct_url)
+            if isinstance(distribution.direct_url, dict):
+                vcs = distribution.direct_url.get("vcs_info")
+                if isinstance(vcs, dict):
+                    record["commit_id"] = vcs.get("commit_id")
             record["source"] = "verified" if verified else "unverified"
             if not verified:
                 issues.append(
