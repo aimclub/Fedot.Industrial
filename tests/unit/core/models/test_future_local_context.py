@@ -5,6 +5,7 @@ from math import asinh, log1p
 import pytest
 import torch
 
+from fedot_ind.core.models.future import local_context as context
 from fedot_ind.core.models.future.intervals import prepare_intervals
 from fedot_ind.core.models.future.local_context import prepare_local_bundle
 from fedot_ind.core.models.future.local_tokens import LocalTokenizer
@@ -131,8 +132,6 @@ def test_invalid_map_parameters_fail_before_tokenization(key, value):
 
 @pytest.mark.parametrize("dtype,rows", [(torch.float32, 2), (torch.float64, 1)])
 def test_mtf_chunks_preserve_each_row(monkeypatch, dtype, rows):
-    from fedot_ind.core.models.future import local_context as context
-
     x = torch.randn(5, 16, 48, dtype=dtype, generator=torch.Generator().manual_seed(17))
     seen = x > -1
     expected = context._mtf(x, seen, 64)
@@ -143,8 +142,6 @@ def test_mtf_chunks_preserve_each_row(monkeypatch, dtype, rows):
 
 
 def test_mtf_checks_dense_transition_size_before_allocating(monkeypatch):
-    from fedot_ind.core.models.future import local_context as context
-
     monkeypatch.setattr(context.F, "one_hot", lambda *args: pytest.fail("unexpected allocation"))
     monkeypatch.setattr(context, "_MTF_TENSOR_BYTES", 16 * 128**2 * 4)
     assert context._mtf_batch_rows(128, torch.float32) == 1
