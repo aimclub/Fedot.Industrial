@@ -1,5 +1,5 @@
 # Generated from pyproject.toml for FEDOT profile candidate; run python -m tools.platform_support export.
-fedot @ git+https://github.com/aimclub/FEDOT.git@41373d1d7a851f41c84a1ee26965cb24a5a85c37
+fedot @ git+https://github.com/aimclub/FEDOT.git@6a91e5638f1f7440adc086a5350b297f9952fc43
 industrial-neural==0.1.0
 industrial-forecasting[neural]==0.1.0
 numpy>=1.24.4,<2

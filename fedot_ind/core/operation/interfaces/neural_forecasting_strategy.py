@@ -1,7 +1,7 @@
 import warnings
 from typing import Optional
 
-from fedot.core.operations.evaluation.time_series import FedotTsForecastingStrategy
+from fedot_ind.integration.fedot.operations.strategies import FedotTsForecastingStrategy
 from fedot.core.operations.operation_parameters import OperationParameters
 
 from fedot_ind.core.repository.runtime_operation_registry import LazyOperationMapping

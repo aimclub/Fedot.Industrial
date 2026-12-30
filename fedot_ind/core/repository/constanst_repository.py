@@ -8,7 +8,7 @@ import pywt
 import spectrum
 from MKLpy.algorithms import FHeuristic, RMKL, MEMO, CKA, PWMK
 from dask_ml.decomposition import TruncatedSVD as DaskSVD
-from fedot.core.operations.evaluation.operation_implementations.models.boostings_implementations import \
+from fedot_ind.integration.fedot.operations.catalog import \
     FedotCatBoostRegressionImplementation, FedotCatBoostClassificationImplementation
 from fedot.core.pipelines.pipeline_builder import PipelineBuilder
 from fedot.core.repository.dataset_types import DataTypesEnum

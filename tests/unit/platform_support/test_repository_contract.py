@@ -247,6 +247,24 @@ def test_forecasting_standalone_checks_base_and_extra_separately():
     assert extra_commands.index("cpu_resume.py") < extra_commands.index("[neural]")
 
 
+def test_candidate_build_is_isolated_and_not_optional(tmp_path):
+    from tools.platform_support.stage_candidate import stage_candidate
+
+    source = tmp_path / "candidate"
+    before = (ROOT / "pyproject.toml").read_bytes()
+    stage_candidate(source)
+    assert (ROOT / "pyproject.toml").read_bytes() == before
+    staged = (source / "pyproject.toml").read_text(encoding="utf-8")
+    policy = load_compatibility().value
+    assert policy.profile("candidate").requirement_url in staged
+    assert policy.current.requirement_url not in staged
+    job = workflow("platform_checks.yml")["jobs"]["fedot-candidate"]
+    assert not job.get("continue-on-error")
+    assert set(job["strategy"]["matrix"]["os"]) == {"ubuntu-latest", "windows-latest"}
+    assert set(job["strategy"]["matrix"]["python"]) == {"3.10", "3.11"}
+    assert not any("fedot-compat" in step.get("uses", "") for step in job["steps"])
+
+
 def test_contract_matrix_resolves_only_supported_python_versions():
     contracts = workflow("platform_checks.yml")["jobs"]["contracts"]
     commands = workflow_commands(contracts["steps"])

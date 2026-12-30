@@ -158,13 +158,14 @@ def capabilities_from_runtime_node(
 
 
 def _preserves_tensor_features(metadata: object) -> bool:
-    from fedot.core.operations.evaluation.classification import SkLearnClassificationStrategy
-    from fedot.core.operations.evaluation.regression import SkLearnRegressionStrategy
+    from fedot_ind.integration.fedot.operations.strategies import (
+        SkLearnClassificationStrategy, SkLearnRegressionStrategy, resolve_strategy,
+    )
 
     strategies = _metadata_value(metadata, 'supported_strategies', None)
     values = tuple(strategies.values()) if isinstance(strategies, Mapping) else (strategies,)
     # Do not infer this property for temporal or arbitrary custom strategies.
-    return bool(values) and all(strategy in (SkLearnClassificationStrategy, SkLearnRegressionStrategy)
+    return bool(values) and all(resolve_strategy(strategy) in (SkLearnClassificationStrategy, SkLearnRegressionStrategy)
                                 for strategy in values)
 
 
