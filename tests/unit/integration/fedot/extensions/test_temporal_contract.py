@@ -33,8 +33,8 @@ def test_absent_temporal_contract_disables_discovery_manifest_and_factory(monkey
 
 
 def test_temporal_array_boundary_never_constructs_input_data(monkeypatch):
-    if not temporal.supports_temporal_contract():
-        pytest.skip('The installed FEDOT does not provide temporal transforms')
+    assert temporal.supports_temporal_contract()
+    assert 'hankelisation' in catalog_operation_names('ts_forecasting')
     monkeypatch.setattr(factories, '_build_input_data', lambda *args: pytest.fail('No legacy InputData bridge'))
     declaration = load_industrial_extension_catalog().operation('hankelisation')
     model = factories.make_deferred_factory(declaration)({'forecast_length': 8, 'window_size': 10})

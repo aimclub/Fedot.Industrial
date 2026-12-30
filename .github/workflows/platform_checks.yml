@@ -164,11 +164,18 @@ jobs:
         run: |
           python -I -c "from fedot_ind.api.main import FedotIndustrial"
           python -m pytest -q tests/unit/integration/fedot/test_operation_layout.py tests/unit/integration/fedot/extensions/test_repository_facade.py
+      - id: contracts
+        name: Verify integration on unpatched FEDOT
+        run: >-
+          python -m pytest -q
+          tests/unit/integration/fedot
+          tests/integration/fedot/test_regression_runtime.py
+          tests/unit/core/optimizer/graph_validation/test_adapters.py
       - name: Report actual outcomes
         if: always()
         shell: bash
         run: |
-          echo 'candidate: install=${{ steps.install.outcome }}, metadata=${{ steps.metadata.outcome }}, imports=${{ steps.imports.outcome }}' >> "$GITHUB_STEP_SUMMARY"
+          echo 'candidate: install=${{ steps.install.outcome }}, metadata=${{ steps.metadata.outcome }}, imports=${{ steps.imports.outcome }}, contracts=${{ steps.contracts.outcome }}' >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

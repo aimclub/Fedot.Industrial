@@ -82,6 +82,7 @@ class TensorRegressionRuntime(RegressionRuntime):
             target=np.array(target, copy=True),
             task="regression",
             data_type="tabular",
+            categorical_idx=[] if data.values.dtype.kind in "iuf" else None,
         )
         with extension_scope(self._manifest):
             self._pipeline = Pipeline(PipelineNode(_OPERATION_NAME))
@@ -231,9 +232,10 @@ def _create_tensor_data(
         *,
         from_data=None,
 ):
-    options = {
-        "idx": np.array(data.idx, copy=True),
-    }
+    options = {"idx": np.array(data.idx, copy=True)}
+    if data.values.dtype.kind in "iuf":
+        # Inferring categories on short batches can replace continuous floats by ordinal IDs.
+        options["categorical_idx"] = []
     if data.schema.columns is not None:
         options["features_names"] = list(data.schema.columns)
     data_type = "tabular" if data.values.ndim <= 2 else "image"

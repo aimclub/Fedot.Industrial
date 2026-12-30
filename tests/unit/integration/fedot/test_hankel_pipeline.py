@@ -1,4 +1,4 @@
-"""Regression checks for the explicit EVO-04 single-series extension boundary."""
+"""Both supported integration lanes require the supervised-window boundary."""
 from dataclasses import replace
 
 import fedot
@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 import torch
 
+from fedot.core.data.split.temporal import temporal_tensor_holdout
 from fedot.core.pipelines.pipeline_builder import PipelineBuilder
 from fedot.core.repository.tasks import Task, TaskTypesEnum, TsForecastingParams
 from fedot.extensions import get_registered_extensions
@@ -13,15 +14,6 @@ from fedot.extensions.contracts import ExtensionContractError
 from fedot_ind.core.models.ts_forecasting.lagged_strategy.lagged_forecaster import LaggedAR
 from fedot_ind.integration.fedot.compatibility import InputData, DataTypesEnum
 from fedot_ind.integration.fedot.extensions import industrial_extension_scope
-
-try:
-    from fedot.core.data.split.temporal import temporal_tensor_holdout
-except ModuleNotFoundError:
-    pytest.skip('Requires the explicit EVO-04 temporal compatibility patch',
-                allow_module_level=True)
-
-pytest.importorskip('fedot.core.operations.evaluation.temporal_extensions',
-                    reason='Requires the explicit EVO-04 temporal compatibility patch')
 
 
 def _data(horizon, length=80):
@@ -77,18 +69,25 @@ def test_hankel_ridge_uses_supervised_windows_and_never_holdout_targets(horizon,
 
 
 def test_lagged_ar_tuning_scores_are_real_and_predict_owns_registration(monkeypatch):
-    from golem.core.tuning.simultaneous import SimultaneousTuner
+    from fedot.core.pipelines.tuning.tuner_builder import TunerBuilder
 
     scores = []
-    original = SimultaneousTuner.get_metric_value
+    original = TunerBuilder.build
 
-    def recording_metric(self, *args, **kwargs):
-        metric = original(self, *args, **kwargs)
-        scores.extend(np.asarray(metric).reshape(-1).tolist())
-        return metric
+    def recording_builder(self, *args, **kwargs):
+        tuner = original(self, *args, **kwargs)
+        objective = tuner.objective_evaluate
 
-    monkeypatch.setattr(SimultaneousTuner,
-                        'get_metric_value', recording_metric)
+        # Both GOLEM versions call the objective for initial, trial and final graphs.
+        def record(*args, **kwargs):
+            fitness = objective(*args, **kwargs)
+            scores.append(fitness.value if fitness.valid else np.inf)
+            return fitness
+
+        tuner.objective_evaluate = record
+        return tuner
+
+    monkeypatch.setattr(TunerBuilder, 'build', recording_builder)
     series = np.sin(np.arange(80) / 5)
     data = InputData(features=series, target=series.copy(), idx=np.arange(80),
                      task=Task(TaskTypesEnum.ts_forecasting, TsForecastingParams(8)), data_type=DataTypesEnum.ts)

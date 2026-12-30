@@ -13,8 +13,8 @@
     },
     "candidate": {
       "repository": "https://github.com/aimclub/FEDOT.git",
-      "reference": "FEDOT refactor/fedot_1.0.0 with optional DaskPCA (PR #1493)",
-      "sha": "6a91e5638f1f7440adc086a5350b297f9952fc43",
+      "reference": "FEDOT refactor/fedot_1.0.0 with interoperability contracts (PR #1496)",
+      "sha": "544f6253702312ae4bbb80f52906d67cf6ce85c5",
       "golem_sha": "602536101f93ed02ad9cbe0e4f9059c5cc1ba9db",
       "status": "experimental",
       "requirements_file": "requirements-candidate.txt"
