@@ -87,7 +87,7 @@ def test_valid_policy_defines_one_supported_current_fedot(policy):
     assert policy.current.sha == "d1875e7a1ba49c94d13c51d97ec78829bf459ca8"
     assert policy.current.reference == "FEDOT PR #1462 merged integration contract"
     assert policy.current.status.value == "supported"
-    assert [profile.name for profile in policy.profiles] == ["current"]
+    assert [profile.name for profile in policy.profiles] == ["current", "candidate"]
     assert {item.requirement for item in policy.known_constraints} >= {
         "numpy<2", "dask-ml==2024.4.4", "giotto-tda==0.6.2", "scikit-learn==1.3.2",
     }
@@ -326,6 +326,37 @@ def test_ordinary_requirements_keep_their_prerelease_and_version_policy(project,
     assert row["status"] == status
 
 
+@pytest.mark.parametrize("substituted", [None, "fedot", "thegolem"])
+def test_candidate_checks_both_source_revisions(project, policy, substituted):
+    candidate = policy.profile("candidate")
+    snapshot = installed_snapshot(policy)
+    for name, repo, sha in (("fedot", candidate.repository, candidate.sha),
+                            ("thegolem", "https://github.com/aimclub/GOLEM.git", candidate.golem_sha)):
+        snapshot[name] = InstalledDistribution("1.0", {
+            "url": repo, "vcs_info": {"vcs": "git", "commit_id": policy.current.sha if name == substituted else sha},
+        })
+    result = inspect_environment(project, policy, candidate, "3.11.1", markers(), snapshot)
+    assert result["ok"] is (substituted is None)
+    commits = {item["name"]: item["commit_id"] for item in result["dependencies"] if "commit_id" in item}
+    assert commits.keys() == {"fedot", "thegolem"}
+    if substituted:
+        assert commits[substituted] == policy.current.sha
+        assert result["issues"][0]["code"] == "source-unverified"
+
+
+def test_current_reports_transitive_golem_without_pinning_it(project, policy):
+    snapshot = installed_snapshot(policy)
+    snapshot["thegolem"] = InstalledDistribution("0.5.0")
+    result = inspect_environment(project, policy, policy.current, "3.11.1", markers(), snapshot)
+    assert result["ok"] and result["golem_version"] == "0.5.0"
+    assert "thegolem" not in render_requirements(project, policy.current)
+
+
+def test_candidate_cannot_alias_current(policy_raw):
+    policy_raw["profiles"]["candidate"]["sha"] = policy_raw["profiles"]["current"]["sha"]
+    assert any(issue.code == "duplicate" for issue in parse_compatibility(policy_raw).issues)
+
+
 def test_environment_missing_incompatible_and_unverified_accumulate(project, policy):
     snapshot = installed_snapshot(policy, numpy="2.0")
     snapshot["fedot"] = InstalledDistribution("0.7.5")
@@ -401,7 +432,7 @@ def test_cli_json_success_and_failure(fixture_root, capsys):
 def test_cli_check_accumulates_missing_files(tmp_path, capsys):
     assert main(["check", "--root", str(tmp_path), "--json"]) == 1
     result = json.loads(capsys.readouterr().out)
-    assert len(result["issues"]) == 2
+    assert len(result["issues"]) == 3
     assert all(issue["code"] == "read" for issue in result["issues"])
 
 

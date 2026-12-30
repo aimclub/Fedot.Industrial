@@ -1,0 +1,35 @@
+# Generated from pyproject.toml for FEDOT profile candidate; run python -m tools.platform_support export.
+fedot @ git+https://github.com/aimclub/FEDOT.git@41373d1d7a851f41c84a1ee26965cb24a5a85c37
+industrial-neural==0.1.0
+industrial-forecasting[neural]==0.1.0
+numpy>=1.24.4,<2
+scipy>=1.10,<1.15.2
+pandas>=2,<2.3
+scikit-learn==1.3.2
+sktime>=0.26,<0.31
+dask[array,dataframe]==2024.4.2
+distributed==2024.4.2
+cloudpickle>=2.2,<4
+filelock>=3.13,<4
+dask-ml==2024.4.4
+spacy>=3.5,<3.6
+torch>=2.6,<2.7
+torchvision>=0.21,<0.22
+fastai==2.7.19
+fastdownload<0.0.9; sys_platform == 'win32'
+giotto-tda==0.6.2
+scikit-tda>=1.1.1,<2
+chardet>=5.2,<6
+tensorly>=0.9,<0.10
+pymonad>=2.4,<3
+setuptools>=70,<81
+pywavelets>=1.5,<1.9
+mklpy>=0.6,<0.7
+librosa>=0.10.2.post1,<0.11
+pyriemann==0.7
+datasetsforecast>=0.0.8,<0.1
+datasets>=2.21,<3
+pyarrow>=15,<21
+spectrum>=0.8.1,<0.9
+optuna-integration>=4.1,<5
+thegolem @ git+https://github.com/aimclub/GOLEM.git@602536101f93ed02ad9cbe0e4f9059c5cc1ba9db

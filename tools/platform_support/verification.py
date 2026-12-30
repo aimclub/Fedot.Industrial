@@ -122,7 +122,13 @@ def parse_project(raw: object) -> ParseResult[Project]:
 
 
 def profile_dependencies(project: Project, profile: FedotProfile) -> tuple[str, ...]:
-    return project.dependencies
+    if profile.golem_sha is None:
+        return project.dependencies
+    dependencies = tuple(
+        f"fedot @ {profile.requirement_url}" if canonicalize_name(Requirement(value).name) == "fedot" else value
+        for value in project.dependencies
+    )
+    return (*dependencies, f"thegolem @ git+https://github.com/aimclub/GOLEM.git@{profile.golem_sha}")
 
 
 def render_requirements(project: Project, profile: FedotProfile) -> str:

@@ -107,6 +107,10 @@ def inspect_environment(project: Project, compatibility: Compatibility, profile:
             record["status"] = "installed"
         if requirement.url:
             verified = _source_matches(requirement, distribution.direct_url)
+            if isinstance(distribution.direct_url, dict):
+                vcs = distribution.direct_url.get("vcs_info")
+                if isinstance(vcs, dict):
+                    record["commit_id"] = vcs.get("commit_id")
             record["source"] = "verified" if verified else "unverified"
             if not verified:
                 issues.append(
@@ -116,14 +120,17 @@ def inspect_environment(project: Project, compatibility: Compatibility, profile:
                         "PEP 610 metadata does not prove the declared repository and commit; "
                         "installed version alone cannot verify a SHA."))
         dependencies.append(record)
+    golem = installed.get("thegolem")
     return {"ok": not issues, "profile": profile.name, "python": decision, "dependencies": dependencies,
+            "golem_version": golem.version if golem else None,
             "optional_extras": [name for name, _ in project.optional_dependencies],
             "issues": [asdict(issue) for issue in issues]}
 
 
 def collect_installed(project: Project, profile: FedotProfile) -> dict[str, InstalledDistribution]:
     installed = {}
-    for value in profile_dependencies(project, profile):
+    # GOLEM is transitive on current. Report its actual version without adding a release pin.
+    for value in (*profile_dependencies(project, profile), "thegolem"):
         name = canonicalize_name(Requirement(value).name)
         if name in installed:
             continue
