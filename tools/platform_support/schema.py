@@ -112,7 +112,8 @@ def _string(raw: dict, key: str, path: str, issues: list[Issue]) -> str:
 def _profile(name: str, raw: object, path: str, issues: list[Issue]) -> FedotProfile:
     obj = _object(
         raw,
-        {"repository", "reference", "sha", "status", "requirements_file"} | ({"golem_sha"} if name == "candidate" else set()),
+        {"repository", "reference", "sha", "status", "requirements_file"} | (
+            {"golem_sha"} if name == "candidate" else set()),
         path,
         issues,
     )
