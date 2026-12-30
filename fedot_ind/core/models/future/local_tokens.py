@@ -44,12 +44,16 @@ def _positions(width: int) -> torch.Tensor:
     return torch.stack((angles.sin(), angles.cos()), dim=-1).flatten(1)
 
 
+class InsufficientSVDRank(ValueError):
+    """The fit subset cannot support this projection."""
+
+
 def _rotated_svd(features: torch.Tensor) -> torch.Tensor:
     x = features.numpy()
     _, s, vt = svd(x, full_matrices=False)
     rank = int((s > s[0] * max(x.shape) * np.finfo(s.dtype).eps).sum())
     if rank < _WIDTH:
-        raise ValueError(f"SVD-128 needs at least 128 independent directions, found {rank}")
+        raise InsufficientSVDRank(f"SVD-128 needs at least 128 independent directions, found {rank}")
     basis = vt[:_WIDTH].copy()
     basis *= np.sign(basis[np.arange(_WIDTH), np.abs(basis).argmax(1)])[:, None]
     q, r = np.linalg.qr(np.random.default_rng(20261217).normal(size=(_WIDTH, _WIDTH)))

@@ -12,6 +12,7 @@ from .local_tokens import LocalTokenizer
 
 _WINDOW = 3 * PATCH_SIZE
 _MTF_BINS = 8
+_MTF_TENSOR_BYTES = 256 * 1024**2  # CPU working limit per dense temporary, not total process memory.
 
 
 def _sqrt(x):
@@ -44,7 +45,7 @@ def _windows(x):
     return F.pad(x, (PATCH_SIZE, PATCH_SIZE)).unfold(-1, _WINDOW, PATCH_SIZE)
 
 
-def _mtf(values, observed, states):
+def _mtf_chunk(values, observed, states):
     indices = ((values + 1) * (states / 2)).long().clamp(0, states - 1)
     membership = F.one_hot(indices, states).to(values.dtype) * observed[..., None]
     transitions = membership[..., :-1, :].transpose(-1, -2) @ membership[..., 1:, :]
@@ -52,6 +53,23 @@ def _mtf(values, observed, states):
     counts = observed.unflatten(-1, (_MTF_BINS, -1)).sum(-1).clamp_min(1)
     pooled = membership.unflatten(-2, (_MTF_BINS, -1)).sum(-2) / counts[..., None]
     return (pooled @ transitions @ pooled.transpose(-1, -2)).flatten(2)
+
+
+def _mtf_batch_rows(states, dtype):
+    # one_hot first materializes int64 membership. Transitions are dense in both state axes.
+    per_row = INTERVAL_COUNT * max(_WINDOW * states * torch.int64.itemsize, states**2 * dtype.itemsize)
+    rows = _MTF_TENSOR_BYTES // per_row
+    if not rows:
+        raise ValueError(f"MTF needs {per_row} bytes for a single row, limit is {_MTF_TENSOR_BYTES}")
+    return rows
+
+
+def _mtf(values, observed, states):
+    rows = _mtf_batch_rows(states, values.dtype)
+    if len(values) <= rows:
+        return _mtf_chunk(values, observed, states)
+    return torch.cat([_mtf_chunk(x, mask, states)
+                      for x, mask in zip(values.split(rows), observed.split(rows), strict=True)])
 
 
 def _gaf(cosine, observed, bins):
