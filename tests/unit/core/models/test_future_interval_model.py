@@ -137,12 +137,41 @@ def test_hybrid_excludes_ineligible_suffix_and_other_queries(windows):
         first.predict(torch.cat((q, suffix[:3].nan_to_num()), dim=1))
 
 
-def test_hybrid_history_ignores_hidden_train_values_and_fits_bank_on_fit_rows_only(windows, monkeypatch):
-    x, suffix, q = windows
+@pytest.fixture
+def fixed_hydra_filters(monkeypatch):
     monkeypatch.setattr(
         "fedot_ind.core.models.future.local_tokens.make_filters",
         lambda seed: torch.randn(5, 2, 128, 1, 9, generator=torch.Generator().manual_seed(seed)),
     )
+
+
+@pytest.mark.parametrize("tokenizer", ["hydra", "hydra_lags", "rotate"])
+def test_checkpoint_preserves_tokenizer_dtypes_across_default_change(windows, fixed_hydra_filters, tokenizer):
+    x, suffix, q = windows
+    config = IntervalModelConfig(tokenizer=tokenizer, family="film", mode="initial")
+    model = FutureIntervalModel.fit(x, fit_rows=range(len(x)), labels=[1, 2] * 6, suffix=suffix, config=config)
+    tokens, expected = model.encode(q), model.predict(q)
+    file = BytesIO()
+    model.save_checkpoint(file)
+    file.seek(0)
+    previous = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(torch.float64)
+        restored = FutureIntervalModel.load_checkpoint(file)
+        assert torch.get_default_dtype() == torch.float64
+        buffers = dict(restored.encoder.tokenizer.named_buffers())
+        for name, original in model.encoder.tokenizer.named_buffers():
+            assert buffers[name].dtype == original.dtype
+        assert torch.equal(restored.encode(q), tokens)
+        actual = restored.predict(q)
+        np.testing.assert_array_equal(actual.labels, expected.labels)
+        np.testing.assert_array_equal(actual.forecast, expected.forecast)
+    finally:
+        torch.set_default_dtype(previous)
+
+
+def test_hybrid_history_ignores_hidden_train_values_and_fits_bank_on_fit_rows_only(windows, fixed_hydra_filters):
+    x, suffix, q = windows
     cfg = IntervalModelConfig(
         tokenizer="hydra_lags", family="residual", mtf_states=4, gaf_bins=8, mode="hybrid", protocol="history",
         ssl_config=IntervalSSLConfig(masking="observed", epochs=1, num_views=1),
@@ -177,6 +206,36 @@ def test_reject_inconsistent_train_boundaries(windows, kwargs, match):
     args = dict(fit_rows=range(9), checkpoint_rows=[9, 10, 11], labels=[1, 2] * 6, config=_config())
     with pytest.raises(ValueError, match=match):
         FutureIntervalModel.fit(windows[0], **{**args, **kwargs})
+
+
+@pytest.mark.parametrize("readout,head", [("combined", "ridge"), ("uniform", "linear")])
+@pytest.mark.parametrize("labels", [
+    np.array([0, 1] * 6, dtype=np.longdouble),
+    np.array([np.str_("a"), np.str_("b")] * 6, dtype=object),
+], ids=["longdouble", "object-strings"])
+def test_weights_only_checkpoint_preserves_class_labels(windows, readout, head, labels):
+    x, _, q = windows
+    config = _config(mode="initial", classification_readout=readout, classifier_head=head)
+    model = FutureIntervalModel.fit(x, labels=labels, fit_rows=range(len(x)), config=config)
+    restored = _reload(model)
+    assert restored.classifier.classes.dtype == labels.dtype
+    np.testing.assert_array_equal(restored.classifier.classes, model.classifier.classes)
+    np.testing.assert_array_equal(restored.predict(q).labels, model.predict(q).labels)
+
+
+def test_load_version_one_class_list(windows, tmp_path):
+    x, _, q = windows
+    labels = np.array([2, 5] * 6, dtype=np.int32)
+    model = FutureIntervalModel.fit(x, labels=labels, fit_rows=range(len(x)), config=_config(mode="initial"))
+    path = tmp_path / "legacy.pt"
+    model.save_checkpoint(path)
+    payload = torch.load(path, weights_only=True)
+    payload["schema"] = 1
+    payload["classifier"]["classes"] = [2, 5]
+    torch.save(payload, path)
+    restored = FutureIntervalModel.load_checkpoint(path)
+    assert restored.classifier.classes.dtype == labels.dtype
+    np.testing.assert_array_equal(restored.predict(q).labels, model.predict(q).labels)
 
 
 def test_classifier_only_and_checkpoint_version(windows, tmp_path):
